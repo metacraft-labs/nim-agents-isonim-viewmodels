@@ -113,6 +113,14 @@ Structure:
   (`scripted_actions.nim`) answers their writes. This package does not
   re-export nim-agents' `test_runs` or `trace_links` (their names would
   shadow a consumer's own): import them where their types are named.
+- `src/nim_agents_isonim_viewmodels/agent_harbor/synthetic_layout_project.nim`:
+  ONE coherent invented project (`noir-space-ship`) for whole-window stories:
+  its initiative and session ids (the one definition), two timelines, the
+  clamp branch's review record and change, the inbox per moment, the test
+  runs on three platforms, the executor summary and token usage. Not in the
+  umbrella module; import it by path. Keep it coherent:
+  `tests/test_synthetic_layout_project.nim` checks that its parts agree, and
+  never mix it with the relay project of the other synthetic sets.
 - **Writes.** An operator's action leaves a viewmodel only through
   `AgentHarborDataSource.submitAction`. The prototypes answer it with
   `scripted_actions.nim` `ScriptedActionSource` (and the playback source's

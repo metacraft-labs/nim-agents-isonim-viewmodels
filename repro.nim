@@ -58,6 +58,7 @@ const viewmodelTests = @[
   "tests/test_test_runs_vm.nim",
   "tests/test_trace_opener_vm.nim",
   "tests/test_control_center_vm.nim",
+  "tests/test_synthetic_layout_project.nim",
   "tests/test_agent_workspace_vm.nim",
   "tests/test_agent_activity_vm.nim",
   "tests/test_nimcache_is_worktree_local.nim",
@@ -73,6 +74,7 @@ const viewmodelJsBuildStems = @[
   "test_inbox_item_vm", "test_omnibox_composer_vm",
   "test_result_commands_vm", "test_suggested_actions_vm",
   "test_test_runs_vm", "test_trace_opener_vm", "test_control_center_vm",
+  "test_synthetic_layout_project",
   "test_agent_workspace_vm", "test_agent_activity_vm",
 ]
 
@@ -84,6 +86,7 @@ const viewmodelJsTestStems = @[
   "test_inbox_item_vm", "test_omnibox_composer_vm",
   "test_result_commands_vm", "test_suggested_actions_vm",
   "test_test_runs_vm", "test_trace_opener_vm", "test_control_center_vm",
+  "test_synthetic_layout_project",
   "test_agent_workspace_vm", "test_agent_activity_vm",
 ]
 

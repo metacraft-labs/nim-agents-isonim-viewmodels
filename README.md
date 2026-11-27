@@ -112,6 +112,26 @@ types are named.
 and `path` do not change) and folds the session's test runs as cardless
 lines that never join a group.
 
+## One invented project for whole-window stories
+
+The synthetic sets above each describe what one family needs. A story that
+draws a whole window -- every panel at once -- needs one project that all of
+them agree on. `agent_harbor/synthetic_layout_project.nim` is that project:
+`noir-space-ship`, a small Noir program, with four initiatives and twelve
+sessions (their ids, as the one definition a front-end's own project data
+imports), the clamp session's and the drained-field session's timelines, the
+clamp branch's review record and change, the inbox at each of its two moments
+(one item per waiting session), the six tests' catalogs and a finished run on
+`linux-x86_64`, `linux-arm64` and `macos-arm64`, the executor summary
+(`3/5`) and the clamp session's token usage (a proposed shape). It is read
+through the same readers and scripted sources as the other sets, is never
+mixed with the relay project they describe, and is not in the umbrella
+module (its names are a project's, such as `ClampSession`): import it by
+path. `tests/test_synthetic_layout_project.nim` holds its invariants -- unique
+ids, one inbox item per waiting session and none for any other, counts that
+add up per platform, timelines that end with their own session's words, and a
+Verification that joins all six tests.
+
 ## The data-source seam
 
 Every Agent Harbor viewmodel reads through an `AgentHarborDataSource`

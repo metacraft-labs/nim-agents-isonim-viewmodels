@@ -23,6 +23,7 @@ build-native:
     nim c {{paths}} tests/test_test_runs_vm.nim
     nim c {{paths}} tests/test_trace_opener_vm.nim
     nim c {{paths}} tests/test_control_center_vm.nim
+    nim c {{paths}} tests/test_synthetic_layout_project.nim
     nim c {{paths}} tests/test_agent_workspace_vm.nim
     nim c {{paths}} tests/test_agent_activity_vm.nim
     nim c {{paths}} tests/test_nimcache_is_worktree_local.nim
@@ -46,6 +47,7 @@ build-js:
     nim js {{paths}} tests/test_test_runs_vm.nim
     nim js {{paths}} tests/test_trace_opener_vm.nim
     nim js {{paths}} tests/test_control_center_vm.nim
+    nim js {{paths}} tests/test_synthetic_layout_project.nim
     nim js {{paths}} tests/test_agent_workspace_vm.nim
     nim js {{paths}} tests/test_agent_activity_vm.nim
 
@@ -69,6 +71,7 @@ test-native:
     nim c -r {{paths}} tests/test_test_runs_vm.nim
     nim c -r {{paths}} tests/test_trace_opener_vm.nim
     nim c -r {{paths}} tests/test_control_center_vm.nim
+    nim c -r {{paths}} tests/test_synthetic_layout_project.nim
     nim c -r {{paths}} tests/test_agent_workspace_vm.nim
     nim c -r {{paths}} tests/test_agent_activity_vm.nim
     nim c -r {{paths}} tests/test_nimcache_is_worktree_local.nim
@@ -92,6 +95,7 @@ test-js:
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_test_runs_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_trace_opener_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_control_center_vm.nim
+    bash tools/nim-js-test-gate.sh {{paths}} tests/test_synthetic_layout_project.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_agent_workspace_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_agent_activity_vm.nim
 
@@ -115,6 +119,7 @@ lint-nim:
     nim check {{paths}} tests/test_suggested_actions_vm.nim
     nim check {{paths}} tests/test_test_runs_vm.nim
     nim check {{paths}} tests/test_trace_opener_vm.nim
+    nim check {{paths}} tests/test_synthetic_layout_project.nim
     nim check {{paths}} tests/test_nimcache_is_worktree_local.nim
     nim check {{paths}} tests/test_fixture_set_rebuilds_on_switch.nim
     nim check {{paths}} tests/test_repro_collections_match_justfile.nim
