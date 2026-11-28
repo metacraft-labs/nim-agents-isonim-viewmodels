@@ -31,6 +31,26 @@
 ##   after every press asked for before it, one at a time, and posts each
 ##   answer as `hmCursorAnswer` with its id.
 ##
+## And one session's activity (CTF-M3), for a window's opened Agent Harbor
+## tab, as the native `LiveDataSource`'s session worker reads it:
+##
+## - `followSession` follows one session for one of a window's follows,
+##   posting on `hsSession` with the session and the follow in every
+##   message. First the history's count (`hmSessionCount`, from
+##   `GET /api/v1/sessions/{id}/events/history?limit=1`). A session in a
+##   final state (its report, `GET /api/v1/sessions/{id}`) is read once from
+##   its history, a page at a time, and not followed live (`hmSessionDone`);
+##   if the pages do not add up to the count, the stream's replay is read
+##   once instead. Any other session is followed live from
+##   `GET /api/v1/sessions/{id}/events`, which replays the session first.
+## - A reconnect cannot resume after the last event read (Agent Harbor's
+##   session stream gives its live frames no id, and replays a session in
+##   another order than it sent it live), so it reads the count again.
+##   Unchanged: the replay holds exactly the events read, which are skipped,
+##   with no reset. Changed: `hmSessionAgain`, and the session is read again
+##   from its start.
+## - `unfollowSession` stops that follow; nothing more of it is posted.
+##
 ## Every message goes to the `HostPost` callback, on Node's event loop; the
 ## host forwards each to its windows (over IPC, as `encodeHostMessage`
 ## text), whose `HostFedDataSource` delivers it. Nothing is posted after
@@ -53,6 +73,7 @@ import nim_everywhere
 import nim_agent_harbor
 import nim_agents/agent_harbor/[fleet_records, inbox_cursor]
 import ./host_messages
+import ./session_follows
 
 export host_messages
 
@@ -70,6 +91,21 @@ type
     timer: JsObjectRef    ## the reconnect timer
     gone: bool            ## the server does not serve it (the inbox's 404)
 
+  SessionFeed = ref object
+    ## One follow of one session, and its reconnection state.
+    id: string
+    follow: int
+    posted: int           ## the frames posted (or the window holds)
+    lastCount: int        ## the count read last: what an unchanged session
+                          ## still answers (not compared with `posted`: the
+                          ## stream and the history count events differently)
+    again: bool           ## the next connection reads the count first
+    wait: int
+    connections: int
+    stream: JsObjectRef
+    timer: JsObjectRef
+    stopped: bool
+
   PostJob = object
     id: int
     name: string
@@ -83,6 +119,8 @@ type
     inbox: Feed           ## nil until `followInbox`
     posts: seq[PostJob]   ## presses waiting for the one in flight
     posting: bool
+    sessions: seq[SessionFeed]
+    followEnded: bool     ## follow a session in a final state live too
     closed: bool
 
   JsObjectRef = ref object  ## an opaque JavaScript object
@@ -192,6 +230,42 @@ proc scheduleReconnect(follower: NodeHarborFollower; feed: Feed; delivered: bool
     feed.timer = nil
     target.connect(feed))
 
+proc followSse(request: HttpRequest; stallMs: int;
+               onRefused: proc(status: int; body: string);
+               onFrame: proc(frame: SseFrame): bool;
+               onEnd: proc(why: string)): JsObjectRef =
+  ## Opens `request` as an event stream and hands each frame to `onFrame`
+  ## until it returns false (the stream is stopped then, and `onEnd` is not
+  ## called). A refusal calls `onRefused` once; the end of the stream, a
+  ## failure or `stallMs` without a byte calls `onEnd` once, with why.
+  let (names, values) = request.headerArrays
+  var reader = initSseReader()
+  var frame: SseFrame
+  var pending = ""
+  var stopped = false
+  var controller: JsObjectRef
+  controller = nodeFollowStream(cstring request.url, names, values, stallMs,
+    proc(status: int; body: cstring) =
+      if not stopped: onRefused(status, $body),
+    proc(text: cstring) =
+      if stopped: return
+      pending.add $text
+      while not stopped:
+        let at = pending.find('\n')
+        if at < 0: break
+        var line = pending[0 ..< at]
+        pending = pending[at + 1 .. ^1]
+        if line.endsWith('\r'): line.setLen(line.len - 1)
+        if reader.feedLine(line, frame):
+          let keep = onFrame(frame)
+          frame = SseFrame()
+          if not keep:
+            stopped = true
+            if not controller.isNil: nodeStop(controller),
+    proc(error: cstring) =
+      if not stopped: onEnd($error))
+  controller
+
 proc connect(follower: NodeHarborFollower; feed: Feed) =
   if follower.closed or feed.gone: return
   inc feed.connections
@@ -199,15 +273,31 @@ proc connect(follower: NodeHarborFollower; feed: Feed) =
   let request = case feed.kind
     of hsLifecycle: follower.client.lifecycleRequest(feed.cursor)
     of hsInbox: follower.client.inboxEventsRequest(lastEventId = feed.cursor)
-  let (names, values) = request.headerArrays
+    of hsSession: return    # each session has its own feed (`SessionFeed`)
   let target = follower
-  var reader = initSseReader()
-  var frame: SseFrame
-  var pending = ""
   var delivered = false
   var ended = false
-  proc onLine(line: string) =
-    if reader.feedLine(line, frame):
+  proc ending(why: string) =
+    if ended or target.closed: return
+    ended = true
+    feed.stream = nil
+    target.send HostMessage(kind: hmDisconnected, stream: feed.kind, text: why)
+    target.scheduleReconnect(feed, delivered)
+  feed.stream = followSse(request, follower.readTimeoutMs,
+    proc(status: int; body: string) =
+      if feed.kind == hsInbox and status == 404:
+        # A server without the inbox stream: said once, never asked again.
+        ended = true
+        feed.stream = nil
+        feed.gone = true
+        target.send HostMessage(kind: hmStreamGone, stream: hsInbox,
+          text: "the server does not serve the inbox stream (HTTP 404): " & body)
+        return
+      let what = if feed.kind == hsInbox: "Harbor inbox stream"
+                 else: "Harbor session lifecycle feed"
+      ending(what & " failed (HTTP " & $status & "): " & body),
+    proc(frame: SseFrame): bool =
+      if target.closed: return false
       if not delivered:
         delivered = true
         target.send HostMessage(kind: hmConnected, stream: feed.kind)
@@ -220,50 +310,24 @@ proc connect(follower: NodeHarborFollower; feed: Feed) =
       of hsInbox:
         # Sent back as `Last-Event-ID` on a reconnection.
         if frame.id.len > 0: feed.cursor = frame.id
+      of hsSession: discard
       target.send HostMessage(kind: hmFrame, stream: feed.kind,
         event: frame.event, data: frame.data, id: frame.id)
-      frame = SseFrame()
-  proc ending(why: string) =
-    if ended or target.closed: return
-    ended = true
-    feed.stream = nil
-    target.send HostMessage(kind: hmDisconnected, stream: feed.kind, text: why)
-    target.scheduleReconnect(feed, delivered)
-  feed.stream = nodeFollowStream(cstring request.url, names, values,
-    follower.readTimeoutMs,
-    proc(status: int; body: cstring) =
-      if feed.kind == hsInbox and status == 404:
-        # A server without the inbox stream: said once, never asked again.
-        ended = true
-        feed.stream = nil
-        feed.gone = true
-        target.send HostMessage(kind: hmStreamGone, stream: hsInbox,
-          text: "the server does not serve the inbox stream (HTTP 404): " & $body)
-        return
-      let what = if feed.kind == hsInbox: "Harbor inbox stream"
-                 else: "Harbor session lifecycle feed"
-      ending(what & " failed (HTTP " & $status & "): " & $body),
-    proc(text: cstring) =
-      if target.closed: return
-      pending.add $text
-      while true:
-        let at = pending.find('\n')
-        if at < 0: break
-        var line = pending[0 ..< at]
-        pending = pending[at + 1 .. ^1]
-        if line.endsWith('\r'): line.setLen(line.len - 1)
-        onLine(line),
-    proc(error: cstring) = ending($error))
+      true,
+    proc(why: string) = ending(why))
 
 proc newNodeHarborFollower*(baseUrl: string; post: HostPost;
                             auth = HarborAuth(kind: akNone); after = "";
                             readTimeoutMs = 30_000; minBackoffMs = 250;
-                            maxBackoffMs = 30_000): NodeHarborFollower =
+                            maxBackoffMs = 30_000;
+                            followEnded = false): NodeHarborFollower =
   ## A follower of the server at `baseUrl`, posting to `post`; it opens the
   ## lifecycle feed now. `after` resumes the feed from a cursor a previous
   ## follower read ("" for none). `readTimeoutMs` is how long the feed may
-  ## stay silent before the follower reconnects.
-  result = NodeHarborFollower(
+  ## stay silent before the follower reconnects. `followEnded` follows a
+  ## session in a final state live too, as any other (a test exercising the
+  ## session stream's reconnects on a session that has ended).
+  result = NodeHarborFollower(followEnded: followEnded,
     client: newHarborClient(baseUrl, noTransport(), auth), post: post,
     readTimeoutMs: max(1, readTimeoutMs),
     minBackoffMs: max(1, minBackoffMs),
@@ -389,6 +453,273 @@ proc postCursor*(follower: NodeHarborFollower; postId: int; cursorName: string;
     move: cursorMove(direction, post.expectedVersion, post.landedOn))
   follower.sendNextPost()
 
+# ---------------------------------------------------------------------------
+# One session's activity
+# ---------------------------------------------------------------------------
+
+proc sendSession(follower: NodeHarborFollower; feed: SessionFeed;
+                 message: HostMessage) =
+  ## Posts one message of the follow, unless it was stopped.
+  if feed.stopped or follower.closed: return
+  var message = message
+  message.stream = hsSession
+  message.session = feed.id
+  message.follow = feed.follow
+  follower.post(message)
+
+proc readCount(follower: NodeHarborFollower; feed: SessionFeed;
+               done: proc(ok, missing: bool; text: string)) =
+  ## The session's history count (`text`), or why it cannot be read.
+  let request = follower.client.eventHistoryRequest(feed.id, limit = 1)
+  let (names, values) = request.headerArrays
+  nodeFetchText("GET", cstring request.url, names, values, "",
+    proc(status: int; body, error: cstring) =
+      if feed.stopped or follower.closed: return
+      if status == 0:
+        done(false, false, "Harbor session event history failed: " & $error)
+        return
+      try:
+        let page = eventHistoryJsonOf(HttpResponse(status: status, body: $body))
+        done(true, false, $page{"total_count"}.getInt(0))
+      except HarborError as failure:
+        done(false, "(HTTP 404)" in failure.msg, failure.msg))
+
+proc readStatus(follower: NodeHarborFollower; feed: SessionFeed;
+                done: proc(status: string)) =
+  ## The session's status ("" when it cannot be read).
+  let request = follower.client.sessionReportRequest(feed.id)
+  let (names, values) = request.headerArrays
+  nodeFetchText("GET", cstring request.url, names, values, "",
+    proc(status: int; body, error: cstring) =
+      if feed.stopped or follower.closed: return
+      var said = ""
+      if status != 0:
+        try: said = taskReportOf(feed.id, HttpResponse(status: status, body: $body)).status
+        except HarborError: said = ""
+      done(said))
+
+proc readHistory(follower: NodeHarborFollower; feed: SessionFeed; total: int;
+                 done: proc(complete: bool; events: seq[string])) =
+  ## Every event of the session's history, oldest first, as JSON text, read
+  ## page by page (200, newest first), as the native source reads it: a page
+  ## after the first asks for the events up to and including the previous
+  ## page's oldest millisecond and drops the ones it already has at that
+  ## millisecond, so events sharing a boundary millisecond are neither lost
+  ## nor doubled. `complete` is false when the events read are not `total`.
+  var newestFirst: seq[string]
+  var before = 0'i64
+  var boundary: seq[string]
+  let target = follower
+  proc finish(read: bool) =
+    var events: seq[string]
+    for i in countdown(newestFirst.high, 0): events.add newestFirst[i]
+    done(read and newestFirst.len == total, events)
+  proc page() =
+    let request = target.client.eventHistoryRequest(feed.id, limit = 200,
+      before = (if before > 0: before + 1 else: 0'i64))
+    let (names, values) = request.headerArrays
+    nodeFetchText("GET", cstring request.url, names, values, "",
+      proc(status: int; body, error: cstring) =
+        if feed.stopped or target.closed: return
+        var answer: JsonNode
+        try:
+          if status == 0: raise newException(HarborError, $error)
+          answer = eventHistoryJsonOf(HttpResponse(status: status, body: $body))
+        except HarborError:
+          finish(false)
+          return
+        let events = answer{"events"}
+        if events.len == 0:
+          finish(true)
+          return
+        var oldest = high(int64)
+        var atOldest: seq[string]
+        var added = 0
+        for event in events:
+          let text = $event
+          let at = event{"timestamp"}.getBiggestInt(0).int64
+          if before > 0 and at == before and text in boundary: continue
+          newestFirst.add text
+          inc added
+          if at < oldest:
+            oldest = at
+            atOldest = @[text]
+          elif at == oldest:
+            atOldest.add text
+        if not answer{"has_more"}.getBool(false) or added == 0:
+          finish(true)
+          return
+        if oldest == before: boundary.add atOldest
+        else: boundary = atOldest
+        before = oldest
+        page())
+  page()
+
+proc connectSession(follower: NodeHarborFollower; feed: SessionFeed)
+
+proc scheduleSession(follower: NodeHarborFollower; feed: SessionFeed;
+                     delivered: bool) =
+  if follower.closed or feed.stopped: return
+  if delivered: feed.wait = follower.minBackoffMs
+  let wait = feed.wait
+  if not delivered:
+    feed.wait = min(feed.wait * 2, follower.maxBackoffMs)
+  let target = follower
+  feed.timer = nodeSetTimeout(wait, proc() =
+    feed.timer = nil
+    target.connectSession(feed))
+
+proc openSession(follower: NodeHarborFollower; feed: SessionFeed; skip: int) =
+  ## One connection of the session's stream, skipping its first `skip`
+  ## frames (the events the window already holds).
+  inc feed.connections
+  follower.sendSession(feed, HostMessage(kind: hmConnecting))
+  let target = follower
+  var delivered = false
+  var seen = 0
+  var ended = false
+  proc ending(why: string) =
+    if ended or feed.stopped or target.closed: return
+    ended = true
+    feed.stream = nil
+    target.sendSession(feed, HostMessage(kind: hmDisconnected, text: why))
+    target.scheduleSession(feed, delivered)
+  feed.stream = followSse(follower.client.sessionEventsRequest(feed.id),
+    follower.readTimeoutMs,
+    proc(status: int; body: string) =
+      ending("Harbor session event stream failed (HTTP " & $status & "): " & body),
+    proc(frame: SseFrame): bool =
+      if feed.stopped or target.closed: return false
+      if not delivered:
+        delivered = true
+        target.sendSession(feed, HostMessage(kind: hmConnected))
+      inc seen
+      if seen <= skip: return true
+      inc feed.posted
+      target.sendSession(feed, HostMessage(kind: hmFrame, event: frame.event,
+        data: frame.data, id: frame.id))
+      true,
+    proc(why: string) = ending(why))
+
+proc connectSession(follower: NodeHarborFollower; feed: SessionFeed) =
+  ## The session's next connection: after the first, the count is read
+  ## again and decides what the replay holds (the rules in the header).
+  if follower.closed or feed.stopped: return
+  if not feed.again:
+    feed.again = true
+    follower.openSession(feed, 0)
+    return
+  let target = follower
+  follower.readCount(feed, proc(ok, missing: bool; text: string) =
+    if not ok:
+      target.sendSession(feed, HostMessage(kind: hmDisconnected, text: text))
+      target.scheduleSession(feed, delivered = false)
+      return
+    let total = try: max(0, parseInt(text)) except ValueError: 0
+    var skip = 0
+    if total == feed.lastCount:
+      skip = feed.posted        # unchanged: every frame was read
+    else:
+      target.sendSession(feed, HostMessage(kind: hmSessionAgain, text: text))
+      feed.posted = 0
+      feed.lastCount = total
+    target.openSession(feed, skip))
+
+proc replayOnce(follower: NodeHarborFollower; feed: SessionFeed; total: int;
+                status: string) =
+  ## A final session whose history did not add up: its stream's replay,
+  ## read once, then closed.
+  let target = follower
+  var finished = false
+  proc finish() =
+    if finished: return
+    finished = true
+    feed.stream = nil
+    target.sendSession(feed, HostMessage(kind: hmSessionDone, text: status))
+  if total == 0:
+    finish()
+    return
+  feed.stream = followSse(follower.client.sessionEventsRequest(feed.id),
+    follower.readTimeoutMs,
+    proc(status: int; body: string) = finish(),
+    proc(frame: SseFrame): bool =
+      if feed.stopped or target.closed: return false
+      inc feed.posted
+      target.sendSession(feed, HostMessage(kind: hmFrame, event: frame.event,
+        data: frame.data, id: frame.id))
+      if feed.posted >= total:
+        finish()
+        return false
+      true,
+    proc(why: string) = finish())
+
+proc startSession(follower: NodeHarborFollower; feed: SessionFeed) =
+  if feed.posted > 0:
+    # Followed again, from the events the window holds.
+    feed.again = true
+    follower.connectSession(feed)
+    return
+  let target = follower
+  follower.readCount(feed, proc(ok, missing: bool; text: string) =
+    target.sendSession(feed, HostMessage(kind: hmSessionCount, ok: ok,
+      missing: missing, text: text))
+    if not ok:
+      feed.stopped = true     # the window drops it too
+      return
+    let total = try: max(0, parseInt(text)) except ValueError: 0
+    feed.lastCount = total
+    if target.followEnded:
+      target.connectSession(feed)
+      return
+    target.readStatus(feed, proc(status: string) =
+      if not status.isFinal:
+        target.connectSession(feed)
+        return
+      target.readHistory(feed, total, proc(complete: bool; events: seq[string]) =
+        if not complete:
+          target.replayOnce(feed, total, status)
+          return
+        for data in events:
+          target.sendSession(feed, HostMessage(kind: hmFrame, event: "session",
+                                               data: data))
+        target.sendSession(feed, HostMessage(kind: hmSessionDone, text: status)))))
+
+proc stop(feed: SessionFeed) =
+  feed.stopped = true
+  if not feed.timer.isNil:
+    nodeClearTimeout(feed.timer)
+    feed.timer = nil
+  if not feed.stream.isNil:
+    nodeStop(feed.stream)
+    feed.stream = nil
+
+proc unfollowSession*(follower: NodeHarborFollower; sessionId: string;
+                      follow: int) =
+  ## Stops that follow of the session: nothing more of it is posted.
+  var kept: seq[SessionFeed]
+  for feed in follower.sessions:
+    if feed.id == sessionId and feed.follow == follow: feed.stop()
+    else: kept.add feed
+  follower.sessions = kept
+
+proc followSession*(follower: NodeHarborFollower; sessionId: string;
+                    follow: int; alreadyRead = 0) =
+  ## Follows the session for the window's follow `follow`, posting on
+  ## `hsSession`. `alreadyRead` is 0 for a new follow; for a session read
+  ## once in a final state that left it, the events the window holds.
+  if follower.closed: return
+  follower.unfollowSession(sessionId, follow)
+  let feed = SessionFeed(id: sessionId, follow: follow,
+    posted: max(0, alreadyRead), lastCount: max(0, alreadyRead),
+    wait: follower.minBackoffMs)
+  follower.sessions.add feed
+  follower.startSession(feed)
+
+proc sessionConnections*(follower: NodeHarborFollower; sessionId: string): int =
+  ## The stream connections the follower opened for session `sessionId`.
+  for feed in follower.sessions:
+    if feed.id == sessionId: result += feed.connections
+
 proc stop(feed: Feed) =
   if feed.isNil: return
   if not feed.timer.isNil:
@@ -406,3 +737,5 @@ proc close*(follower: NodeHarborFollower) =
   follower.posts = @[]
   follower.lifecycle.stop()
   follower.inbox.stop()
+  for feed in follower.sessions: feed.stop()
+  follower.sessions = @[]
