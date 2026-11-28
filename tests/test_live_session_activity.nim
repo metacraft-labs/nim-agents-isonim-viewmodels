@@ -218,6 +218,44 @@ suite "SessionTimelineVM over LiveDataSource":
       check not followingAfter
       check eventsAfterUnfollow == 0
 
+  test "a session followed again before the host took the old follow's messages gets each event once":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let id = server.createSession("followed again probe")
+      server.waitForEnd(id)
+      let total = server.historyCount(id)
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      defer: source.close()
+      var firstAnswered = false
+      var answered = false
+      var held = -1
+      var liveFrames = 0
+      let counting = source.subscribeFleetFrames(proc(
+          answer: DataResult[FleetFrame]): ProgressDelivery =
+        if answer.ok and answer.value.kind == ffEvent and
+            answer.value.sessionId == id:
+          inc liveFrames
+        pdUnchanged)
+      defer: counting.cancel()
+      source.loadSessionEvents(id, proc(answer: DataResult[SessionEventHistory]) =
+        firstAnswered = true)
+      # Not pumped: the first follow's worker reads the whole session into
+      # the channel, and the session is unfollowed and loaded again before
+      # the host takes any of it.
+      sleep(1500)
+      source.unfollowSession(id)
+      source.loadSessionEvents(id, proc(answer: DataResult[SessionEventHistory]) =
+        answered = true
+        if answer.ok: held = answer.value.events.len)
+      discard source.pumpUntil(proc(): bool = answered)
+      source.settle(1000)
+      check total > 0
+      check answered
+      check not firstAnswered
+      check held == total
+      check liveFrames == 0
+
   test "a session the server does not know cannot be loaded, never empty":
     needsServer:
       let server = startServer(binary, apiKey)
