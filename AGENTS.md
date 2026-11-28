@@ -116,9 +116,12 @@ Structure:
 - `src/nim_agents_isonim_viewmodels/agent_harbor/synthetic_layout_project.nim`:
   ONE coherent invented project (`noir-space-ship`) for whole-window stories:
   its initiative and session ids (the one definition), two timelines, the
-  clamp branch's review record and change, the inbox per moment, the test
-  runs on three platforms, the executor summary and token usage. Not in the
-  umbrella module; import it by path. Keep it coherent:
+  clamp branch's review record and change (the shield milestones'
+  verification counts are derived from that record by
+  `shieldMilestoneCounts`; never write them out a second time), the inbox
+  per moment, the test runs on three platforms, the executor summary and
+  token usage. Not in the umbrella module; import it by path. Keep it
+  coherent:
   `tests/test_synthetic_layout_project.nim` checks that its parts agree, and
   never mix it with the relay project of the other synthetic sets.
 - **Writes.** An operator's action leaves a viewmodel only through

@@ -31,7 +31,9 @@
 ##   `review_record.parseReviewRecord`): the shield initiative's milestones
 ##   with Spec Changes entries, Verification entries naming the six tests of
 ##   the catalog (so `test_runs.joinVerifications` joins every one),
-##   Implementation Details and Key Source Files; and its change
+##   Implementation Details and Key Source Files; the shield milestones'
+##   verification counts derived from it (`shieldMilestoneCounts`), so the
+##   initiative's progress and the Tests tab read one source; and its change
 ##   (`layoutChangesSource`): the committed diff of `4f2c9e1b`, whose one
 ##   hunk is the clamp in `calculate_damage`, and one uncommitted file.
 ## - **The inbox** (`layoutInboxSource`): one item per waiting session, in
@@ -385,6 +387,35 @@ proc shieldRecord*(text = ShieldPlan): ReviewRecord =
   ## `text` (the shield plan by default) read as the review record the
   ## Changes and Tests panels show; pass `text` to read an edited plan.
   parseReviewRecord(ShieldPlanPath, text)
+
+type
+  MilestoneVerifications* = object
+    ## One milestone of the shield plan and its verification counts.
+    milestoneId*: string
+    counts*: VerificationCounts
+
+proc verificationCounts*(milestone: ReviewMilestone): VerificationCounts =
+  ## `milestone`'s Verification entries counted by status, as the Changes
+  ## panel's Tests tab reads each one (`verificationStatusOf`'s leading
+  ## token, so `passing 2026-11-05 at 4f2c9e1b` is passing). An entry whose
+  ## status is not one of the three is counted pending: it is not verified,
+  ## and it is still counted, so the counts add up to the entries.
+  for v in milestone.verifications:
+    case v.status
+    of vsPassing: inc result.passing
+    of vsFailing: inc result.failing
+    of vsPending, vsUnknown: inc result.pending
+
+proc shieldMilestoneCounts*(text = ShieldPlan): seq[MilestoneVerifications] =
+  ## Every milestone of the shield plan (`text`, the plan by default), in
+  ## plan order, with its verification counts (`verificationCounts`). The
+  ## Initiative Progress panel's per-milestone tests line takes these, so it
+  ## and the Changes panel's Tests tab show one number from one source. A
+  ## milestone with no Verification entry has none of the three (`no
+  ## tests`). The counts are the plan's own statuses; the test run of the
+  ## clamp change is a different record and does not change them.
+  for m in shieldRecord(text).milestones:
+    result.add MilestoneVerifications(milestoneId: m.id, counts: verificationCounts(m))
 
 proc clampChange*(): ChangeDiff =
   ## The clamp branch against its merge base: the committed diff and the

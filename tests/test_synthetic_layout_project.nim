@@ -4,8 +4,9 @@
 ## item and no other session has one, each platform's test counts add up and
 ## agree with what the stories say, every timeline ends with its own
 ## session's last words, the review record's Verification joins all six
-## tests of the catalog, and the executor summary's parts add up to its
-## whole.
+## tests of the catalog, each shield milestone's verification counts are
+## its plan entries' and add up to them, and the executor summary's parts
+## add up to its whole.
 ##
 ## No test doubles: the data is read through nim-agents' own readers and
 ## reducers (`inboxFromJson`, `parseReviewRecord`, `applyTestRunEvent`,
@@ -14,9 +15,10 @@
 ## with `ChangesVM`). Expected values (counts, kinds, last lines, the diff's
 ## files) are written out by hand, never computed from the module under test.
 ##
-## Two invariants were shown to fail on a planted break: two sessions
-## sharing an id, and the macOS platform counting six passed. The breaks
-## are planted by hand, not here.
+## Three invariants were shown to fail on a planted break: two sessions
+## sharing an id, the macOS platform counting six passed, and a
+## Verification entry's status changed in the plan (the pinned milestone
+## counts). The breaks are planted by hand, not here.
 
 import std/[json, sequtils, sets, strutils, unittest]
 import isonim/core/[owner, signals]
@@ -262,6 +264,59 @@ suite "the review record":
     check changes.mapIt($it.approval.state) == @["approved", "editorial", "pending", "approved"]
     check record.milestones[1].implementationDetails.contains("calculate_damage")
     check record.milestones[1].keySourceFiles.mapIt(it.path) == @["src/shield.nr", "src/tests.nr"]
+
+  test "every shield milestone's verification counts are the plan's":
+    # Pinned by hand from the plan's Verification entries: SH-M0 two passing,
+    # SH-M1 one passing and one pending, SH-M2 one pending, SH-M3 none, SH-M4
+    # one passing.
+    proc line(c: VerificationCounts): string =
+      $c.passing & " passing, " & $c.failing & " failing, " & $c.pending & " pending"
+    check shieldMilestoneCounts().mapIt(it.milestoneId & ": " & line(it.counts)) == @[
+      "SH-M0: 2 passing, 0 failing, 0 pending",
+      "SH-M1: 1 passing, 0 failing, 1 pending",
+      "SH-M2: 0 passing, 0 failing, 1 pending",
+      "SH-M3: 0 passing, 0 failing, 0 pending",
+      "SH-M4: 1 passing, 0 failing, 0 pending"]
+    check testsText(shieldMilestoneCounts()[3].counts) == "no tests"
+    # And each is the count, by status, of the entries the Tests tab shows
+    # for that milestone.
+    let record = shieldRecord()
+    let derived = shieldMilestoneCounts()
+    check derived.mapIt(it.milestoneId) == record.milestones.mapIt(it.id)
+    for i, m in record.milestones:
+      check derived[i].counts.passing == m.verifications.countIt(it.status == vsPassing)
+      check derived[i].counts.failing == m.verifications.countIt(it.status == vsFailing)
+      check derived[i].counts.pending == m.verifications.countIt(it.status == vsPending)
+      check m.verifications.allIt(it.status != vsUnknown)
+    var grouped = 0
+    for g in testGroups(record.milestones): grouped += g.entries.len
+    check grouped == 6
+
+  test "the counts add up to the plan's Verification entries":
+    var entries = 0
+    for m in shieldRecord().milestones: entries += m.verifications.len
+    var total: VerificationCounts
+    for m in shieldMilestoneCounts():
+      total.passing += m.counts.passing
+      total.failing += m.counts.failing
+      total.pending += m.counts.pending
+    check entries == 6
+    check total.passing + total.failing + total.pending == entries
+    check total == VerificationCounts(passing: 4, failing: 0, pending: 2)
+
+  test "an edited plan's status moves its milestone's count":
+    # The derivation reads the text it is given, not a stored copy.
+    let edited = ShieldPlan.replace(
+      "status: passing 2026-11-04 at 9b81d02", "status: failing 2026-11-05 at 4f2c9e1b")
+    check edited != ShieldPlan
+    let counts = shieldMilestoneCounts(edited)
+    check counts[0].counts == VerificationCounts(passing: 1, failing: 1)
+    check counts[1].counts == shieldMilestoneCounts()[1].counts
+    let unknown = ShieldPlan.replace("status: pending\n\n*** Implementation Details",
+                                     "status: flaky\n\n*** Implementation Details")
+    check unknown != ShieldPlan
+    check shieldMilestoneCounts(unknown)[1].counts ==
+      VerificationCounts(passing: 1, pending: 1)
 
   test "the change: the clamp committed in one hunk, and one uncommitted file":
     check describe(clampChange()) == @[
