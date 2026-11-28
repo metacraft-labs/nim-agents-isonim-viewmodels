@@ -250,45 +250,147 @@ suite "SessionTimelineVM over LiveDataSource":
       check state == asError
       check "401" in error
 
-suite "SessionTimelineVM over LiveDataSource: a dropped session stream":
-  # Interim, until Agent Harbor's session stream can be resumed: its live
-  # frames carry no id after the first, and its replay is ordered unlike the
-  # live stream, so a reconnect cannot pick up where the last connection
-  # stopped. The source reads the session again from its start and says so
-  # with a reset, and the timeline loads again.
-  test "a dropped connection causes exactly one reset and no doubled lines":
+suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
+  # Interim, until Agent Harbor's session stream can be resumed (its live
+  # frames carry no id after the first, and it replays a session in another
+  # order than it sent it live): a reconnect reads the session's count again.
+  # Unchanged, the frames already read are skipped and nothing resets;
+  # changed, the session is read again and only its own views reset.
+  #
+  # The two drop cases follow an ENDED session live (`followEnded`), the one
+  # test seam here: a probe session ends within a second, and only a
+  # followed stream can drop. Following an ended session live is otherwise
+  # what the source does not do (the third case).
+
+  test "a drop on an unchanged session resets nothing and doubles nothing":
     needsServer:
       let server = startServer(binary, apiKey)
       defer: server.stop()
-      let id = server.createSession("dropped probe")
+      let id = server.createSession("unchanged drop probe")
       server.waitForEnd(id)
-      # An ended session's stream stays open and silent, so a short read
-      # deadline drops it; the long wait before reconnecting leaves one
-      # reconnect in the window below.
+      # An ended session's stream stays open and silent: the short read
+      # deadline drops it, again and again.
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
-        readTimeoutMs = 1500, minBackoffMs = 4000, maxBackoffMs = 4000)
+        readTimeoutMs = 1000, minBackoffMs = 300, maxBackoffMs = 300,
+        followEnded = true)
       defer: source.close()
-      var sessionResets = 0
+      var sessionResets, sourceResets = 0
       var before, after: seq[string]
-      var readyAgain = false
+      var reconnected = false
       createRoot proc(disposeRoot: proc()) =
-        let resets = source.subscribeResets(proc(
+        let mine = source.subscribeSessionResets(id, proc(
+            answer: DataResult[StreamReset]): ProgressDelivery =
+          inc sessionResets
+          pdUnchanged)
+        let all = source.subscribeResets(proc(
             answer: DataResult[StreamReset]): ProgressDelivery =
           if answer.ok and SessionStreamResetReason in answer.value.reason:
-            inc sessionResets
+            inc sourceResets
           pdUnchanged)
         let vm = newSessionTimelineVM(source, id)
         vm.load()
         discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
         before = vm.texts
-        discard source.pumpUntil(proc(): bool = sessionResets > 0, seconds = 20)
-        readyAgain = source.pumpUntil(proc(): bool = vm.state.val == asReady)
-        source.settle(2000)
+        reconnected = source.pumpUntil(proc(): bool =
+          source.sessionConnections(id) >= 3, seconds = 20)
+        source.settle(500)
         after = vm.texts
-        resets.cancel()
+        mine.cancel()
+        all.cancel()
         vm.dispose()
         disposeRoot()
       check before.len > 0
-      check sessionResets == 1
-      check readyAgain
+      check reconnected
+      check sessionResets == 0
+      check sourceResets == 0
       check after == before
+
+  test "a drop during activity resets only that session's timeline":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let quiet = server.createSession("quiet probe")
+      server.waitForEnd(quiet)
+      # A read deadline shorter than the probe's gaps between events: its
+      # stream drops while events still arrive, and the count changes.
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
+        readTimeoutMs = 150, minBackoffMs = 200, maxBackoffMs = 200,
+        followEnded = true)
+      defer: source.close()
+      var activeResets, quietResets, sourceResets = 0
+      var quietRestarted = false
+      var liveLines: seq[string]
+      var active = ""
+      createRoot proc(disposeRoot: proc()) =
+        let quietVm = newSessionTimelineVM(source, quiet)
+        quietVm.load()
+        discard source.pumpUntil(proc(): bool = quietVm.state.val == asReady)
+        let quietBefore = quietVm.texts
+        active = server.createSession("active probe")
+        let a = source.subscribeSessionResets(active, proc(
+            answer: DataResult[StreamReset]): ProgressDelivery =
+          inc activeResets
+          pdUnchanged)
+        let q = source.subscribeSessionResets(quiet, proc(
+            answer: DataResult[StreamReset]): ProgressDelivery =
+          inc quietResets
+          pdUnchanged)
+        let all = source.subscribeResets(proc(
+            answer: DataResult[StreamReset]): ProgressDelivery =
+          if answer.ok and SessionStreamResetReason in answer.value.reason:
+            inc sourceResets
+          pdUnchanged)
+        let vm = newSessionTimelineVM(source, active)
+        vm.load()
+        server.waitForEnd(active)
+        source.settle(1500)
+        discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+        liveLines = vm.texts
+        quietRestarted = quietVm.texts != quietBefore
+        a.cancel()
+        q.cancel()
+        all.cancel()
+        vm.dispose()
+        quietVm.dispose()
+        disposeRoot()
+      let fresh = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      defer: fresh.close()
+      var laterLines: seq[string]
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSessionTimelineVM(fresh, active)
+        vm.load()
+        discard fresh.pumpUntil(proc(): bool = vm.state.val != asLoading)
+        laterLines = vm.texts
+        vm.dispose()
+        disposeRoot()
+      check activeResets >= 1
+      check quietResets == 0
+      check sourceResets == 0
+      check not quietRestarted
+      check liveLines.len > 0
+      check liveLines.sorted == laterLines.sorted
+
+  test "an ended session is read once and opens no stream":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let id = server.createSession("ended probe, read once")
+      server.waitForEnd(id)
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      defer: source.close()
+      var lines: seq[string]
+      var ready, live = false
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSessionTimelineVM(source, id)
+        vm.load()
+        ready = source.pumpUntil(proc(): bool = vm.state.val == asReady)
+        source.settle(1500)
+        lines = vm.texts
+        live = source.followedLive(id)
+        vm.dispose()
+        disposeRoot()
+      check ready
+      check lines.len > 0
+      check source.following(id)
+      check not live
+      check source.sessionConnections(id) == 0

@@ -514,6 +514,17 @@ method subscribeRecordings*(source: AgentHarborDataSource;
   ## source does not provide them.
   endedSubscription[RecordingEvent](callback, source.unsupported("recording states"))
 
+method subscribeSessionResets*(source: AgentHarborDataSource; sessionId: string;
+    callback: FeedCallback[StreamReset]): Subscription[StreamReset] {.base.} =
+  ## Told when the source reads session `sessionId`'s events again from the
+  ## session's start: what the subscriber folded of that session is void and
+  ## it loads the session again. Scoped to the one session: no other view of
+  ## the source starts over. The base never sends one (a source that does
+  ## not follow sessions' events never reads one again); the subscription
+  ## stays active, so a subscriber sees nothing, not an error.
+  var none: Subscribers[StreamReset]
+  none.subscribe(callback)
+
 method subscribeResets*(source: AgentHarborDataSource;
                         callback: FeedCallback[StreamReset]): Subscription[StreamReset] {.base.} =
   ## Told when the source starts over (a playback source seeking backwards):

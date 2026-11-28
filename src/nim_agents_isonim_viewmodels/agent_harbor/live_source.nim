@@ -109,6 +109,8 @@ type
     mkStreamGone   ## the server does not serve the stream: `text` says why
     mkSessionCount ## a followed session's history count: `ok`, then `text` is
                    ## the count or the error (`missing` for an unknown session)
+    mkSessionDone  ## a session in a final state was read once and is not
+                   ## followed live: `text` is its status
     mkSessionAgain ## a followed session's stream reconnected and is read
                    ## again from its start: `text` is the history's new count
 
@@ -153,6 +155,12 @@ type
     halt: ptr Atomic[bool]
       ## An `skSession` worker's own stop, set by `unfollowSession` (nil for
       ## the source's other streams, which stop with the source).
+    alreadyRead: int
+      ## An `skSession` worker started again for a session the host has read
+      ## (it left a final state): the frames the host holds.
+    followEnded: bool
+      ## Follow a session in a final state live too (a test exercising the
+      ## stream's reconnects on a session that has ended).
 
   LoadWork = enum
     lwFleet      ## read the newest page of sessions
@@ -185,6 +193,10 @@ type
       ## Loads waiting for the replay to be read.
     connected: bool
     error: string
+    connections: int
+      ## The stream connections its workers opened.
+    final: bool
+      ## Read once in a final state, not followed live (`mkSessionDone`).
 
   EndedWorker = object
     ## A session worker told to stop, kept until it has and joined then.
@@ -212,6 +224,10 @@ type
       ## When the next item's warmth changes (0 for none known).
     sessions: Table[string, SessionFollow]
       ## The followed sessions, by id.
+    sessionResetSubscribers: Table[string, Subscribers[StreamReset]]
+      ## Each session's reset subscribers (`subscribeSessionResets`), by id:
+      ## kept apart from the session's follow, which a subscriber may come
+      ## before.
     ended: seq[EndedWorker]
       ## Session workers told to stop that have not finished yet.
     closed: bool
@@ -344,28 +360,129 @@ proc readCount(client: HarborClient; args: StreamArgs): Message =
     result.text = error.msg
     result.missing = "(HTTP 404)" in error.msg
 
+const FinalStatuses = {fsCompleted, fsFinished, fsReclaimed, fsStopped,
+                       fsFailed, fsCancelled}
+  ## The states a session does not leave by itself: nothing more happens in
+  ## it unless it is resumed, which the lifecycle feed says.
+
+proc isFinal*(status: string): bool =
+  ## Whether `status` is a state a session does not leave by itself.
+  parseFleetStatus(status) in FinalStatuses
+
+proc statusOf(client: HarborClient; id: string): string =
+  ## The session's status ("" when it cannot be read).
+  try: client.fetchTaskReport(id).status
+  except CatchableError: ""
+
+proc readHistory(client: HarborClient; id: string; total: int;
+                 ok: var bool): seq[string] =
+  ## Every event of the session's history, oldest first, as JSON text, read
+  ## page by page (200, newest first). A page after the first asks for the
+  ## events up to and including the previous page's oldest millisecond, and
+  ## drops the ones it already has at that millisecond, so events sharing a
+  ## boundary millisecond are neither lost nor doubled. `ok` is false when
+  ## the events read are not the history's `total_count`.
+  var newestFirst: seq[string]
+  var before = 0'i64
+  var boundary: seq[string]
+    ## The events already read at the previous page's oldest millisecond.
+  ok = false
+  try:
+    while true:
+      let page = client.readEventHistoryJson(id, limit = 200,
+        before = (if before > 0: before + 1 else: 0'i64))
+      let events = page{"events"}
+      if events.isNil or events.kind != JArray or events.len == 0: break
+      var oldest = high(int64)
+      var atOldest: seq[string]
+      var added = 0
+      for event in events:
+        let text = $event
+        let at = event{"timestamp"}.getBiggestInt(0).int64
+        if before > 0 and at == before and text in boundary: continue
+        newestFirst.add text
+        inc added
+        if at < oldest:
+          oldest = at
+          atOldest = @[text]
+        elif at == oldest:
+          atOldest.add text
+      if not page{"has_more"}.getBool(false) or added == 0: break
+      if oldest == before: boundary.add atOldest
+      else: boundary = atOldest
+      before = oldest
+  except CatchableError:
+    return
+  ok = newestFirst.len == total
+  for i in countdown(newestFirst.high, 0): result.add newestFirst[i]
+
 proc followSession(args: StreamArgs) =
-  ## Follows one session's events until told to stop. First the history's
-  ## `total_count`, posted before any frame, so the host knows where the
-  ## stream's replay ends; then the stream from the session's start.
+  ## Follows one session's events until told to stop.
   ##
-  ## Interim, until Agent Harbor's session stream can be resumed (its live
-  ## frames carry no id after the first, and it replays an ended session in
-  ## another order than it sent it live): every reconnect reads the count
-  ## again, posts it as `mkSessionAgain`, and follows the stream from the
-  ## session's start once more, so the host reads the session again rather
-  ## than guessing where the last connection stopped.
+  ## First its count (the history's `total_count`), posted before any frame,
+  ## so the host knows where what follows ends. A session in a final state
+  ## is read once from its history and not followed (`mkSessionDone`): an
+  ## ended session's stream stays open and silent, and would stall and
+  ## reconnect for as long as its tab is open. Any other session is
+  ## followed live from its stream, which replays the session first.
+  ##
+  ## A reconnect cannot resume after the last event read: Agent Harbor's
+  ## session stream gives its live frames no id, and replays a session in
+  ## another order than it sent it live (interim, until it can be resumed).
+  ## So a reconnect reads the count again. Unchanged, the session is as the
+  ## host read it: the replay holds exactly the events read, and that many
+  ## frames are skipped, with no reset. Changed, the session is read again
+  ## from its start (`mkSessionAgain`), which resets that session's views.
   block:
     let shared = args.shared
     var client = clientOf(args.conn)
-    let first = client.readCount(args)
-    if args.halted: return
-    shared.post first
-    if not first.ok: return
+    var posted = args.alreadyRead
+      ## The frames posted (or, started again, the frames the host holds).
+    var lastCount = args.alreadyRead
+      ## The count read last: what an unchanged session still answers. Not
+      ## compared with `posted`: a daemon's stream and its history count a
+      ## session's events differently.
+    if posted == 0:
+      let first = client.readCount(args)
+      if args.halted: return
+      shared.post first
+      if not first.ok: return
+      let total = max(0, parseInt(first.text))
+      lastCount = total
+      let status = if args.followEnded: "" else: client.statusOf(args.sessionId)
+      if status.isFinal:
+        var complete = false
+        let events = client.readHistory(args.sessionId, total, complete)
+        if args.halted: return
+        if complete:
+          for data in events:
+            shared.post Message(kind: mkFrame, stream: skSession,
+              session: args.sessionId, event: "session", data: data)
+          shared.post Message(kind: mkSessionDone, stream: skSession,
+            session: args.sessionId, text: status)
+          return
+        # The history did not add up: read the stream's replay of the
+        # session once, then close it.
+        client.frameStreamTransport = nativeHarborFrameStream(args.readTimeoutMs)
+        try:
+          client.followSessionEvents(args.sessionId, proc(frame: SseFrame): bool =
+            if args.halted or posted >= total: return false
+            inc posted
+            shared.post Message(kind: mkFrame, stream: skSession,
+              session: args.sessionId, event: frame.event, data: frame.data,
+              id: frame.id)
+            posted < total)
+        except CatchableError:
+          discard
+        if not args.halted:
+          shared.post Message(kind: mkSessionDone, stream: skSession,
+            session: args.sessionId, text: status)
+        return
     client.frameStreamTransport = nativeHarborFrameStream(args.readTimeoutMs)
-    var again = false
+    var again = posted > 0
     var wait = args.minBackoffMs
     while not args.halted:
+      var skip = 0
       if again:
         let count = client.readCount(args)
         if args.halted: break
@@ -375,12 +492,19 @@ proc followSession(args: StreamArgs) =
           args.waitOrHalt(wait)
           wait = min(wait * 2, args.maxBackoffMs)
           continue
-        shared.post Message(kind: mkSessionAgain, stream: skSession,
-          session: args.sessionId, ok: true, text: count.text)
+        let total = max(0, parseInt(count.text))
+        if total == lastCount:
+          skip = posted       # unchanged: every frame was read
+        else:
+          shared.post Message(kind: mkSessionAgain, stream: skSession,
+            session: args.sessionId, ok: true, text: count.text)
+          posted = 0
+          lastCount = total
       again = true
       shared.post Message(kind: mkConnecting, stream: skSession,
                           session: args.sessionId)
       var delivered = false
+      var seen = 0
       try:
         client.followSessionEvents(args.sessionId, proc(frame: SseFrame): bool =
           if args.halted: return false
@@ -388,6 +512,9 @@ proc followSession(args: StreamArgs) =
             delivered = true
             shared.post Message(kind: mkConnected, stream: skSession,
                                 session: args.sessionId)
+          inc seen
+          if seen <= skip: return true
+          inc posted
           shared.post Message(kind: mkFrame, stream: skSession,
             session: args.sessionId, event: frame.event, data: frame.data,
             id: frame.id)
@@ -510,7 +637,8 @@ proc reapRetired() =
 proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
                         after = ""; readTimeoutMs = 30_000;
                         minBackoffMs = 250; maxBackoffMs = 30_000;
-                        fleetPageSize = 200): LiveDataSource =
+                        fleetPageSize = 200;
+                        followEnded = false): LiveDataSource =
   ## A source over the server at `baseUrl`, starting its stream workers now.
   ## `after` resumes the lifecycle feed from a cursor a previous source
   ## applied ("" for none). `readTimeoutMs` is how long a stream may stay
@@ -529,7 +657,7 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
     pendingPosts: initTable[int, CursorAnswerCallback](),
     streamArgs: StreamArgs(conn: conn, shared: shared,
       readTimeoutMs: readTimeoutMs, minBackoffMs: max(1, minBackoffMs),
-      maxBackoffMs: max(minBackoffMs, maxBackoffMs)))
+      maxBackoffMs: max(minBackoffMs, maxBackoffMs), followEnded: followEnded))
   result.states[skLifecycle].cursor = after
   for kind in [skLifecycle]:
     var thread: ref Thread[StreamArgs]
@@ -573,6 +701,8 @@ proc stopped*(source: LiveDataSource): bool =
     if not ended.worker.finished: return false
   true
 
+proc followAgain(source: LiveDataSource; id: string)
+
 proc deliverLifecycleFrame(source: LiveDataSource; message: Message) =
   let frame = lifecycleFrameOf(message.event, message.data, message.id)
   if frame.cursor.len > 0: source.states[skLifecycle].cursor = frame.cursor
@@ -582,6 +712,11 @@ proc deliverLifecycleFrame(source: LiveDataSource; message: Message) =
   if frame.event == "resync":
     discard source.resetSubscribers.broadcast(success(StreamReset(atMs: at,
       reason: "the server could not replay the feed (" & frame.reason & ")")))
+  # A session read once in a final state that leaves it is followed again.
+  if frame.sessionId.len > 0 and frame.status.len > 0 and
+     not frame.status.isFinal and source.sessions.hasKey(frame.sessionId) and
+     source.sessions[frame.sessionId].final:
+    source.followAgain(frame.sessionId)
 
 proc deliverInboxFrame(source: LiveDataSource; message: Message) =
   let notice = inboxNoticeOf(message.event, message.data, message.id)
@@ -655,16 +790,20 @@ proc deliverSessionCount(source: LiveDataSource; message: Message) =
 proc deliverSessionAgain(source: LiveDataSource; message: Message) =
   ## A followed session's stream reconnected and is read again from its
   ## start: what was read of it is dropped, the new count marks where the
-  ## new replay ends, and a reset tells the subscribers to load again.
+  ## new replay ends, and a reset tells that session's views to load again.
   if not source.sessions.hasKey(message.session): return
   source.sessions[message.session].events = @[]
   try:
     source.sessions[message.session].total = max(0, parseInt(message.text))
   except ValueError:
     source.sessions[message.session].total = 0
-  discard source.resetSubscribers.broadcast(success(StreamReset(atMs: nowMs(),
-    reason: SessionStreamResetReason & " (session " & message.session &
-      "); its events are read again from its start")))
+  # Only that session's views start over: the strip and the other views
+  # have their own feed, and nothing of theirs was void.
+  if source.sessionResetSubscribers.hasKey(message.session):
+    discard source.sessionResetSubscribers[message.session].broadcast(
+      success(StreamReset(atMs: nowMs(), reason: SessionStreamResetReason &
+        " (session " & message.session &
+        "); its events are read again from its start")))
 
 proc eventOf(data: string): JsonNode =
   ## A frame's event as the server sent it; an unreadable one still takes its
@@ -692,6 +831,8 @@ proc sessionState(source: LiveDataSource; message: Message) =
   ## A followed session's connection state.
   if not source.sessions.hasKey(message.session): return
   case message.kind
+  of mkConnecting:
+    inc source.sessions[message.session].connections
   of mkConnected:
     source.sessions[message.session].connected = true
     source.sessions[message.session].error = ""
@@ -741,6 +882,9 @@ proc pump*(source: LiveDataSource): int =
       source.deliverSessionCount(message)
     of mkSessionAgain:
       source.deliverSessionAgain(message)
+    of mkSessionDone:
+      if source.sessions.hasKey(message.session):
+        source.sessions[message.session].final = true
     of mkFrame:
       case message.stream
       of skLifecycle: source.deliverLifecycleFrame(message)
@@ -780,6 +924,7 @@ proc close*(source: LiveDataSource) =
   source.frameSubscribers = Subscribers[FleetFrame]()
   source.resetSubscribers = Subscribers[StreamReset]()
   source.noticeSubscribers = Subscribers[InboxNotice]()
+  source.sessionResetSubscribers.clear()
   var streams = source.streams
   var halts: seq[ptr Atomic[bool]]
   for follow in source.sessions.values:
@@ -878,6 +1023,28 @@ method subscribeInboxNotices*(source: LiveDataSource;
 # One session's activity
 # ---------------------------------------------------------------------------
 
+proc startSessionWorker(source: LiveDataSource; sessionId: string;
+                        halt: ptr Atomic[bool]; alreadyRead: int): ref Thread[StreamArgs] =
+  var args = source.streamArgs
+  args.kind = skSession
+  args.sessionId = sessionId
+  args.halt = halt
+  args.alreadyRead = alreadyRead
+  new result
+  createThread(result[], followStream, args)
+
+proc followAgain(source: LiveDataSource; id: string) =
+  ## Session `id`, read once in a final state, left it (the lifecycle feed
+  ## says): it is followed live from now on, its worker starting from the
+  ## events the host holds, which an unchanged count keeps.
+  if not source.sessions.hasKey(id) or not source.sessions[id].final: return
+  let old = source.sessions[id].worker
+  if not old.finished: return
+  joinThread(old[])
+  source.sessions[id].final = false
+  source.sessions[id].worker = source.startSessionWorker(id,
+    source.sessions[id].halt, source.sessions[id].events.len)
+
 method loadSessionEvents*(source: LiveDataSource; sessionId: string;
                           done: EventsCallback) =
   ## The session's events, oldest first, once its stream's replay has been
@@ -891,14 +1058,8 @@ method loadSessionEvents*(source: LiveDataSource; sessionId: string;
     source.sessions[sessionId].waiting.add done
     return
   let halt = cast[ptr Atomic[bool]](allocShared0(sizeof(Atomic[bool])))
-  var args = source.streamArgs
-  args.kind = skSession
-  args.sessionId = sessionId
-  args.halt = halt
-  var thread: ref Thread[StreamArgs]
-  new thread
-  createThread(thread[], followStream, args)
-  source.sessions[sessionId] = SessionFollow(worker: thread, halt: halt,
+  source.sessions[sessionId] = SessionFollow(
+    worker: source.startSessionWorker(sessionId, halt, 0), halt: halt,
     total: -1, waiting: @[done])
 
 proc following*(source: LiveDataSource; sessionId: string): bool =
@@ -911,3 +1072,21 @@ proc unfollowSession*(source: LiveDataSource; sessionId: string) =
   ## including what its worker had read and not yet delivered. A later load
   ## follows it again from its start.
   source.stopFollowing(sessionId)
+
+proc sessionConnections*(source: LiveDataSource; sessionId: string): int =
+  ## The stream connections opened for session `sessionId` (0 for a session
+  ## read once in a final state, or not followed).
+  if source.sessions.hasKey(sessionId): source.sessions[sessionId].connections
+  else: 0
+
+proc followedLive*(source: LiveDataSource; sessionId: string): bool =
+  ## Whether session `sessionId` is followed live (not read once in a final
+  ## state).
+  source.sessions.hasKey(sessionId) and not source.sessions[sessionId].final
+
+method subscribeSessionResets*(source: LiveDataSource; sessionId: string;
+    callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
+  ## Told when session `sessionId` is read again from its start (its stream
+  ## reconnected and its count changed).
+  source.sessionResetSubscribers.mgetOrPut(sessionId,
+    Subscribers[StreamReset]()).subscribe(callback)
