@@ -25,10 +25,16 @@
 ## closure records its failure in a global and the case still reports OK, so
 ## each case collects what it saw and asserts afterwards.
 ##
+## One test double: the last case runs against `support/fake_session_server`
+## (each route in the shape a real `ah` 0.6.17 answered), because it needs a
+## session in a final state that leaves it, which only a resumed session
+## does, and no probe session can be resumed (its task fails before its
+## agent starts).
+##
 ## When no `ah` binary is available every case fails with the reason printed:
 ## a skipped suite would read as a pass. Native only.
 
-import std/[algorithm, monotimes, os, strutils, times, unittest]
+import std/[algorithm, json, monotimes, os, sequtils, strutils, times, unittest]
 import isonim/core/[owner, signals]
 import nim_everywhere
 import nim_agent_harbor
@@ -36,6 +42,8 @@ import nim_agent_harbor/testing/real_server
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/live_source
 import nim_agents_isonim_viewmodels/agent_harbor/session_timeline_vm
+import nim_agents_isonim_viewmodels/agent_harbor/session_events
+import ./support/fake_session_server
 
 const apiKey = "viewmodels-live-activity-key"
 
@@ -394,3 +402,65 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       check source.following(id)
       check not live
       check source.sessionConnections(id) == 0
+
+suite "SessionTimelineVM over LiveDataSource: a final session comes back (fake server)":
+  test "a session read once in a final state is followed live when it leaves it":
+    proc stamped(i: int; event: JsonNode): JsonNode =
+      result = event.copy
+      result["timestamp"] = %(1_800_000_000_000'i64 + i * 1000)
+    let fake = startFakeSession("completed", @[
+      stamped(1, statusEvent("running")),
+      stamped(2, userInput("Add jitter to the upload client.")),
+      stamped(3, statusEvent("completed"))])
+    defer: fake.stop()
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000)
+    defer: source.close()
+    var before, after: seq[string]
+    var liveBefore, liveAfter, streamOpened, newLineDrawn = false
+    var streamsBefore, resets = 0
+    createRoot proc(disposeRoot: proc()) =
+      let mine = source.subscribeSessionResets(SessionId, proc(
+          answer: DataResult[StreamReset]): ProgressDelivery =
+        inc resets
+        pdUnchanged)
+      let vm = newSessionTimelineVM(source, SessionId)
+      vm.load()
+      discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+      source.settle(300)
+      before = vm.texts
+      liveBefore = source.followedLive(SessionId)
+      streamsBefore = streamsOpened()
+      setStatus("running")
+      liveAfter = source.pumpUntil(proc(): bool = source.followedLive(SessionId))
+      # The new event only once its stream is open: the restarted worker has
+      # read the count then, and finds it unchanged.
+      streamOpened = source.pumpUntil(proc(): bool = streamsOpened() >= 1)
+      source.settle(300)
+      appendEvent(stamped(4, userInput("Resumed: retry the slow uploads too.")))
+      newLineDrawn = source.pumpUntil(proc(): bool =
+        vm.texts.anyIt("Resumed" in it))
+      source.settle(500)
+      after = vm.texts
+      mine.cancel()
+      vm.dispose()
+      disposeRoot()
+    let fresh = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000)
+    defer: fresh.close()
+    var later: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(fresh, SessionId)
+      vm.load()
+      discard fresh.pumpUntil(proc(): bool = vm.state.val == asReady)
+      fresh.settle(500)
+      later = vm.texts
+      vm.dispose()
+      disposeRoot()
+    check before.len > 0
+    check not liveBefore
+    check streamsBefore == 0
+    check liveAfter
+    check streamOpened
+    check newLineDrawn
+    check resets == 0
+    check after.filterIt("Resumed" in it).len == 1
+    check after.sorted == later.sorted
