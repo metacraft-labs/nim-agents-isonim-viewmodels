@@ -92,6 +92,11 @@ type
     tabsRule*: TabsRule
     opened: seq[string]
       ## `tsOpenedOnly`: the opened sessions' ids, in the order opened.
+    openedRecords: Table[string, FleetSession]
+      ## `tsOpenedOnly`: each opened session's record as the directory last
+      ## held it, so its tab stays drawn while the directory does not hold
+      ## it (older than the listing's newest page, or not yet reloaded after
+      ## a reset). Only a removal frame or closing the tab drops it.
     serverTotal: int
       ## How many sessions the server had when the strip loaded (the
       ## listing's `total`), and how many the listing held: a source may
@@ -167,8 +172,9 @@ proc tabs*(vm: SessionTabStripVM): seq[SessionItem]
 proc activate*(vm: SessionTabStripVM; id: string): bool
 
 proc isTab(vm: SessionTabStripVM; id: string): bool =
-  vm.directory.find(id) >= 0 and
-    (vm.tabsRule == tsEveryListed or id in vm.opened)
+  case vm.tabsRule
+  of tsEveryListed: vm.directory.find(id) >= 0
+  of tsOpenedOnly: id in vm.opened
 
 proc keepActiveATab(vm: SessionTabStripVM) =
   ## When the active session is no tab any more, the first tab becomes
@@ -179,11 +185,7 @@ proc keepActiveATab(vm: SessionTabStripVM) =
     vm.activeId.val =
       if vm.directory.len > 0: vm.directory.sessions[0].id else: ""
   of tsOpenedOnly:
-    vm.activeId.val = ""
-    for id in vm.opened:
-      if vm.directory.find(id) >= 0:
-        vm.activeId.val = id
-        break
+    vm.activeId.val = if vm.opened.len > 0: vm.opened[0] else: ""
 
 proc resume*(vm: SessionTabStripVM; event: ResumeEvent): bool
 proc applyProgress*(vm: SessionTabStripVM; event: ProgressEvent): bool
@@ -237,11 +239,21 @@ proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool =
   ## session's listing entry (a new tab's title, origin and initiative), or
   ## one of a session's events (it starts or stops waiting on a question).
   ## True when the strip changed.
-  if not vm.directory.followFrame(vm.nowMs, frame): return false
-  if vm.tabsRule == tsOpenedOnly:
-    # A removed session's tab goes with it; were it listed again, it would
-    # be listed, not opened.
-    vm.opened.keepItIf(vm.directory.find(it) >= 0)
+  # A removed session's tab goes with it; were it listed again, it would be
+  # listed, not opened. Only the session the frame removes: an opened session
+  # the directory does not hold (older than the listing's newest page, or not
+  # yet reloaded after a reset) keeps its tab. Handled before the directory
+  # folds the frame, which ignores a removal of a session it does not hold.
+  var closedTab = false
+  if vm.tabsRule == tsOpenedOnly and frame.kind == ffLifecycle and
+     frame.lifecycle.kind == "session_removed":
+    let gone = frame.lifecycle.sessionId
+    if gone in vm.opened:
+      vm.opened.keepItIf(it != gone)
+      vm.openedRecords.del(gone)
+      closedTab = true
+  if not vm.directory.followFrame(vm.nowMs, frame) and not closedTab:
+    return false
   vm.keepActiveATab()
   vm.bump()
   true
@@ -288,6 +300,12 @@ proc restart*(vm: SessionTabStripVM) =
   vm.bump()
   vm.load()
 
+proc itemOf(vm: SessionTabStripVM; session: FleetSession;
+            active: string): SessionItem =
+  result = sessionItemOf(session, vm.nowMs, vm.policy, session.id == active)
+  if result.initiativeTitle.len == 0 and result.planId in vm.initiativeTitles:
+    result.initiativeTitle = vm.initiativeTitles[result.planId]
+
 proc itemAt(vm: SessionTabStripVM; i: int; active: string): SessionItem =
   result = sessionItemOf(vm.directory.sessions[i], vm.nowMs, vm.policy,
                          vm.directory.sessions[i].id == active)
@@ -306,7 +324,11 @@ proc tabs*(vm: SessionTabStripVM): seq[SessionItem] =
   of tsOpenedOnly:
     for id in vm.opened:
       let i = vm.directory.find(id)
-      if i >= 0: result.add vm.itemAt(i, active)
+      if i >= 0:
+        vm.openedRecords[id] = vm.directory.sessions[i]
+        result.add vm.itemAt(i, active)
+      elif id in vm.openedRecords:
+        result.add vm.itemOf(vm.openedRecords[id], active)
 
 proc listedSessions*(vm: SessionTabStripVM): seq[SessionItem] =
   ## Tracked: the session list, the switcher tabs are opened from: every
@@ -337,6 +359,7 @@ proc openSession*(vm: SessionTabStripVM; id: string): bool =
     discard vm.activate(id)
     return false
   vm.opened.add id
+  vm.openedRecords[id] = vm.directory.sessions[vm.directory.find(id)]
   vm.activeId.val = id
   vm.overflowOpen.val = false
   vm.bump()
@@ -453,6 +476,7 @@ proc close*(vm: SessionTabStripVM; id: string): bool =
       kind: "session_removed", sessionId: id))
   of tsOpenedOnly:
     vm.opened.delete(vm.opened.find(id))
+    vm.openedRecords.del(id)
   vm.bump()
   true
 

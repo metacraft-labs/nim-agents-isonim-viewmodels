@@ -142,6 +142,30 @@ suite "opened-only session strip":
     check log[1].tabs == @["b"]
     check log[1].listed == @["a"]
 
+  test "an opened tab the listing no longer holds survives the frames that follow":
+    # A reset reloads the listing, which holds only the server's newest
+    # sessions: an opened session older than those is not in it. The tab
+    # stays until the server removes the session; a frame about another
+    # session (here, one created) changes nothing about it.
+    var after: Seen
+    var removedAfter: Seen
+    createRoot proc(disposeRoot: proc()) =
+      let source = newSnapshotDataSource(fleet("a", "b"))
+      let vm = newSessionTabStripVM(source, tabs = tsOpenedOnly)
+      vm.load()
+      discard vm.openSession("a")
+      source.snapshot = fleet("b")        # "a" is no longer listed
+      vm.restart()
+      discard vm.applyFleetFrame(created("c"))
+      after = vm.seen
+      discard vm.applyFleetFrame(removed("a"))
+      removedAfter = vm.seen
+      vm.dispose()
+      disposeRoot()
+    check after.tabs == @["a"]
+    check "a" notin after.listed
+    check removedAfter.tabs.len == 0
+
   test "the list says when it holds only the newest part of the fleet":
     var notes: seq[string]
     var fleetOf3 = fleet("a", "b", "c")
