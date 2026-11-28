@@ -249,3 +249,46 @@ suite "SessionTimelineVM over LiveDataSource":
         disposeRoot()
       check state == asError
       check "401" in error
+
+suite "SessionTimelineVM over LiveDataSource: a dropped session stream":
+  # Interim, until Agent Harbor's session stream can be resumed: its live
+  # frames carry no id after the first, and its replay is ordered unlike the
+  # live stream, so a reconnect cannot pick up where the last connection
+  # stopped. The source reads the session again from its start and says so
+  # with a reset, and the timeline loads again.
+  test "a dropped connection causes exactly one reset and no doubled lines":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let id = server.createSession("dropped probe")
+      server.waitForEnd(id)
+      # An ended session's stream stays open and silent, so a short read
+      # deadline drops it; the long wait before reconnecting leaves one
+      # reconnect in the window below.
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
+        readTimeoutMs = 1500, minBackoffMs = 4000, maxBackoffMs = 4000)
+      defer: source.close()
+      var sessionResets = 0
+      var before, after: seq[string]
+      var readyAgain = false
+      createRoot proc(disposeRoot: proc()) =
+        let resets = source.subscribeResets(proc(
+            answer: DataResult[StreamReset]): ProgressDelivery =
+          if answer.ok and SessionStreamResetReason in answer.value.reason:
+            inc sessionResets
+          pdUnchanged)
+        let vm = newSessionTimelineVM(source, id)
+        vm.load()
+        discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+        before = vm.texts
+        discard source.pumpUntil(proc(): bool = sessionResets > 0, seconds = 20)
+        readyAgain = source.pumpUntil(proc(): bool = vm.state.val == asReady)
+        source.settle(2000)
+        after = vm.texts
+        resets.cancel()
+        vm.dispose()
+        disposeRoot()
+      check before.len > 0
+      check sessionResets == 1
+      check readyAgain
+      check after == before
