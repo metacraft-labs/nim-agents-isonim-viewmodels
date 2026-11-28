@@ -10,6 +10,11 @@
 ## error). Frames and listings are decoded only where they are delivered, so
 ## both sides of the boundary agree on the wire by construction.
 ##
+## The inbox (CTF-M7) travels the same way: the inbox stream's frames
+## (`hsInbox`), a read's answer (`hmInboxRead`, by the window's load id), a
+## cursor post's answer (`hmCursorAnswer`, by the window's post id), and
+## `hmStreamGone` when the server does not serve the inbox stream.
+##
 ## The text is one JSON object per message. Pure: native and JavaScript.
 
 import std/[json, strutils]
@@ -18,6 +23,7 @@ type
   HostStream* = enum
     ## A stream the host follows.
     hsLifecycle = "lifecycle"  ## `GET /api/v1/session-lifecycle/events`
+    hsInbox = "inbox"          ## `GET /api/v1/inbox/events`
 
   HostMessageKind* = enum
     hmConnecting = "connecting"     ## the host opens a connection
@@ -26,6 +32,12 @@ type
     hmFrame = "frame"               ## one feed frame: `event`, `data`, `id`
     hmFleet = "fleet"               ## a listing answered: `ok`, then `text`
                                     ## is the JSON body or the error
+    hmInboxRead = "inbox-read"      ## an inbox read answered (`loadId`), as
+                                    ## `hmFleet`
+    hmCursorAnswer = "cursor-answer"  ## a cursor post answered (`loadId` is
+                                      ## the post's), as `hmFleet`
+    hmStreamGone = "stream-gone"    ## the server does not serve the stream;
+                                    ## `text` says why; it is not asked again
 
   HostMessage* = object
     kind*: HostMessageKind
@@ -33,18 +45,18 @@ type
     event*, data*, id*: string
     ok*: bool
     text*: string
-    loadId*: int            ## which load a listing answers
+    loadId*: int            ## which load a listing (or read, or post) answers
 
 proc toJson*(message: HostMessage): JsonNode =
   result = %*{"kind": $message.kind, "stream": $message.stream}
   case message.kind
   of hmConnecting, hmConnected: discard
-  of hmDisconnected: result["text"] = %message.text
+  of hmDisconnected, hmStreamGone: result["text"] = %message.text
   of hmFrame:
     result["event"] = %message.event
     result["data"] = %message.data
     result["id"] = %message.id
-  of hmFleet:
+  of hmFleet, hmInboxRead, hmCursorAnswer:
     result["loadId"] = %message.loadId
     result["ok"] = %message.ok
     result["text"] = %message.text
@@ -79,7 +91,7 @@ proc hostMessageFromJson*(node: JsonNode): HostMessage =
   result.data = node.stringField("data")
   result.id = node.stringField("id")
   result.text = node.stringField("text")
-  if result.kind == hmFleet:
+  if result.kind in {hmFleet, hmInboxRead, hmCursorAnswer}:
     let loadId = node{"loadId"}
     if loadId.isNil or loadId.kind != JInt:
       raise newException(ValueError, "a listing's message names no load")

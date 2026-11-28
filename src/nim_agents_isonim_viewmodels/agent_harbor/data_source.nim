@@ -562,6 +562,27 @@ method subscribeInbox*(source: AgentHarborDataSource;
   ## them.
   endedSubscription[InboxEvent](callback, source.unsupported("inbox events"))
 
+proc inboxReadResult*(ok: bool; text: string): DataResult[InboxRead] =
+  ## A read's answer as a source's worker or host carries it: `ok`, then the
+  ## JSON body or the error. An unreadable body is an error, never an empty
+  ## inbox.
+  if not ok: return failure[InboxRead](text)
+  try:
+    success(inboxReadFromJson(parseJson(text)))
+  except:
+    # A bare `except`: on the JavaScript backend `parseJson` throws the
+    # engine's own `SyntaxError`, which no Nim exception type catches.
+    failure[InboxRead]("unreadable inbox: " & getCurrentExceptionMsg())
+
+proc cursorAnswerResult*(ok: bool; text: string): DataResult[CursorAnswer] =
+  ## A cursor post's answer as a source's worker or host carries it, as
+  ## `inboxReadResult`.
+  if not ok: return failure[CursorAnswer](text)
+  try:
+    success(cursorAnswerFromJson(parseJson(text)))
+  except:
+    failure[CursorAnswer]("unreadable cursor answer: " & getCurrentExceptionMsg())
+
 method loadInboxRead*(source: AgentHarborDataSource; cursorName: string;
                       done: InboxReadCallback) {.base.} =
   ## The inbox with the cursor `cursorName` and the targets of its next

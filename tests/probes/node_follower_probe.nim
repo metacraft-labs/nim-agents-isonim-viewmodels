@@ -8,12 +8,15 @@
 ##
 ## Commands, one per line on stdin: `load <id> <pageSize>`, `close` (the
 ## follower stops; the probe writes `{"probe":"closed"}` once `close`
-## returns) and `exit`.
+## returns) and `exit`. For the inbox (CTF-M7): `inbox-follow`,
+## `inbox-read <id> <cursor>` and `inbox-post <id> <cursor> <next|prev>
+## <expectedVersion> <landedOn, or ->`.
 ##
 ## Compile: `nim js -d:nodejs`; run: `node <probe>.js ...`.
 
 import std/strutils
 import nim_agent_harbor
+import nim_agents/agent_harbor/inbox_cursor
 import nim_agents_isonim_viewmodels/agent_harbor/node_follower
 
 proc argv(i: int): cstring {.importjs: "(process.argv[# + 2] || '')".}
@@ -56,6 +59,15 @@ onStdinLine(proc(line: cstring) =
   case words[0]
   of "load":
     follower.load(parseInt(words[1]), parseInt(words[2]))
+  of "inbox-follow":
+    follower.followInbox()
+  of "inbox-read":
+    follower.readInbox(parseInt(words[1]), words[2])
+  of "inbox-post":
+    follower.postCursor(parseInt(words[1]), words[2], CursorPost(
+      direction: (if words[3] == "next": pdNext else: pdPrev),
+      expectedVersion: parseBiggestInt(words[4]),
+      landedOn: (if words[5] == "-": "" else: words[5])))
   of "close":
     follower.close()
     appendLine(outFile, """{"probe":"closed"}""")

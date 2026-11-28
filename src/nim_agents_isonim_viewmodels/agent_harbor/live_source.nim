@@ -703,24 +703,12 @@ proc sessionState(source: LiveDataSource; message: Message) =
 proc answerInboxRead(source: LiveDataSource; message: Message) =
   var done: InboxReadCallback
   if not source.pendingReads.pop(message.loadId, done): return
-  if not message.ok:
-    done(failure[InboxRead](message.text))
-    return
-  try:
-    done(success(inboxReadFromJson(parseJson(message.text))))
-  except CatchableError as error:
-    done(failure[InboxRead]("unreadable inbox: " & error.msg))
+  done(inboxReadResult(message.ok, message.text))
 
 proc answerCursorPost(source: LiveDataSource; message: Message) =
   var done: CursorAnswerCallback
   if not source.pendingPosts.pop(message.loadId, done): return
-  if not message.ok:
-    done(failure[CursorAnswer](message.text))
-    return
-  try:
-    done(success(cursorAnswerFromJson(parseJson(message.text))))
-  except CatchableError as error:
-    done(failure[CursorAnswer]("unreadable cursor answer: " & error.msg))
+  done(cursorAnswerResult(message.ok, message.text))
 
 proc pump*(source: LiveDataSource): int =
   ## Delivers what the workers have posted, on the caller's thread: frames

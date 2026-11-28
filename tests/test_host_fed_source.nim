@@ -228,3 +228,128 @@ suite "the messages, as IPC carries them":
       except ValueError as error:
         refused = error.msg.len > 0
       check refused
+
+# ---------------------------------------------------------------------------
+# The inbox (CTF-M7)
+# ---------------------------------------------------------------------------
+
+const
+  inboxBody = """{"items": [], "generatedAt": "2026-11-28T08:05:00Z",
+    "cursor": {"name": "default", "itemId": null, "visitedDepth": 0,
+               "cursorVersion": 0},
+    "ahead": {"next": [], "prev": [], "basedOn": 0}}"""
+  answerBody = """{"item": null, "visitedDepth": 0, "cursorVersion": 1,
+    "ahead": {"next": [], "prev": [], "basedOn": 1}}"""
+
+type InboxAsked = ref object
+  reads: seq[tuple[id: int, cursor: string]]
+  posts: seq[tuple[id: int, cursor: string, post: CursorPost]]
+  follows: int
+
+proc inboxAsker(asked: InboxAsked): InboxRequests =
+  proc read(id: int; cursor: string) = asked.reads.add (id, cursor)
+  proc post(id: int; cursor: string; post: CursorPost) =
+    asked.posts.add (id, cursor, post)
+  proc follow() = inc asked.follows
+  InboxRequests(read: read, post: post, follow: follow)
+
+proc inboxFrame(event, data, id: string): HostMessage =
+  HostMessage(kind: hmFrame, stream: hsInbox, event: event, data: data, id: id)
+
+suite "a window's inbox, fed by its host":
+  test "a read asks the host and is answered by its id; an unknown id is not":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker, inbox = asked.inboxAsker)
+    var answered: seq[DataResult[InboxRead]]
+    source.loadInboxRead("default", proc(a: DataResult[InboxRead]) = answered.add a)
+    let other = source.deliver(viaIpc(HostMessage(kind: hmInboxRead,
+      loadId: asked.reads[0].id + 100, ok: true, text: inboxBody)))
+    let mine = source.deliver(viaIpc(HostMessage(kind: hmInboxRead,
+      loadId: asked.reads[0].id, ok: true, text: inboxBody)))
+    check asked.reads.len == 1
+    check asked.reads[0].cursor == "default"
+    check not other
+    check mine
+    check answered.len == 1
+    check answered[0].ok
+    check answered[0].value.cursor.known
+    check answered[0].value.cursor.cursorVersion == 0
+
+  test "a refused or unreadable read is an error, never an empty inbox":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker, inbox = asked.inboxAsker)
+    var answered: seq[DataResult[InboxRead]]
+    for _ in 0 ..< 2:
+      source.loadInboxRead("default", proc(a: DataResult[InboxRead]) = answered.add a)
+    discard source.deliver(viaIpc(HostMessage(kind: hmInboxRead,
+      loadId: asked.reads[0].id, ok: false, text: "HTTP 401")))
+    discard source.deliver(viaIpc(HostMessage(kind: hmInboxRead,
+      loadId: asked.reads[1].id, ok: true, text: "not json")))
+    check answered.len == 2
+    check not answered[0].ok and "401" in answered[0].error
+    check not answered[1].ok and "unreadable inbox" in answered[1].error
+
+  test "a press asks the host, in order, and is answered by its id":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker, inbox = asked.inboxAsker)
+    var answers: seq[DataResult[CursorAnswer]]
+    source.postInboxCursor("default", CursorPost(direction: pdNext, landedOn: "a"),
+      proc(a: DataResult[CursorAnswer]) = answers.add a)
+    source.postInboxCursor("default", CursorPost(direction: pdPrev, landedOn: "b"),
+      proc(a: DataResult[CursorAnswer]) = answers.add a)
+    discard source.deliver(viaIpc(HostMessage(kind: hmCursorAnswer,
+      loadId: asked.posts[0].id, ok: true, text: answerBody)))
+    discard source.deliver(viaIpc(HostMessage(kind: hmCursorAnswer,
+      loadId: asked.posts[1].id, ok: false, text: "HTTP 409")))
+    check asked.posts.mapIt(it.post.landedOn) == @["a", "b"]
+    check asked.posts[1].post.direction == pdPrev
+    check answers.len == 2
+    check answers[0].ok and answers[0].value.cursorVersion == 1
+    check not answers[1].ok and "409" in answers[1].error
+
+  test "the stream is asked for once, its frames are notices, and a gone stream is said":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker, inbox = asked.inboxAsker)
+    var notices: seq[InboxNotice]
+    discard source.subscribeInboxNotices(proc(n: DataResult[InboxNotice]): ProgressDelivery =
+      if n.ok: notices.add n.value
+      pdApplied)
+    discard source.subscribeInboxNotices(proc(n: DataResult[InboxNotice]): ProgressDelivery =
+      pdApplied)
+    discard source.deliver(viaIpc(inboxFrame("resync", """{"reason":"connected"}""", "e:0")))
+    discard source.deliver(viaIpc(inboxFrame("changed",
+      """{"reasons":["cursor"],"cursors":[],"nextChangeAt":"2030-01-01T00:00:00Z"}""", "e:1")))
+    let early = source.tick(nowMs = 1_000)
+    let due = source.tick(nowMs = 2_000_000_000_000)
+    discard source.deliver(viaIpc(HostMessage(kind: hmStreamGone, stream: hsInbox,
+      text: "the server does not serve the inbox stream (HTTP 404)")))
+    check asked.follows == 1
+    check notices.len == 3
+    check notices[0].kind == inResync
+    check notices[1].kind == inChanged
+    check notices[2].kind == inChanged and notices[2].reasons == @["nextChangeAt"]
+    check not early
+    check due
+    check source.cursor(hsInbox) == "e:1"
+    check "404" in source.lastError(hsInbox)
+
+  test "closed: a read and a press answer an error and ask the host nothing":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker, inbox = asked.inboxAsker)
+    source.close()
+    var readError, postError = ""
+    source.loadInboxRead("default", proc(a: DataResult[InboxRead]) = readError = a.error)
+    source.postInboxCursor("default", CursorPost(direction: pdNext),
+      proc(a: DataResult[CursorAnswer]) = postError = a.error)
+    check "closed" in readError
+    check "closed" in postError
+    check asked.reads.len == 0 and asked.posts.len == 0
+
+  test "with no inbox requests, the inbox is the base source's (the fleet-only window)":
+    let asked = InboxAsked()
+    let source = newHostFedDataSource(Asked().asker)
+    var postError = ""
+    source.postInboxCursor("default", CursorPost(direction: pdNext),
+      proc(a: DataResult[CursorAnswer]) = postError = a.error)
+    check "does not provide" in postError
+    check asked.posts.len == 0
