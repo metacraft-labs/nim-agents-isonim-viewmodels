@@ -17,6 +17,32 @@
 ##   `resync`: the server could not replay from the source's cursor (or the
 ##   source had none), so what a subscriber folded may be stale and it loads
 ##   again. The first connection always starts with one.
+## - The inbox and its cursor (CTF-M7): `loadInboxRead` answers from
+##   `GET /api/v1/inbox?cursor=<name>`; `postInboxCursor` sends
+##   `POST /api/v1/inbox/cursors/{name}/next` or `/prev` on one poster worker,
+##   in the order pressed, so a viewmodel never waits on it;
+##   `subscribeInboxNotices` delivers each frame of
+##   `GET /api/v1/inbox/events` as an `InboxNotice`, and a notice whose
+##   `nextChangeAt` passes (an item's time-based warmth changes) as a
+##   `changed` notice of its own, so a viewmodel reads the inbox again. The
+##   inbox stream starts with its first subscriber; a server that answers it
+##   404 has no inbox stream, which the source says (`lastError(skInbox)`)
+##   and stops asking for.
+## - One session's activity (CTF-M3): `loadSessionEvents` reads the session's
+##   `total_count` (`GET /api/v1/sessions/{id}/events/history`) and then
+##   follows `GET /api/v1/sessions/{id}/events` from its start, on a worker of
+##   the session's own. The stream replays the whole session first: its first
+##   `total_count` frames answer the load as the history's `rawEvents`,
+##   oldest first, and every later frame is delivered to
+##   `subscribeFleetFrames` as an `ffEvent` frame numbered by its place in the
+##   session (`total_count` + 1 onwards), so a timeline skips none and doubles
+##   none. The source counts frames and does no arithmetic on ids. A session
+##   stays followed (`following`) until `unfollowSession`, and a later load of
+##   it answers from what was read. When its stream reconnects, the session
+##   is read again from its start and a `StreamReset` whose reason holds
+##   `SessionStreamResetReason` says so (interim, until the server's session
+##   stream can be resumed). A session the server does not know is
+##   answered `missing`; a refused history is an error that names it.
 ## - Every other load and subscription answers through the base methods,
 ##   that the source does not provide it, so nothing renders as empty.
 ##
@@ -44,24 +70,31 @@
 ##
 ## **Streams.** Each followed stream is a `StreamKind` with its own worker,
 ## connection state and cursor; its messages carry the kind, and `pump()`
-## dispatches on it. The lifecycle feed is the only kind today; another
-## stream (the inbox's) is one more kind, one more branch in `followStream`
-## and in `pump()`, and the subscriptions it serves.
+## dispatches on it. The lifecycle feed starts with the source; the inbox's
+## starts with its first subscriber.
 ##
 ## Native only: the JavaScript front-end is fed by its host.
 
 when defined(js):
   {.error: "the live Agent Harbor data source is native only".}
 
-import std/[atomics, json, os, tables, times]
+import std/[atomics, json, os, strutils, tables, times]
 import nim_agent_harbor
-import nim_agents/agent_harbor/[fleet_records, fleet_fold]
+import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor]
 import ./data_source
+
+const
+  SessionStreamResetReason* = "a session's event stream reconnected"
+    ## In the reason of the reset the source sends when a followed session's
+    ## stream reconnects and the session is read again from its start.
 
 type
   StreamKind* = enum
     ## A stream the source follows, each on its own worker.
     skLifecycle = "lifecycle"  ## `GET /api/v1/session-lifecycle/events`
+    skInbox = "inbox"          ## `GET /api/v1/inbox/events`
+    skSession = "session"      ## `GET /api/v1/sessions/{id}/events`, one per
+                               ## followed session
 
   MessageKind = enum
     mkConnecting   ## the feed worker opens a connection
@@ -70,19 +103,38 @@ type
     mkFrame        ## one feed frame: `event`, `data`, `id`
     mkFleet        ## a listing answered: `ok`, then `text` is the JSON body
                    ## or the error
+    mkInboxRead    ## an inbox read answered (`loadId`), as `mkFleet`
+    mkCursorAnswer ## a cursor post answered (`loadId` is the post's), as
+                   ## `mkFleet`
+    mkStreamGone   ## the server does not serve the stream: `text` says why
+    mkSessionCount ## a followed session's history count: `ok`, then `text` is
+                   ## the count or the error (`missing` for an unknown session)
+    mkSessionAgain ## a followed session's stream reconnected and is read
+                   ## again from its start: `text` is the history's new count
 
   Message = object
     kind: MessageKind
     stream: StreamKind     ## which stream posted it (stream messages)
+    session: string        ## the session of an `skSession` stream's message
     event, data, id: string
-    ok: bool
+    ok, missing: bool
     text: string
     loadId: int
+
+  PostJob = object
+    ## One cursor post for the poster worker.
+    id: int
+    cursorName: string
+    direction: PressDirection
+    expectedVersion: int64
+    landedOn: string
 
   Shared = object
     ## What the host and the workers share. Allocated in shared memory and
     ## freed only when every worker that holds it has been joined.
     channel: Channel[Message]
+    posts: Channel[PostJob]
+      ## The cursor posts, in the order pressed, for the poster worker.
     stop: Atomic[bool]
 
   Connection = object
@@ -96,18 +148,48 @@ type
     shared: ptr Shared
     after: string
     readTimeoutMs, minBackoffMs, maxBackoffMs: int
+    sessionId: string
+      ## The session an `skSession` worker follows.
+    halt: ptr Atomic[bool]
+      ## An `skSession` worker's own stop, set by `unfollowSession` (nil for
+      ## the source's other streams, which stop with the source).
+
+  LoadWork = enum
+    lwFleet      ## read the newest page of sessions
+    lwInboxRead  ## read the inbox with a cursor
+    lwPoster     ## send the cursor posts until the source closes
 
   LoadArgs = object
     conn: Connection
     shared: ptr Shared
     loadId: int
     pageSize: int
+    work: LoadWork
+    cursorName: string
 
   StreamState = object
     connected: bool
     error: string
     connections: int
     cursor: string
+
+  SessionFollow = object
+    ## A followed session, on the host's side.
+    worker: ref Thread[StreamArgs]
+    halt: ptr Atomic[bool]
+    total: int
+      ## The history's `total_count` (-1 until the worker has read it).
+    events: seq[JsonNode]
+      ## Every frame read, oldest first: the replay, then what followed.
+    waiting: seq[EventsCallback]
+      ## Loads waiting for the replay to be read.
+    connected: bool
+    error: string
+
+  EndedWorker = object
+    ## A session worker told to stop, kept until it has and joined then.
+    worker: ref Thread[StreamArgs]
+    halt: ptr Atomic[bool]
 
   LiveDataSource* = ref object of AgentHarborDataSource
     conn: Connection
@@ -120,6 +202,18 @@ type
     pageSize: int
     frameSubscribers: Subscribers[FleetFrame]
     resetSubscribers: Subscribers[StreamReset]
+    noticeSubscribers: Subscribers[InboxNotice]
+    pendingReads: Table[int, InboxReadCallback]
+    pendingPosts: Table[int, CursorAnswerCallback]
+    streamArgs: StreamArgs
+      ## The settings the source's streams start with.
+    inboxStarted, posterStarted: bool
+    nextInboxChangeMs: int64
+      ## When the next item's warmth changes (0 for none known).
+    sessions: Table[string, SessionFollow]
+      ## The followed sessions, by id.
+    ended: seq[EndedWorker]
+      ## Session workers told to stop that have not finished yet.
     closed: bool
 
   Retired = object
@@ -127,6 +221,8 @@ type
     shared: ptr Shared
     streams: seq[ref Thread[StreamArgs]]
     loads: seq[ref Thread[LoadArgs]]
+    halts: seq[ptr Atomic[bool]]
+      ## The session workers' stops, freed with the channel.
 
 var retired {.threadvar.}: seq[Retired]
 
@@ -187,16 +283,181 @@ proc followLifecycle(args: StreamArgs) =
       shared.waitOrStop(wait)
       if not delivered: wait = min(wait * 2, args.maxBackoffMs)
 
+proc followInboxStream(args: StreamArgs) =
+  ## Follows the inbox stream until told to stop, reconnecting with the id of
+  ## the last frame read (the stream starts over with a `resync` either way).
+  ## A server that answers 404 has no inbox stream: said once, then left.
+  block:
+    var client = clientOf(args.conn)
+    client.frameStreamTransport = nativeHarborFrameStream(args.readTimeoutMs)
+    let shared = args.shared
+    var lastId = args.after
+    var wait = args.minBackoffMs
+    while not shared.stopping:
+      shared.post Message(kind: mkConnecting, stream: args.kind)
+      var delivered = false
+      try:
+        client.followInbox(proc(frame: SseFrame): bool =
+          if shared.stopping: return false
+          if not delivered:
+            delivered = true
+            shared.post Message(kind: mkConnected, stream: args.kind)
+          if frame.id.len > 0: lastId = frame.id
+          shared.post Message(kind: mkFrame, stream: args.kind, event: frame.event,
+            data: frame.data, id: frame.id)
+          true, lastEventId = lastId)
+        if not shared.stopping:
+          shared.post Message(kind: mkDisconnected, stream: args.kind,
+            text: "the inbox stream ended")
+      except CatchableError as error:
+        if shared.stopping: break
+        if "(HTTP 404)" in error.msg:
+          shared.post Message(kind: mkStreamGone, stream: args.kind,
+            text: "the server does not serve the inbox stream: " & error.msg)
+          break
+        shared.post Message(kind: mkDisconnected, stream: args.kind,
+          text: error.msg)
+      if delivered: wait = args.minBackoffMs
+      shared.waitOrStop(wait)
+      if not delivered: wait = min(wait * 2, args.maxBackoffMs)
+
+proc halted(args: StreamArgs): bool =
+  ## Whether the worker must stop: its source closed, or (a session's worker)
+  ## the session is no longer followed.
+  args.shared.stopping or (not args.halt.isNil and args.halt[].load())
+
+proc waitOrHalt(args: StreamArgs; ms: int) =
+  var left = ms
+  while left > 0 and not args.halted:
+    sleep(min(left, 20))
+    left -= 20
+
+proc readCount(client: HarborClient; args: StreamArgs): Message =
+  ## The session's history count, as a `mkSessionCount` message.
+  result = Message(kind: mkSessionCount, stream: skSession,
+                   session: args.sessionId)
+  try:
+    let history = client.readEventHistoryJson(args.sessionId, limit = 1)
+    result.text = $history{"total_count"}.getInt(0)
+    result.ok = true
+  except CatchableError as error:
+    result.text = error.msg
+    result.missing = "(HTTP 404)" in error.msg
+
+proc followSession(args: StreamArgs) =
+  ## Follows one session's events until told to stop. First the history's
+  ## `total_count`, posted before any frame, so the host knows where the
+  ## stream's replay ends; then the stream from the session's start.
+  ##
+  ## Interim, until Agent Harbor's session stream can be resumed (its live
+  ## frames carry no id after the first, and it replays an ended session in
+  ## another order than it sent it live): every reconnect reads the count
+  ## again, posts it as `mkSessionAgain`, and follows the stream from the
+  ## session's start once more, so the host reads the session again rather
+  ## than guessing where the last connection stopped.
+  block:
+    let shared = args.shared
+    var client = clientOf(args.conn)
+    let first = client.readCount(args)
+    if args.halted: return
+    shared.post first
+    if not first.ok: return
+    client.frameStreamTransport = nativeHarborFrameStream(args.readTimeoutMs)
+    var again = false
+    var wait = args.minBackoffMs
+    while not args.halted:
+      if again:
+        let count = client.readCount(args)
+        if args.halted: break
+        if not count.ok:
+          shared.post Message(kind: mkDisconnected, stream: skSession,
+            session: args.sessionId, text: count.text)
+          args.waitOrHalt(wait)
+          wait = min(wait * 2, args.maxBackoffMs)
+          continue
+        shared.post Message(kind: mkSessionAgain, stream: skSession,
+          session: args.sessionId, ok: true, text: count.text)
+      again = true
+      shared.post Message(kind: mkConnecting, stream: skSession,
+                          session: args.sessionId)
+      var delivered = false
+      try:
+        client.followSessionEvents(args.sessionId, proc(frame: SseFrame): bool =
+          if args.halted: return false
+          if not delivered:
+            delivered = true
+            shared.post Message(kind: mkConnected, stream: skSession,
+                                session: args.sessionId)
+          shared.post Message(kind: mkFrame, stream: skSession,
+            session: args.sessionId, event: frame.event, data: frame.data,
+            id: frame.id)
+          true)
+        if not args.halted:
+          shared.post Message(kind: mkDisconnected, stream: skSession,
+            session: args.sessionId, text: "the session's stream ended")
+      except CatchableError as error:
+        if args.halted: break
+        shared.post Message(kind: mkDisconnected, stream: skSession,
+          session: args.sessionId, text: error.msg)
+      if delivered: wait = args.minBackoffMs
+      args.waitOrHalt(wait)
+      if not delivered: wait = min(wait * 2, args.maxBackoffMs)
+
 proc followStream(args: StreamArgs) {.thread.} =
   ## A stream worker: follows the stream its kind names.
   {.cast(gcsafe).}:
     case args.kind
     of skLifecycle: followLifecycle(args)
+    of skInbox: followInboxStream(args)
+    of skSession: followSession(args)
+
+proc readInbox(args: LoadArgs) =
+  ## Reads the inbox with the cursor and posts the answer as JSON text.
+  var message = Message(kind: mkInboxRead, loadId: args.loadId)
+  try:
+    message.text = $clientOf(args.conn).getInbox(
+      InboxQuery(cursor: args.cursorName))
+    message.ok = true
+  except CatchableError as error:
+    message.text = error.msg
+  if not args.shared.stopping:
+    args.shared.post message
+
+proc sendPosts(args: LoadArgs) =
+  ## The poster: sends the cursor posts one at a time, in the order they were
+  ## pressed, until the source closes, and posts each answer as JSON text.
+  let client = clientOf(args.conn)
+  let shared = args.shared
+  while not shared.stopping:
+    let (got, job) = shared.posts.tryRecv()
+    if not got:
+      shared.waitOrStop(10)
+      continue
+    var message = Message(kind: mkCursorAnswer, loadId: job.id)
+    try:
+      let direction = if job.direction == pdNext: icNext else: icPrev
+      message.text = $client.moveInboxCursor(job.cursorName,
+        cursorMove(direction, job.expectedVersion, job.landedOn))
+      message.ok = true
+    except CatchableError as error:
+      message.text = error.msg
+    if not shared.stopping:
+      shared.post message
+
+proc listFleet(args: LoadArgs)
 
 proc loadOnce(args: LoadArgs) {.thread.} =
-  ## A listing worker: read the newest page and post it as JSON text, with
-  ## the server's total.
+  ## A load worker: a listing, an inbox read, or the poster.
   {.cast(gcsafe).}:
+    case args.work
+    of lwFleet: listFleet(args)
+    of lwInboxRead: readInbox(args)
+    of lwPoster: sendPosts(args)
+
+proc listFleet(args: LoadArgs) =
+  ## A listing: read the newest page and post it as JSON text, with the
+  ## server's total.
+  block:
     var message = Message(kind: mkFleet, loadId: args.loadId)
     try:
       let page = clientOf(args.conn).listSessions(
@@ -235,7 +496,9 @@ proc reapRetired() =
     entry.streams = streams
     if entry.streams.len == 0 and entry.loads.len == 0:
       entry.shared.channel.close()
+      entry.shared.posts.close()
       deallocShared(entry.shared)
+      for halt in entry.halts: deallocShared(halt)
     else:
       kept.add entry
   retired = kept
@@ -257,12 +520,18 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
   reapRetired()
   let shared = cast[ptr Shared](allocShared0(sizeof(Shared)))
   shared.channel.open()
+  shared.posts.open()
   let conn = Connection(baseUrl: baseUrl, authKind: auth.kind, token: auth.token)
   result = LiveDataSource(label: "live: " & baseUrl, conn: conn,
     shared: shared, pendingLoads: initTable[int, FleetCallback](),
-    pageSize: clamp(fleetPageSize, 1, 200))
+    pageSize: clamp(fleetPageSize, 1, 200),
+    pendingReads: initTable[int, InboxReadCallback](),
+    pendingPosts: initTable[int, CursorAnswerCallback](),
+    streamArgs: StreamArgs(conn: conn, shared: shared,
+      readTimeoutMs: readTimeoutMs, minBackoffMs: max(1, minBackoffMs),
+      maxBackoffMs: max(minBackoffMs, maxBackoffMs)))
   result.states[skLifecycle].cursor = after
-  for kind in StreamKind:
+  for kind in [skLifecycle]:
     var thread: ref Thread[StreamArgs]
     new thread
     createThread(thread[], followStream, StreamArgs(kind: kind, conn: conn,
@@ -298,6 +567,10 @@ proc stopped*(source: LiveDataSource): bool =
   ## deadline).
   for stream in source.streams:
     if not stream.finished: return false
+  for follow in source.sessions.values:
+    if not follow.worker.finished: return false
+  for ended in source.ended:
+    if not ended.worker.finished: return false
   true
 
 proc deliverLifecycleFrame(source: LiveDataSource; message: Message) =
@@ -309,6 +582,145 @@ proc deliverLifecycleFrame(source: LiveDataSource; message: Message) =
   if frame.event == "resync":
     discard source.resetSubscribers.broadcast(success(StreamReset(atMs: at,
       reason: "the server could not replay the feed (" & frame.reason & ")")))
+
+proc deliverInboxFrame(source: LiveDataSource; message: Message) =
+  let notice = inboxNoticeOf(message.event, message.data, message.id)
+  if message.id.len > 0: source.states[skInbox].cursor = message.id
+  if notice.nextChangeAtMs > 0: source.nextInboxChangeMs = notice.nextChangeAtMs
+  discard source.noticeSubscribers.broadcast(success(notice))
+
+proc deliverInboxTime(source: LiveDataSource) =
+  ## When the next item's warmth changes, a `changed` notice of the source's
+  ## own, so the subscribers read the inbox again.
+  if source.nextInboxChangeMs <= 0 or nowMs() < source.nextInboxChangeMs: return
+  source.nextInboxChangeMs = 0
+  discard source.noticeSubscribers.broadcast(success(InboxNotice(kind: inChanged,
+    reasons: @["nextChangeAt"])))
+
+proc stopFollowing(source: LiveDataSource; id: string) =
+  ## Tells session `id`'s worker to stop and forgets the session; its loads
+  ## still waiting are not answered. The worker is joined once it has left.
+  var follow: SessionFollow
+  if not source.sessions.pop(id, follow): return
+  follow.halt[].store(true)
+  source.ended.add EndedWorker(worker: follow.worker, halt: follow.halt)
+
+proc joinEndedSessions(source: LiveDataSource) =
+  var kept: seq[EndedWorker]
+  for ended in source.ended:
+    if ended.worker.finished:
+      joinThread(ended.worker[])
+      deallocShared(ended.halt)
+    else:
+      kept.add ended
+  source.ended = kept
+
+proc answerSessionLoads(source: LiveDataSource) =
+  ## Answers the loads of every followed session whose replay has been read,
+  ## with every event read so far, oldest first. Called from `pump()` only,
+  ## so no load answers inside the load call.
+  var ready: seq[(seq[EventsCallback], SessionEventHistory)]
+  for id, follow in source.sessions.mpairs:
+    if follow.waiting.len == 0 or follow.total < 0 or
+        follow.events.len < follow.total:
+      continue
+    ready.add (follow.waiting, historyOf(id, follow.events))
+    follow.waiting = @[]
+  for (callbacks, history) in ready:
+    for done in callbacks:
+      if source.closed: return
+      done(success(history))
+
+proc deliverSessionCount(source: LiveDataSource; message: Message) =
+  ## The history's count for a followed session; a session that cannot be
+  ## read answers its loads (`missing` when the server does not know it) and
+  ## is no longer followed.
+  if not source.sessions.hasKey(message.session): return
+  if not message.ok:
+    let waiting = source.sessions[message.session].waiting
+    source.stopFollowing(message.session)
+    for done in waiting:
+      if source.closed: return
+      if message.missing:
+        done(missingResult[SessionEventHistory]("Agent Harbor has no session " &
+          message.session & ": " & message.text))
+      else:
+        done(failure[SessionEventHistory](message.text))
+    return
+  try:
+    source.sessions[message.session].total = max(0, parseInt(message.text))
+  except ValueError:
+    source.sessions[message.session].total = 0
+
+proc deliverSessionAgain(source: LiveDataSource; message: Message) =
+  ## A followed session's stream reconnected and is read again from its
+  ## start: what was read of it is dropped, the new count marks where the
+  ## new replay ends, and a reset tells the subscribers to load again.
+  if not source.sessions.hasKey(message.session): return
+  source.sessions[message.session].events = @[]
+  try:
+    source.sessions[message.session].total = max(0, parseInt(message.text))
+  except ValueError:
+    source.sessions[message.session].total = 0
+  discard source.resetSubscribers.broadcast(success(StreamReset(atMs: nowMs(),
+    reason: SessionStreamResetReason & " (session " & message.session &
+      "); its events are read again from its start")))
+
+proc eventOf(data: string): JsonNode =
+  ## A frame's event as the server sent it; an unreadable one still takes its
+  ## place in the session, so the numbering stays the server's.
+  try:
+    result = parseJson(data)
+  except CatchableError:
+    result = %*{"type": "unreadable", "data": data}
+
+proc deliverSessionFrame(source: LiveDataSource; message: Message) =
+  ## A followed session's frame: part of the replay the loads wait for, or,
+  ## after it, an `ffEvent` frame numbered by its place in the session.
+  if not source.sessions.hasKey(message.session): return
+  let event = eventOf(message.data)
+  source.sessions[message.session].events.add event
+  let follow = source.sessions[message.session]
+  # Broadcast even while another load of the session waits: the views that
+  # follow it already need the frame, and a view still loading holds it and
+  # skips it if its history turns out to hold it too (by its ordinal).
+  if follow.total >= 0 and follow.events.len > follow.total:
+    discard source.frameSubscribers.broadcast(success(eventFrame(
+      message.session, event, ordinal = follow.events.len, atMs = nowMs())))
+
+proc sessionState(source: LiveDataSource; message: Message) =
+  ## A followed session's connection state.
+  if not source.sessions.hasKey(message.session): return
+  case message.kind
+  of mkConnected:
+    source.sessions[message.session].connected = true
+    source.sessions[message.session].error = ""
+  of mkDisconnected:
+    source.sessions[message.session].connected = false
+    source.sessions[message.session].error = message.text
+  else: discard
+
+proc answerInboxRead(source: LiveDataSource; message: Message) =
+  var done: InboxReadCallback
+  if not source.pendingReads.pop(message.loadId, done): return
+  if not message.ok:
+    done(failure[InboxRead](message.text))
+    return
+  try:
+    done(success(inboxReadFromJson(parseJson(message.text))))
+  except CatchableError as error:
+    done(failure[InboxRead]("unreadable inbox: " & error.msg))
+
+proc answerCursorPost(source: LiveDataSource; message: Message) =
+  var done: CursorAnswerCallback
+  if not source.pendingPosts.pop(message.loadId, done): return
+  if not message.ok:
+    done(failure[CursorAnswer](message.text))
+    return
+  try:
+    done(success(cursorAnswerFromJson(parseJson(message.text))))
+  except CatchableError as error:
+    done(failure[CursorAnswer]("unreadable cursor answer: " & error.msg))
 
 proc pump*(source: LiveDataSource): int =
   ## Delivers what the workers have posted, on the caller's thread: frames
@@ -324,6 +736,10 @@ proc pump*(source: LiveDataSource): int =
     let (got, message) = source.shared.channel.tryRecv()
     if not got: break
     inc result
+    if message.stream == skSession and
+        message.kind in {mkConnecting, mkConnected, mkDisconnected}:
+      source.sessionState(message)
+      continue
     case message.kind
     of mkConnecting:
       inc source.states[message.stream].connections
@@ -333,9 +749,22 @@ proc pump*(source: LiveDataSource): int =
     of mkDisconnected:
       source.states[message.stream].connected = false
       source.states[message.stream].error = message.text
+    of mkSessionCount:
+      source.deliverSessionCount(message)
+    of mkSessionAgain:
+      source.deliverSessionAgain(message)
     of mkFrame:
       case message.stream
       of skLifecycle: source.deliverLifecycleFrame(message)
+      of skInbox: source.deliverInboxFrame(message)
+      of skSession: source.deliverSessionFrame(message)
+    of mkStreamGone:
+      source.states[message.stream].connected = false
+      source.states[message.stream].error = message.text
+    of mkInboxRead:
+      source.answerInboxRead(message)
+    of mkCursorAnswer:
+      source.answerCursorPost(message)
     of mkFleet:
       var done: FleetCallback
       if source.pendingLoads.pop(message.loadId, done):
@@ -347,6 +776,9 @@ proc pump*(source: LiveDataSource): int =
               nowMs(), source.label)))
           except CatchableError as error:
             done(failure[FleetSnapshot]("unreadable session list: " & error.msg))
+  if not source.closed: source.answerSessionLoads()
+  if not source.closed: source.deliverInboxTime()
+  if not source.closed: source.joinEndedSessions()
 
 proc close*(source: LiveDataSource) =
   ## Stops the source: nothing is delivered after it returns, and waiting
@@ -355,10 +787,23 @@ proc close*(source: LiveDataSource) =
   source.closed = true
   source.shared.stop.store(true)
   source.pendingLoads.clear()
+  source.pendingReads.clear()
+  source.pendingPosts.clear()
   source.frameSubscribers = Subscribers[FleetFrame]()
   source.resetSubscribers = Subscribers[StreamReset]()
-  retired.add Retired(shared: source.shared, streams: source.streams,
-    loads: source.loads)
+  source.noticeSubscribers = Subscribers[InboxNotice]()
+  var streams = source.streams
+  var halts: seq[ptr Atomic[bool]]
+  for follow in source.sessions.values:
+    streams.add follow.worker
+    halts.add follow.halt
+  for ended in source.ended:
+    streams.add ended.worker
+    halts.add ended.halt
+  source.sessions.clear()
+  source.ended = @[]
+  retired.add Retired(shared: source.shared, streams: streams,
+    loads: source.loads, halts: halts)
   source.loads = @[]
   reapRetired()
 
@@ -383,3 +828,98 @@ method subscribeFleetFrames*(source: LiveDataSource;
 method subscribeResets*(source: LiveDataSource;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
   source.resetSubscribers.subscribe(callback)
+
+# ---------------------------------------------------------------------------
+# The inbox and its cursor
+# ---------------------------------------------------------------------------
+
+proc startWorker(source: LiveDataSource; args: LoadArgs) =
+  var thread: ref Thread[LoadArgs]
+  new thread
+  createThread(thread[], loadOnce, args)
+  source.loads.add thread
+
+proc startInboxStream(source: LiveDataSource) =
+  if source.inboxStarted or source.closed: return
+  source.inboxStarted = true
+  var args = source.streamArgs
+  args.kind = skInbox
+  var thread: ref Thread[StreamArgs]
+  new thread
+  createThread(thread[], followStream, args)
+  source.streams.add thread
+
+method loadInboxRead*(source: LiveDataSource; cursorName: string;
+                      done: InboxReadCallback) =
+  ## Reads the inbox with the cursor on a worker; `done` is called from
+  ## `pump()`.
+  if source.closed:
+    done(failure[InboxRead]("the live source is closed"))
+    return
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingReads[id] = done
+  source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
+    loadId: id, work: lwInboxRead, cursorName: cursorName))
+
+method postInboxCursor*(source: LiveDataSource; name: string;
+                        post: CursorPost; done: CursorAnswerCallback) =
+  ## Queues the post for the poster worker, which sends the posts in the
+  ## order they were queued; `done` is called from `pump()`.
+  if source.closed:
+    done(failure[CursorAnswer]("the live source is closed"))
+    return
+  if not source.posterStarted:
+    source.posterStarted = true
+    source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
+      work: lwPoster))
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingPosts[id] = done
+  source.shared.posts.send(PostJob(id: id, cursorName: name,
+    direction: post.direction, expectedVersion: post.expectedVersion,
+    landedOn: post.landedOn))
+
+method subscribeInboxNotices*(source: LiveDataSource;
+    callback: FeedCallback[InboxNotice]): Subscription[InboxNotice] =
+  ## Starts the inbox stream with its first subscriber.
+  source.startInboxStream()
+  source.noticeSubscribers.subscribe(callback)
+
+# ---------------------------------------------------------------------------
+# One session's activity
+# ---------------------------------------------------------------------------
+
+method loadSessionEvents*(source: LiveDataSource; sessionId: string;
+                          done: EventsCallback) =
+  ## The session's events, oldest first, once its stream's replay has been
+  ## read; `done` is called from `pump()`. The first load starts following
+  ## the session (`following`), and its later events arrive as `ffEvent`
+  ## frames until `unfollowSession`.
+  if source.closed:
+    done(failure[SessionEventHistory]("the live source is closed"))
+    return
+  if source.sessions.hasKey(sessionId):
+    source.sessions[sessionId].waiting.add done
+    return
+  let halt = cast[ptr Atomic[bool]](allocShared0(sizeof(Atomic[bool])))
+  var args = source.streamArgs
+  args.kind = skSession
+  args.sessionId = sessionId
+  args.halt = halt
+  var thread: ref Thread[StreamArgs]
+  new thread
+  createThread(thread[], followStream, args)
+  source.sessions[sessionId] = SessionFollow(worker: thread, halt: halt,
+    total: -1, waiting: @[done])
+
+proc following*(source: LiveDataSource; sessionId: string): bool =
+  ## Whether the source follows session `sessionId` (loaded, and not
+  ## unfollowed or found unreadable since).
+  source.sessions.hasKey(sessionId)
+
+proc unfollowSession*(source: LiveDataSource; sessionId: string) =
+  ## Stops following session `sessionId`: nothing more of it is delivered,
+  ## including what its worker had read and not yet delivered. A later load
+  ## follows it again from its start.
+  source.stopFollowing(sessionId)
