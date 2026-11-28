@@ -44,6 +44,7 @@ const viewmodelTests = @[
   "tests/test_activity_vm.nim",
   "tests/test_agent_harbor_fleet_vm.nim",
   "tests/test_live_source.nim",
+  "tests/test_live_session_activity.nim",
   "tests/test_host_fed_source.nim",
   "tests/test_node_follower.nim",
   "tests/test_live_inbox.nim",

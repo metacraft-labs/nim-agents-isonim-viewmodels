@@ -9,6 +9,7 @@ build-native:
     nim c {{paths}} tests/test_activity_vm.nim
     nim c {{paths}} tests/test_agent_harbor_fleet_vm.nim
     nim c {{paths}} tests/test_live_source.nim
+    nim c {{paths}} tests/test_live_session_activity.nim
     nim c {{paths}} tests/test_host_fed_source.nim
     nim c {{paths}} tests/test_node_follower.nim
     nim c {{paths}} tests/test_live_inbox.nim
@@ -59,6 +60,7 @@ test-native:
     nim c -r {{paths}} tests/test_activity_vm.nim
     nim c -r {{paths}} tests/test_agent_harbor_fleet_vm.nim
     nim c -r {{paths}} tests/test_live_source.nim
+    nim c -r {{paths}} tests/test_live_session_activity.nim
     nim c -r {{paths}} tests/test_host_fed_source.nim
     nim c -r {{paths}} tests/test_node_follower.nim
     nim c -r {{paths}} tests/test_live_inbox.nim
@@ -110,6 +112,7 @@ lint-nim:
     nim check {{paths}} tests/test_activity_vm.nim
     nim check {{paths}} tests/test_agent_harbor_fleet_vm.nim
     nim check {{paths}} tests/test_live_source.nim
+    nim check {{paths}} tests/test_live_session_activity.nim
     nim check {{paths}} tests/test_host_fed_source.nim
     nim check {{paths}} tests/test_node_follower.nim
     nim check {{paths}} tests/test_live_inbox.nim
