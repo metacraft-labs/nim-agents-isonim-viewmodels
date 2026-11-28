@@ -9,8 +9,8 @@
 ## shapes, keeping the cursor by nim-agents' rules (`walkNext`, `walkPrev`,
 ## `aheadOf`). It holds a post back on request (`holdPosts`), the only way to
 ## show a press that does not wait for its answer, and can refuse the stream
-## (`serveStream`), as a server without it does. Its cursor-block and `ahead`
-## shapes are the same guesses nim-agents' readers make. The tests move to a
+## (`serveStream`), as a server without it does. Its cursor and `ahead` shapes
+## are the published contract's (`InboxCursorPosition`, `InboxCursorAhead`). The tests move to a
 ## real server when one serves the routes.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, atomics, json, locks,
@@ -67,8 +67,8 @@ proc readJson(): JsonNode =
   for id in Ids: items.add itemJson(id)
   %*{"items": items, "generatedAt": "2026-11-27T08:05:00Z",
      "cursor": {"name": "default", "itemId": itemIdJson(),
-                "visitedDepth": cursor.visited.len, "cursorVersion": version},
-     "ahead": aheadJson()}
+                "visitedDepth": cursor.visited.len, "cursorVersion": version,
+                "ahead": aheadJson()}}
 
 proc sseChunk(frame: string): string =
   ## One frame as one chunk of a chunked response body.
@@ -124,7 +124,8 @@ proc handle(req: Request) {.async, gcsafe.} =
                     "ahead": aheadJson()}
         if moved:
           let data = %*{"reasons": ["cursor"], "cursors": [{"name": "default",
-            "itemId": itemIdJson(), "cursorVersion": version, "ahead": aheadJson()}]}
+            "itemId": itemIdJson(), "visitedDepth": cursor.visited.len,
+            "cursorVersion": version, "ahead": aheadJson()}]}
           frames.add "event: changed\nid: " & Epoch & ":" & $(frames.len + 1) &
             "\ndata: " & $data & "\n\n"
       await req.respond(Http200, $answer, json)

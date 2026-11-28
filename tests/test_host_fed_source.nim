@@ -236,8 +236,8 @@ suite "the messages, as IPC carries them":
 const
   inboxBody = """{"items": [], "generatedAt": "2026-11-28T08:05:00Z",
     "cursor": {"name": "default", "itemId": null, "visitedDepth": 0,
-               "cursorVersion": 0},
-    "ahead": {"next": [], "prev": [], "basedOn": 0}}"""
+               "cursorVersion": 0,
+               "ahead": {"next": [], "prev": [], "basedOn": 0}}}"""
   answerBody = """{"item": null, "visitedDepth": 0, "cursorVersion": 1,
     "ahead": {"next": [], "prev": [], "basedOn": 1}}"""
 

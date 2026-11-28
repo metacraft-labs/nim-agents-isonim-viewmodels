@@ -11,8 +11,8 @@
 ##   `aheadOf`). No Agent Harbor build serves the inbox stream or the cursor
 ##   routes yet (`ah` 0.6.17 answers both 404), so nothing real can answer a
 ##   press; it holds a post back on request, the only way to show a press
-##   that does not wait for its answer. Its cursor-block and `ahead` shapes are
-##   the same guesses nim-agents' readers make, named there in test names.
+##   that does not wait for its answer. Its cursor and `ahead` shapes are the
+##   published contract's (`InboxCursorPosition`, `InboxCursorAhead`).
 ##   These cases move to a real server when one serves the routes.
 ## - The last case runs against a real `ah server` (nim-agent-harbor's
 ##   `testing/real_server`), which serves the inbox and not its stream: it is
