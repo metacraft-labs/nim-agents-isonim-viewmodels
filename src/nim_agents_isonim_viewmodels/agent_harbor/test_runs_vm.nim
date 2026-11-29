@@ -47,7 +47,7 @@
 ## builds.
 
 import std/[sets, strutils, tables]
-import isonim/core/[signals, owner]
+import isonim/core/[signals, owner, computation]
 import isonim/viewmodel
 import nim_agents/agent_harbor/[test_runs, trace_links]
 import ./data_source

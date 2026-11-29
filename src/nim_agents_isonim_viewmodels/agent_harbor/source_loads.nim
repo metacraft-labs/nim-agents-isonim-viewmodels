@@ -74,6 +74,16 @@
 ##   load that comes while the reload is out, or after it failed, writes
 ##   nothing either.
 ##
+## - `createChainedFanOut` is a chained load of many items, one load each
+##   (`sourceFanOut`, the callback form of `isonim/services/fan_out`'s
+##   `fanOut`): the catalog of each platform the fleet offers, after each
+##   answer of the offers. Each item's outcome comes as a `FanOutChunk` (its
+##   index and an `Outcome`: answered, or failed with the reason), folded by
+##   the viewmodel as it comes; the value is `done` once all have come. It
+##   is chained as `createChainedLoad` is, with the same precondition and
+##   the same delivery check (`whileAnswered`, which a load made by hand for
+##   one answer of a parent also uses).
+##
 ## Why a stream of one chunk (`fromCallbacks` and `createAsyncStream`)
 ## rather than `createAsyncFromCallback`: a source that answers while the
 ## load is called must be shown at once, in the propagation that asked, as
@@ -85,10 +95,10 @@ import std/options
 
 import isonim/core/[batch, computation]
 import isonim/viewmodel
-import isonim/services/[async_value, callbacks, readiness, streams]
+import isonim/services/[async_value, callbacks, fan_out, readiness, streams]
 import ./data_source
 
-export async_value, options, readiness
+export async_value, fan_out, options, readiness
 
 proc asyncStateOf*(status: AsyncStatus): AsyncState =
   ## An async value's status in the viewmodels' `AsyncState` vocabulary. A
@@ -151,6 +161,28 @@ proc answerOf*[S](question: S): SourceAnswer[S] =
   ## A new answer to `question`, for the parent's answer hook to record.
   SourceAnswer[S](question: question)
 
+proc chainedQuestion[S](answered: proc(): SourceAnswer[S]):
+    proc(): Option[SourceAnswer[S]] =
+  ## The question of a load chained on `answered`: its answer, `none` for
+  ## nil.
+  result = proc(): Option[SourceAnswer[S]] =
+    let answer = answered()
+    if answer.isNil: none(SourceAnswer[S]) else: some(answer)
+
+proc whileAnswered*[S, T](answered: proc(): SourceAnswer[S];
+                          answer: SourceAnswer[S];
+                          done: proc(reply: DataResult[T]) {.closure.}):
+    proc(reply: DataResult[T]) {.closure.} =
+  ## `done`, dropped when it is delivered unless `answered` (read untracked)
+  ## still yields `answer`: the delivery check of a chained load, for a load
+  ## made by hand for one answer of a parent. Sound under the precondition
+  ## of `createChainedLoad`: an answer no longer yielded is never yielded
+  ## again, so what was asked for it is superseded for good, inside a batch
+  ## that has not ended yet too.
+  result = proc(reply: DataResult[T]) =
+    if untrack(answered) != answer: return
+    done(reply)
+
 proc createChainedLoad*[S, T](
     answered: proc(): SourceAnswer[S];
     load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
@@ -164,8 +196,9 @@ proc createChainedLoad*[S, T](
   ## answer of the chained load for an older answer of the parent writes
   ## nothing, inside a batch too: it is dropped when it is delivered unless
   ## `answered` (read again, untracked) still yields the answer it was
-  ## asked for. Yield nil at once when the parent loads again, so an
-  ## answer still out for its previous answer is dropped as well.
+  ## asked for (`whileAnswered`). Yield nil at once when the parent loads
+  ## again, so an answer still out for its previous answer is dropped as
+  ## well.
   ##
   ## Precondition: every answer `answered` yields is a new `SourceAnswer`
   ## (`answerOf`), never one it yielded before. The delivery check rests on
@@ -174,20 +207,94 @@ proc createChainedLoad*[S, T](
   ## back (an id) would break it: inside one batch it could move away and
   ## back, the async value would keep the flight and start none, and the
   ## dropped answer would leave the load waiting for good.
-  proc current(): Option[SourceAnswer[S]] =
-    let answer = answered()
-    if answer.isNil: none(SourceAnswer[S]) else: some(answer)
   createSourceLoad[SourceAnswer[S], T](
-    current,
+    chainedQuestion(answered),
     proc(answer: SourceAnswer[S]; done: proc(answer: DataResult[T]) {.closure.}) =
-      load(answer.question, proc(reply: DataResult[T]) =
-        # Asked for an answer of the parent it no longer yields: superseded
-        # (see the precondition above), inside a batch that has not ended
-        # yet too, where the flight is still live.
-        if untrack(current) != some(answer): return
-        done(reply)),
+      # Asked for an answer of the parent it no longer yields: superseded
+      # (see the precondition above), inside a batch that has not ended
+      # yet too, where the flight is still live.
+      load(answer.question, whileAnswered(answered, answer, done)),
     proc(answer: SourceAnswer[S]; value: T) = onDone(answer.question, value),
     marks, element)
+
+proc sourceFanOut*[I, T](items: openArray[I];
+    load: proc(item: I; done: proc(answer: DataResult[T]) {.closure.});
+    onChunk: proc(chunk: FanOutChunk[T]) = nil): ServiceStream[FanOutChunk[T]] =
+  ## `fanOut` (`isonim/services/fan_out`) for the seam's callback loads: one
+  ## load per item, all asked at once, each answer one chunk carrying the
+  ## item's index and its `Outcome` (`answered`, or `failed` with the
+  ## source's reason), emitted in the order the answers come; the stream
+  ## finishes in the batch of the last one, and an empty list finishes at
+  ## once. `onChunk` is called with each chunk in the batch that folds it,
+  ## after the value holds it. Only the current flight's answers reach the
+  ## value (`Sink.wrap`), and a second answer for one item is dropped.
+  ##
+  ## Why not `fanOut` itself: it takes futures, and a future's answer is
+  ## shown one future step after the callback delivers it, while a source
+  ## that answers while it is called must be shown at once (the module
+  ## documentation's reason for a stream of one chunk).
+  let data = @items
+  fromCallbacks(proc(sink: Sink[FanOutChunk[T]]): Uninstall =
+    if data.len == 0:
+      sink.finish()
+      return nil
+    var answered = newSeq[bool](data.len)
+    var left = data.len
+    proc answerFor(index: int): proc(answer: DataResult[T]) {.closure.} =
+      # A proc of its own, so each item's callback keeps its own index (a
+      # closure made in a loop body shares the loop's variables).
+      sink.wrap(proc(answer: DataResult[T]) =
+        if answered[index]: return
+        answered[index] = true
+        dec left
+        let chunk =
+          if answer.ok:
+            FanOutChunk[T](index: index, outcome: Outcome[T](
+              kind: OutcomeKind.answered, value: answer.value))
+          else:
+            FanOutChunk[T](index: index, outcome: Outcome[T](
+              kind: OutcomeKind.failed, error: answer.error))
+        let last = left == 0
+        batch proc() =
+          sink.emit(chunk)
+          if onChunk != nil: onChunk(chunk)
+          if last: sink.finish())
+    for i, item in data:
+      if not sink.isCurrent: break   # replaced while an earlier answer folded
+      load(item, answerFor(i))
+    nil)  # nothing to undo: each load answers once and forgets
+
+proc createChainedFanOut*[S, I, T](
+    answered: proc(): SourceAnswer[S];
+    items: proc(question: S): seq[I];
+    load: proc(question: S; item: I; done: proc(answer: DataResult[T]) {.closure.});
+    onChunk: proc(question: S; chunk: FanOutChunk[T]);
+    onDone: proc(question: S) = nil;
+    marks: ReadinessMarks = nil; element = ""): AsyncValue[seq[FanOutChunk[T]]] =
+  ## A fan-out (`sourceFanOut`) asked once per answer of a parent load, as
+  ## `createChainedLoad` is, under the same precondition and with the same
+  ## delivery check: for the answer `answered` yields, `items` lists what
+  ## to load and `load` loads one item; `onChunk` is called with each
+  ## item's outcome as it comes, so the viewmodel folds it into its own
+  ## state there, and `onDone` once every item has answered. The value is
+  ## the chunks so far, `done` once all have come. A new answer of the
+  ## parent, or nil, replaces the fan in flight; an outcome still out for
+  ## an older answer writes nothing. With `marks`, the first outcome marks
+  ## `element:first` and the last `element`.
+  let current = chainedQuestion(answered)
+  createAsyncStream[Option[SourceAnswer[S]], FanOutChunk[T], seq[FanOutChunk[T]]](
+    current,
+    proc(question: Option[SourceAnswer[S]]): ServiceStream[FanOutChunk[T]] =
+      let answer = question.get
+      sourceFanOut[I, T](items(answer.question),
+        proc(item: I; done: proc(reply: DataResult[T]) {.closure.}) =
+          load(answer.question, item, whileAnswered(answered, answer, done)),
+        proc(chunk: FanOutChunk[T]) = onChunk(answer.question, chunk)),
+    proc(question: Option[SourceAnswer[S]]): seq[FanOutChunk[T]] = @[],
+    proc(acc: var seq[FanOutChunk[T]]; chunk: FanOutChunk[T]) = acc.add(chunk),
+    marks = marks, element = element,
+    onDone = proc(question: Option[SourceAnswer[S]]; chunks: seq[FanOutChunk[T]]) =
+      if onDone != nil: onDone(question.get.question))
 
 proc markShownAnswers*[S, T](value: AsyncValue[T]; input: proc(): S;
                              marks: ReadinessMarks; element: string) =

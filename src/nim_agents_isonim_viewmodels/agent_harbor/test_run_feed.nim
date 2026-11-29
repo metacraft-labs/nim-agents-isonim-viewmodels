@@ -11,13 +11,19 @@
 ## tests (`loadTestCatalog`, the change being the session's), the session's
 ## test runs (`loadSessionTestRuns`) and, when the scope names a task, the
 ## task's review record, whose Verification entries are joined with the
-## catalog (nim-agents' `joinVerifications`). It subscribes to every run not
-## finished (`subscribeTestRun`) and folds each event with nim-agents'
-## `applyTestRunEvent`; the stream's loss and resumption set `notice`. A
-## reset of the source (`subscribeResets`) loads again. The platforms and
-## the runs are what the feed cannot do without: a failure of either is the
-## feed's error. A catalog that fails is that platform's (`csFailed` with the
-## reason); a record that cannot be read leaves the entries unjoined.
+## catalog (nim-agents' `joinVerifications`). Each read is an IsoNim async
+## value over the seam (`source_loads.nim`): the platforms, the runs and the
+## record ask again on each `load`, and the catalogs are a fan-out read for
+## each answer of the platforms, so an answer for a replaced load, or one
+## that comes after the feed's owner ended, moves nothing, and `state` and
+## `error` are derived from the reads. It subscribes to every run not
+## finished (`subscribeTestRun`, one `SourceFeed` per run, closed by the
+## next load) and folds each event with nim-agents' `applyTestRunEvent`;
+## the stream's loss and resumption set `notice`. A reset of the source
+## (`subscribeResets`) loads again. The platforms and the runs are what the
+## feed cannot do without: a failure of either is the feed's error. A
+## catalog that fails is that platform's (`csFailed` with the reason); a
+## record that cannot be read leaves the entries unjoined.
 ##
 ## **Rules**, one function each, every surface calling the same one:
 ##
@@ -59,12 +65,15 @@
 ## data changes again.
 
 import std/[sets, strutils, tables]
-import isonim/core/signals
+import isonim/core/[signals, computation]
+from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/agent_harbor/[operator_actions, review_record]
 import nim_agents/agent_harbor/test_runs
 import ./data_source
 import ./action_tracker
+import ./source_feed
+import ./source_loads
 
 const
   SendingText* = "Sending\xE2\x80\xA6"
@@ -88,21 +97,33 @@ type
     source: AgentHarborDataSource
     scope*: ReviewScope
     tracker: ActionTracker
-    loadToken: int
-    platformsLoaded, runsLoaded: bool
+    loaded: Signal[bool]
+      ## `load` was called: the question of the platforms, the runs and the
+      ## record (each `load` after the first asks them again).
+    platformLoad: AsyncValue[seq[PlatformOffer]]
+    runLoad: AsyncValue[seq[TestRunState]]
+    recordLoad: AsyncValue[TaskReview]
+    platformsAnswer: Signal[SourceAnswer[seq[PlatformOffer]]]
+      ## The platforms' answer the catalogs are read for (nil while a load
+      ## is out): the question of `catalogLoad`.
+    catalogLoad: AsyncValue[seq[FanOutChunk[PlatformCatalog]]]
     offers: seq[PlatformOffer]
     catalogs: seq[CatalogRead]
     runs: seq[TestRunState]
     verifications: seq[VerificationEntry]
-    subscriptions: seq[(string, Subscription[TestRunUpdate])]
-    resets: Subscription[StreamReset]
+    runFeeds: seq[(string, SourceFeed[TestRunUpdate])]
+      ## One per run followed; closed by the next `load` and by `close`.
+    resets: SourceFeed[StreamReset]
     lost: seq[(string, string)]   ## run id, reason: streams lost and not resumed
     listeners: seq[(int, FeedListener)]
     nextListener: int
     revision*: Signal[int]
       ## Moves whenever the data changes.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## `asLoading` until the platforms and the runs have answered, then
+      ## `asReady`; `asError` when either read failed (derived from the
+      ## loads).
+    error*: Memo[string]
     generation: int
       ## Moves with every change of the data, including the clearing a
       ## `load` does before any answer (which does not move `revision`):
@@ -113,15 +134,65 @@ type
     memoListed: Table[string, HashSet[string]]
       ## platform key -> the test ids its discovered catalog holds
 
+proc changed(feed: TestRunFeed)
+proc foldOffers(feed: TestRunFeed; offers: seq[PlatformOffer])
+proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[PlatformCatalog])
+proc foldRuns(feed: TestRunFeed; runs: seq[TestRunState])
+proc foldRecord(feed: TestRunFeed; review: TaskReview)
+
 proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
                      tracker: ActionTracker = nil): TestRunFeed =
   ## A feed of the tests of `scope`'s change (its session; its task's plan
   ## for the Verification join, when it names one) over `source`; nothing
-  ## loads until `load`.
-  TestRunFeed(source: source, scope: scope,
+  ## loads until `load`. Its loads live under the current owner (the
+  ## surface's viewmodel that makes it, or the host's root for a feed
+  ## shared by several surfaces) and end with it: an answer that comes
+  ## after moves nothing.
+  let f = TestRunFeed(source: source, scope: scope,
               tracker: (if tracker.isNil: newActionTracker() else: tracker),
-              revision: createSignal(0), state: createSignal(asIdle),
-              error: createSignal(""), memoGeneration: -1)
+              loaded: createSignal(false),
+              platformsAnswer: createSignal(SourceAnswer[seq[PlatformOffer]](nil)),
+              resets: newSourceFeed[StreamReset](),
+              revision: createSignal(0), memoGeneration: -1)
+  let loaded = f.loaded
+  proc asked(): Option[bool] =
+    if loaded.val: some(true) else: none(bool)
+  f.platformLoad = createSourceLoad[bool, seq[PlatformOffer]](asked,
+    proc(_: bool; done: TestPlatformsCallback) = f.source.loadTestPlatforms(done),
+    proc(_: bool; offers: seq[PlatformOffer]) = f.foldOffers(offers))
+  f.runLoad = createSourceLoad[bool, seq[TestRunState]](asked,
+    proc(_: bool; done: SessionTestRunsCallback) =
+      f.source.loadSessionTestRuns(f.scope.sessionId, done),
+    proc(_: bool; runs: seq[TestRunState]) = f.foldRuns(runs))
+  f.recordLoad = createSourceLoad[bool, TaskReview](
+    proc(): Option[bool] =
+      # Only a scope naming a task has a record to join.
+      if f.scope.taskId.len > 0: asked() else: none(bool),
+    proc(_: bool; done: ReviewCallback) = f.source.loadReviewRecord(f.scope, done),
+    proc(_: bool; review: TaskReview) = f.foldRecord(review))
+  # One catalog per offered platform, read for each answer of the platforms
+  # (a fan-out chained on it): a reload withdraws the answer, so a catalog
+  # still out for the previous one folds nothing.
+  let platformsAnswer = f.platformsAnswer
+  f.catalogLoad = createChainedFanOut[seq[PlatformOffer], PlatformOffer, PlatformCatalog](
+    proc(): SourceAnswer[seq[PlatformOffer]] = platformsAnswer.val,
+    proc(offers: seq[PlatformOffer]): seq[PlatformOffer] = offers,
+    proc(_: seq[PlatformOffer]; offer: PlatformOffer; done: TestCatalogCallback) =
+      f.source.loadTestCatalog(f.scope.sessionId, offer.platform.features, done),
+    proc(_: seq[PlatformOffer]; chunk: FanOutChunk[PlatformCatalog]) =
+      f.foldCatalog(chunk))
+  let platformLoad = f.platformLoad
+  let runLoad = f.runLoad
+  f.state = createMemo(proc(): AsyncState =
+    let platforms = asyncStateOf(platformLoad.status)
+    let runs = asyncStateOf(runLoad.status)
+    if platforms == asError or runs == asError: asError
+    elif platforms == asReady and runs == asReady: asReady
+    elif platforms == asIdle: asIdle
+    else: asLoading)
+  f.error = createMemo(proc(): string =
+    if platformLoad.error.len > 0: platformLoad.error else: runLoad.error)
+  f
 
 proc tracker*(feed: TestRunFeed): ActionTracker = feed.tracker
 proc source*(feed: TestRunFeed): AgentHarborDataSource = feed.source
@@ -149,22 +220,14 @@ proc changed(feed: TestRunFeed) =
 # Loading
 # ---------------------------------------------------------------------------
 
-proc settleState(feed: TestRunFeed) =
-  if feed.state.val == asError: return
-  if feed.platformsLoaded and feed.runsLoaded: feed.state.val = asReady
-
-proc fail(feed: TestRunFeed; error: string) =
-  feed.error.val = error
-  feed.state.val = asError
-
 proc runIndex(feed: TestRunFeed; id: string): int =
   for i, run in feed.runs:
     if run.id == id: return i
   -1
 
 proc subscribed(feed: TestRunFeed; id: string): bool =
-  for (runId, s) in feed.subscriptions:
-    if runId == id and s.active: return true
+  for (runId, f) in feed.runFeeds:
+    if runId == id and f.subscribed: return true
   false
 
 proc setLost(feed: TestRunFeed; id, reason: string) =
@@ -175,69 +238,96 @@ proc setLost(feed: TestRunFeed; id, reason: string) =
   feed.lost = kept
 
 proc follow(feed: TestRunFeed; id: string) =
-  ## Subscribes to the run's events, once.
+  ## Subscribes to the run's events, once. The subscription is a feed of
+  ## the source's pushes (`SourceFeed`), closed by the next `load` and by
+  ## `close`: an event a source delivers after that moves nothing.
   if feed.subscribed(id): return
   let f = feed
-  let token = feed.loadToken
-  let subscription = feed.source.subscribeTestRun(id,
-    proc(update: DataResult[TestRunUpdate]): ProgressDelivery =
-      if token != f.loadToken or not update.ok: return pdUnchanged
-      let u = update.value
+  let events = newSourceFeed[TestRunUpdate]()
+  feed.runFeeds.add (id, events)
+  events.open(
+    proc(callback: FeedCallback[TestRunUpdate]): Subscription[TestRunUpdate] =
+      f.source.subscribeTestRun(id, callback),
+    proc(u: TestRunUpdate): bool =
       case u.kind
       of truLost:
         f.setLost(id, (if u.reason.len > 0: u.reason else: "the stream closed"))
         f.changed()
-        pdApplied
+        true
       of truResumed:
         f.setLost(id, "")
         f.changed()
-        pdApplied
+        true
       of truEvent:
         let i = f.runIndex(id)
-        if i < 0: return pdUnchanged
+        if i < 0: return false
         var event = u.event
         if event.testRunId.len == 0: event.testRunId = id
         if f.runs[i].applyTestRunEvent(event):
           f.changed()
-          pdApplied
-        else: pdUnchanged)
-  feed.subscriptions.add (id, subscription)
+          true
+        else: false)
 
-proc readRuns(feed: TestRunFeed; token: int) =
-  let f = feed
-  feed.source.loadSessionTestRuns(feed.scope.sessionId,
-    proc(answer: DataResult[seq[TestRunState]]) =
-      if token != f.loadToken: return
-      if not answer.ok:
-        f.fail(answer.error)
-        f.changed()
-        return
-      f.runs = answer.value
-      f.runsLoaded = true
-      for run in f.runs:
-        if run.isActive: f.follow(run.id)
-      f.settleState()
-      f.changed())
+proc closeRunFeeds(feed: TestRunFeed) =
+  for (_, events) in feed.runFeeds: events.close()
+  feed.runFeeds = @[]
+
+proc foldOffers(feed: TestRunFeed; offers: seq[PlatformOffer]) =
+  ## The platforms' answer: one catalog read per offered platform, not
+  ## answered yet, each read for this answer (`catalogLoad`).
+  feed.offers = offers
+  feed.catalogs = @[]
+  for offer in offers:
+    feed.catalogs.add CatalogRead(platform: offer.platform)
+  feed.platformsAnswer.val = answerOf(offers)
+  feed.changed()
+
+proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[PlatformCatalog]) =
+  ## One offered platform's catalog read, answered (its index is the
+  ## offer's, and `catalogs` was built from the same answer).
+  let at = chunk.index
+  feed.catalogs[at].loaded = true
+  case chunk.outcome.kind
+  of OutcomeKind.answered:
+    feed.catalogs[at].catalog = chunk.outcome.value
+    # The catalog is the offered platform's, whatever the answer spells its
+    # platform as.
+    feed.catalogs[at].catalog.platform = feed.catalogs[at].platform
+  else:
+    feed.catalogs[at].error = chunk.outcome.error
+  feed.changed()
+
+proc foldRuns(feed: TestRunFeed; runs: seq[TestRunState]) =
+  ## The session's runs; a subscription to each one not finished.
+  feed.runs = runs
+  for run in feed.runs:
+    if run.isActive: feed.follow(run.id)
+  feed.changed()
+
+proc foldRecord(feed: TestRunFeed; review: TaskReview) =
+  ## The task's Verification entries, each with its milestone.
+  feed.verifications = @[]
+  for m in review.record.milestones:
+    for v in m.verifications:
+      var entry = v
+      if entry.milestoneId.len == 0: entry.milestoneId = m.id
+      feed.verifications.add entry
+  feed.changed()
 
 proc close*(feed: TestRunFeed) =
-  ## Cancels every subscription; what a surface's disposal does.
-  for (_, s) in feed.subscriptions: s.cancel()
-  feed.subscriptions = @[]
-  if not feed.resets.isNil: feed.resets.cancel()
-  feed.resets = nil
+  ## Cancels every subscription; what a surface's disposal does. The
+  ## source's resets stay unfollowed for good: a later `load` reads again
+  ## but does not follow them.
+  feed.closeRunFeeds()
+  feed.resets.close()
 
 proc restart*(feed: TestRunFeed)
 
 proc load*(feed: TestRunFeed) =
   ## Reads the platforms, their catalogs, the runs and the record; `asLoading`
-  ## until the platforms and the runs have answered. An answer to an older
-  ## `load` is ignored.
-  inc feed.loadToken
-  let token = feed.loadToken
-  for (_, s) in feed.subscriptions: s.cancel()
-  feed.subscriptions = @[]
-  feed.platformsLoaded = false
-  feed.runsLoaded = false
+  ## until the platforms and the runs have answered. A load while one is out
+  ## replaces it: an answer for the earlier one moves nothing.
+  feed.closeRunFeeds()
   feed.offers = @[]
   feed.catalogs = @[]
   feed.runs = @[]
@@ -245,51 +335,20 @@ proc load*(feed: TestRunFeed) =
   feed.lost = @[]
   # The data was just cleared: nothing memoized before this may be read.
   inc feed.generation
-  feed.error.val = ""
-  feed.state.val = asLoading
+  # The platforms' answer is withdrawn until this load's: a catalog still
+  # out for it now folds nothing.
+  feed.platformsAnswer.val = nil
   let f = feed
-  if feed.resets.isNil or not feed.resets.active:
-    feed.resets = feed.source.subscribeResets(
-      proc(reset: DataResult[StreamReset]): ProgressDelivery =
-        if not reset.ok: return pdUnchanged
-        f.restart()
-        pdApplied)
-  feed.source.loadTestPlatforms(proc(answer: DataResult[seq[PlatformOffer]]) =
-    if token != f.loadToken: return
-    if not answer.ok:
-      f.fail(answer.error)
-      f.changed()
-      return
-    f.offers = answer.value
-    f.platformsLoaded = true
-    for offer in f.offers:
-      f.catalogs.add CatalogRead(platform: offer.platform)
-    for i, offer in f.offers:
-      let at = i
-      f.source.loadTestCatalog(f.scope.sessionId, offer.platform.features,
-        proc(c: DataResult[PlatformCatalog]) =
-          if token != f.loadToken or at >= f.catalogs.len: return
-          f.catalogs[at].loaded = true
-          if c.ok:
-            f.catalogs[at].catalog = c.value
-            # The catalog is the offered platform's, whatever the answer
-            # spells its platform as.
-            f.catalogs[at].catalog.platform = f.catalogs[at].platform
-          else:
-            f.catalogs[at].error = c.error
-          f.changed())
-    f.settleState()
-    f.changed())
-  feed.readRuns(token)
-  if feed.scope.taskId.len > 0:
-    feed.source.loadReviewRecord(feed.scope, proc(answer: DataResult[TaskReview]) =
-      if token != f.loadToken or not answer.ok: return
-      for m in answer.value.record.milestones:
-        for v in m.verifications:
-          var entry = v
-          if entry.milestoneId.len == 0: entry.milestoneId = m.id
-          f.verifications.add entry
-      f.changed())
+  if not feed.resets.subscribed:
+    feed.resets.openResets(feed.source, proc(reset: StreamReset): bool =
+      f.restart()
+      true)
+  if untrack(proc(): bool = feed.loaded.val):
+    feed.platformLoad.refresh(pending = true)
+    feed.runLoad.refresh(pending = true)
+    feed.recordLoad.refresh(pending = true)
+  else:
+    feed.loaded.val = true
 
 proc restart*(feed: TestRunFeed) =
   ## Loads again, as after a source's reset.
@@ -297,8 +356,8 @@ proc restart*(feed: TestRunFeed) =
 
 proc refreshRuns*(feed: TestRunFeed) =
   ## Reads the session's runs again (after a confirmed start), keeping the
-  ## rest; subscribes to every run not finished.
-  feed.readRuns(feed.loadToken)
+  ## rest and the state shown; subscribes to every run not finished.
+  feed.runLoad.refresh()
 
 # ---------------------------------------------------------------------------
 # Reading
