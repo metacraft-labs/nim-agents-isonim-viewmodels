@@ -54,6 +54,7 @@ import ./data_source
 import ./action_tracker
 import ./test_run_feed
 import ./trace_placement
+import isonim/services/readiness
 
 export test_run_feed, trace_placement, viewmodel, signals
 
@@ -225,6 +226,9 @@ proc newTestRunsVM*(source: AgentHarborDataSource; scope: ReviewScope; runId = "
     vm
 
 proc feed*(vm: TestRunsVM): TestRunFeed = vm.feed
+proc readiness*(vm: TestRunsVM): ReadinessMarks =
+  ## The feed's readiness marks (shared with every surface over it).
+  vm.feed.readiness
 proc tracker*(vm: TestRunsVM): ActionTracker = vm.feed.tracker
 
 proc load*(vm: TestRunsVM) = vm.feed.load()

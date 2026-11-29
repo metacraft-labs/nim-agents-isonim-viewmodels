@@ -26,10 +26,13 @@
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
 ##
 ## Expected values are written out by hand from the invented plan and diffs
-## (`synthetic_changes.nim`), never computed through the parsers.
+## (`synthetic_changes.nim`), never computed through the parsers. The
+## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
 import std/[strutils, unittest]
 import isonim/core/[batch, owner, signals]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 
 const Minus = "\xE2\x88\x92"
@@ -902,6 +905,52 @@ suite "answers out at a disposal, a base moved away and back, a reload's hunks":
       check vm.fileDiff(backpressure).file.hunks.len == hunks
       vm.dispose()
       disposeRoot()
+
+suite "readiness marks":
+  test "the panel's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holdRecord = true
+      source.holdDiff = true
+      source.hold = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      clock.advance(10)
+      marks.add vm.readiness.completeAt("changes-record")       # -1: not yet
+      source.heldRecords[0]()
+      marks.add vm.readiness.completeAt("changes-record")       # 10
+      clock.advance(5)
+      source.heldDiffs[0]()
+      marks.add vm.readiness.completeAt("changes-diff")         # 15
+      marks.add vm.readiness.firstAt("changes-spec-files")      # -1: none yet
+      clock.advance(5)
+      source.held[0]()
+      marks.add vm.readiness.firstAt("changes-spec-files")      # 20
+      source.held.release(1)
+      marks.add vm.readiness.completeAt("changes-spec-files")   # 20
+      check vm.state.val == asReady
+      # A reload starts them again; a replaced load's answer, a diff that
+      # cannot be read and a failed record mark nothing.
+      vm.load()
+      vm.load()
+      source.heldRecords[1]()     # the replaced load's
+      source.heldDiffs[1]()
+      marks.add vm.readiness.completeAt("changes-record")       # -1
+      marks.add vm.readiness.completeAt("changes-diff")         # -1
+      source.recordError = "the plan cannot be read"
+      source.diffError = "the diff cannot be read"
+      source.heldRecords[2]()
+      source.heldDiffs[2]()
+      marks.add vm.readiness.completeAt("changes-record")       # -1: failed
+      marks.add vm.readiness.completeAt("changes-diff")         # -1: unreadable
+      marks.add vm.readiness.completeAt("changes-spec-files")   # -1
+      vm.dispose()
+      disposeRoot()
+    check marks == @[-1'i64, 10, 15, -1, 20, 20, -1, -1, -1, -1, -1]
 
 suite "load states":
   test "loading, an error, and a diff that cannot be read beside a readable record":

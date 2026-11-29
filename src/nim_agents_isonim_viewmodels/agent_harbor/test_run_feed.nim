@@ -119,6 +119,11 @@ type
     nextListener: int
     revision*: Signal[int]
       ## Moves whenever the data changes.
+    readiness*: ReadinessMarks
+      ## Per `load`, when each read first shows its answer: `test-platforms`,
+      ## `test-runs`, `test-catalogs` (first: the first platform's catalog;
+      ## complete: every offered platform's) and, for a scope naming a task,
+      ## `test-record`. A failed read marks nothing.
     state*: Memo[AsyncState]
       ## `asLoading` until the platforms and the runs have answered, then
       ## `asReady`; `asError` when either read failed (derived from the
@@ -153,23 +158,27 @@ proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
               loaded: createSignal(false),
               platformsAnswer: createSignal(SourceAnswer[seq[PlatformOffer]](nil)),
               resets: newSourceFeed[StreamReset](),
+              readiness: newReadinessMarks("agent-harbor:"),
               revision: createSignal(0), memoGeneration: -1)
   let loaded = f.loaded
   proc asked(): Option[bool] =
     if loaded.val: some(true) else: none(bool)
   f.platformLoad = createSourceLoad[bool, seq[PlatformOffer]](asked,
     proc(_: bool; done: TestPlatformsCallback) = f.source.loadTestPlatforms(done),
-    proc(_: bool; offers: seq[PlatformOffer]) = f.foldOffers(offers))
+    proc(_: bool; offers: seq[PlatformOffer]) = f.foldOffers(offers),
+    f.readiness, "test-platforms")
   f.runLoad = createSourceLoad[bool, seq[TestRunState]](asked,
     proc(_: bool; done: SessionTestRunsCallback) =
       f.source.loadSessionTestRuns(f.scope.sessionId, done),
-    proc(_: bool; runs: seq[TestRunState]) = f.foldRuns(runs))
+    proc(_: bool; runs: seq[TestRunState]) = f.foldRuns(runs),
+    f.readiness, "test-runs")
   f.recordLoad = createSourceLoad[bool, TaskReview](
     proc(): Option[bool] =
       # Only a scope naming a task has a record to join.
       if f.scope.taskId.len > 0: asked() else: none(bool),
     proc(_: bool; done: ReviewCallback) = f.source.loadReviewRecord(f.scope, done),
-    proc(_: bool; review: TaskReview) = f.foldRecord(review))
+    proc(_: bool; review: TaskReview) = f.foldRecord(review),
+    f.readiness, "test-record")
   # One catalog per offered platform, read for each answer of the platforms
   # (a fan-out chained on it): a reload withdraws the answer, so a catalog
   # still out for the previous one folds nothing.
@@ -180,7 +189,8 @@ proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
     proc(_: seq[PlatformOffer]; offer: PlatformOffer; done: TestCatalogCallback) =
       f.source.loadTestCatalog(f.scope.sessionId, offer.platform.features, done),
     proc(_: seq[PlatformOffer]; chunk: FanOutChunk[PlatformCatalog]) =
-      f.foldCatalog(chunk))
+      f.foldCatalog(chunk),
+    marks = f.readiness, element = "test-catalogs")
   let platformLoad = f.platformLoad
   let runLoad = f.runLoad
   f.state = createMemo(proc(): AsyncState =
@@ -326,7 +336,9 @@ proc restart*(feed: TestRunFeed)
 proc load*(feed: TestRunFeed) =
   ## Reads the platforms, their catalogs, the runs and the record; `asLoading`
   ## until the platforms and the runs have answered. A load while one is out
-  ## replaces it: an answer for the earlier one moves nothing.
+  ## replaces it: an answer for the earlier one moves nothing. Starts the
+  ## readiness marks again.
+  feed.readiness.beginLoad()
   feed.closeRunFeeds()
   feed.offers = @[]
   feed.catalogs = @[]

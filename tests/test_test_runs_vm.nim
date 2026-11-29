@@ -32,10 +32,13 @@
 ##   which the scripted source's one error (every test-run read) cannot.
 ##
 ## Expected values are written out by hand from the invented runs
-## (`synthetic_test_runs.nim`), never computed through the reducer.
+## (`synthetic_test_runs.nim`), never computed through the reducer. The
+## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
 import std/[json, monotimes, os, strutils, times, unittest]
 import isonim/core/[batch, computation, owner, signals]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents/agent_harbor/[test_runs, trace_links]
 import nim_agents_isonim_viewmodels
 
@@ -1244,6 +1247,52 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       check feed.state.val == asReady
       check source.resetSubscribers.activeCount == 0
       disposeRoot()
+
+suite "readiness marks":
+  test "the feed's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldReads("populated")
+      source.holdPlatforms = true
+      source.holdCatalogs = true
+      source.holdRuns = true
+      source.holdRecord = true
+      let vm = newTestRunsVM(source, testRunsScope())
+      check vm.readiness == vm.feed.readiness
+      vm.load()
+      clock.advance(10)
+      marks.add vm.readiness.completeAt("test-platforms")   # -1: not yet
+      source.platforms[0]()
+      marks.add vm.readiness.completeAt("test-platforms")   # 10
+      marks.add vm.readiness.firstAt("test-catalogs")       # -1: none yet
+      clock.advance(5)
+      source.catalogs[0]()
+      marks.add vm.readiness.firstAt("test-catalogs")       # 15
+      marks.add vm.readiness.completeAt("test-catalogs")    # -1: one of several
+      source.catalogs.release()   # the first again: dropped, already answered
+      marks.add vm.readiness.completeAt("test-catalogs")    # 15
+      clock.advance(5)
+      source.runReads[0]()
+      source.records[0]()
+      marks.add vm.readiness.completeAt("test-runs")        # 20
+      marks.add vm.readiness.completeAt("test-record")      # 20
+      # A reload starts them again; a replaced load's answer and a failure
+      # mark nothing.
+      vm.load()
+      vm.load()
+      source.platforms[1]()       # the replaced load's
+      marks.add vm.readiness.completeAt("test-platforms")   # -1
+      source.inner.testRunsError = "the fleet cannot be reached"
+      source.platforms[2]()
+      source.runReads[2]()
+      marks.add vm.readiness.completeAt("test-platforms")   # -1: failed
+      marks.add vm.readiness.completeAt("test-runs")        # -1: failed
+      vm.dispose()
+      disposeRoot()
+    check marks == @[-1'i64, 10, -1, 15, -1, 15, 20, 20, -1, -1, -1]
 
 suite "no transport":
   test "the test-run and trace modules import no transport":

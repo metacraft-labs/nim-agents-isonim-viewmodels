@@ -163,6 +163,11 @@ type
       ## Moves whenever the data changes the panel.
     readerRevision*: Signal[int]
       ## Moves whenever the reader opens or closes something.
+    readiness*: ReadinessMarks
+      ## Per `load`, when each read first shows its answer: `changes-record`,
+      ## `changes-diff` (a diff that cannot be read marks nothing) and
+      ## `changes-spec-files` (first: the first spec or governance file's
+      ## hunks; complete: all of them). A failed read marks nothing.
     state*: Memo[AsyncState]
       ## `asLoading` until the record, the diff and the spec and governance
       ## files' hunks have answered; `asError` when the record cannot be
@@ -205,6 +210,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
               revision: createSignal(0), readerRevision: createSignal(0),
+              readiness: newReadinessMarks("agent-harbor:"),
               activeTab: createSignal(rtSpecChanges), milestone: createSignal(""),
               filter: createSignal(sfAll), query: createSignal(""),
               base: createSignal(MergeBase), selectedFile: createSignal(""),
@@ -222,7 +228,8 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
           # answer (only the diff is shown), not the panel's failure.
           if answer.missing: done(success(TaskReview(hasPlan: false)))
           else: done(answer)),
-      proc(_: bool; review: TaskReview) = vm.foldRecord(review))
+      proc(_: bool; review: TaskReview) = vm.foldRecord(review),
+      vm.readiness, "changes-record")
     vm.diffLoad = createSourceLoad[bool, DataResult[SessionDiff]](asked,
       proc(_: bool; done: proc(answer: DataResult[DataResult[SessionDiff]]) {.closure.}) =
         # The base shown when the load is asked (`selectBase` loads again).
@@ -237,7 +244,8 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
         vm.source.loadFileDiff(vm.scope.sessionId, vm.base.val, f.path, done),
       proc(files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile]) =
         vm.foldFile(files, chunk),
-      proc(_: seq[ChangedFile]) = vm.settleLoad())
+      proc(_: seq[ChangedFile]) = vm.settleLoad(),
+      marks = vm.readiness, element = "changes-spec-files")
     let recordLoad = vm.recordLoad
     let diffLoad = vm.diffLoad
     let specFileLoad = vm.specFileLoad
@@ -377,6 +385,8 @@ proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
           f.oldPath.isGovernanceFile:
         specFiles.add f
     vm.diffAnswer.val = answerOf(specFiles)
+    # By hand: the async value would mark a diff that cannot be read too.
+    vm.readiness.markComplete("changes-diff")
   else:
     vm.diff = SessionDiff()
     vm.diffOk = false
@@ -404,7 +414,9 @@ proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[Changed
 proc load*(vm: ChangesVM) =
   ## Loads the record and the diff's file list; `asLoading` until both
   ## answer, with the spec and governance files' hunks. A load while one is
-  ## out replaces it: an answer for the earlier one moves nothing.
+  ## out replaces it: an answer for the earlier one moves nothing. Starts the
+  ## readiness marks again.
+  vm.readiness.beginLoad()
   # The diff's answer is withdrawn until this load's: the spec files and the
   # files the reader opened still out for it now write nothing (a file
   # still loading is asked again for the new answer, `foldDiff`).
