@@ -130,6 +130,93 @@ suite "loading a trace Agent Harbor holds":
       vm.dispose()
       disposeRoot()
 
+suite "an opener disposed with its action out":
+  # The shared tracker still records the answer (every other surface that
+  # names the trace shows it), but the disposed opener asks the host to
+  # open nothing and announces nothing.
+  test "a replay confirmed after the opener is disposed asks the host nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, source) = opener("replaying")
+      source.script.setRule(oaOpenTraceReplay, neverAnswered())
+      let trace = ah(OneTraceId)
+      vm.load(trace)
+      check vm.stateOf(trace).phase == rpConnecting
+      let tracker = vm.tracker
+      let revision = vm.revision.val
+      let events = vm.recordingEvents.val
+      vm.dispose()
+      source.script.settle(0, ok = true)
+      check tracker.statusOf(openTraceReplay(OneTraceId, TestRunsSessionId).targetOf) ==
+        astConfirmed
+      check vm.requests.val == 0
+      check vm.recordingEvents.val == events
+      check vm.revision.val == revision
+      disposeRoot()
+
+  test "a download answered after the opener is disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, source) = opener("one-link")
+      source.script.setRule(oaDownloadTrace, neverAnswered())
+      let trace = ah(OneTraceId)
+      vm.download(trace)
+      let tracker = vm.tracker
+      let revision = vm.revision.val
+      vm.dispose()
+      source.script.settle(0, ok = true)
+      check tracker.statusOf(downloadTrace(OneTraceId, TestRunsSessionId).targetOf) ==
+        astConfirmed
+      check vm.revision.val == revision
+      disposeRoot()
+
+suite "review: an opener disposed with its action out, and the pane's others":
+  # Review cases: a failed receipt after disposal moves nothing either, and
+  # the shared tracker still tells the pane's other surfaces (a listener,
+  # and a second opener over the same tracker) what became of the action.
+  test "review: a replay refused after the opener is disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, source) = opener("replaying")
+      source.script.setRule(oaOpenTraceReplay, neverAnswered())
+      let trace = ah(OneTraceId)
+      vm.load(trace)
+      let tracker = vm.tracker
+      let revision = vm.revision.val
+      let events = vm.recordingEvents.val
+      vm.dispose()
+      source.script.settle(0, ok = false, reason = "no replay host is free")
+      check tracker.statusOf(openTraceReplay(OneTraceId, TestRunsSessionId).targetOf) ==
+        astFailed
+      check vm.requests.val == 0
+      check vm.recordingEvents.val == events
+      check vm.revision.val == revision
+      disposeRoot()
+
+  test "review: the pane's other surfaces still learn the answer of a disposed opener's action":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, source) = opener("replaying")
+      source.script.setRule(oaOpenTraceReplay, neverAnswered())
+      let trace = ah(OneTraceId)
+      let other = newTraceOpenerVM(source, TestRunsSessionId, tracker = vm.tracker,
+                                   initiativeId = "relay-backpressure")
+      var heard: seq[ActionStatus]
+      discard vm.tracker.listen(proc(entry: TrackedAction) = heard.add entry.status)
+      vm.load(trace)
+      other.load(trace)                      # refused: the action is out
+      check source.record.len == 1
+      check other.stateOf(trace).phase == rpIdle
+      vm.dispose()
+      source.script.settle(0, ok = true)
+      check heard == @[astSubmitting, astConfirmed]   # sent, then answered
+      check not vm.tracker.inFlight(openTraceReplay(OneTraceId, TestRunsSessionId).targetOf)
+      check vm.requests.val == 0
+      other.load(trace)                      # no longer refused
+      check source.record.len == 2
+      check other.stateOf(trace).phase == rpConnecting
+      source.script.settle(0, ok = true)      # the one left pending
+      check other.stateOf(trace).phase == rpReplaying
+      check other.requests.val == 1
+      other.dispose()
+      disposeRoot()
+
 suite "a recording on this machine":
   test "test_trace_opener_vm_local_recording_opens_with_no_action":
     createRoot proc(disposeRoot: proc()) =

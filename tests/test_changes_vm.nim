@@ -664,6 +664,27 @@ suite "a reload and the answers still out":
   const queue = "src/relay/queue.py"
   const backpressure = "specs/Relay-Backpressure.md"
 
+  test "a write confirmed after the panel was disposed reads nothing again":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.state.val == asReady
+      source.script.setRule(oaApproveSpecChange, neverAnswered())
+      let key = vm.keyOf("specs/Relay-Metrics.md")
+      check vm.approve(key)
+      let tracker = vm.tracker
+      let revision = vm.revision.val
+      source.holdRecord = true
+      vm.dispose()
+      source.script.settle(0, ok = true)
+      # The shared tracker records the receipt; the disposed panel asks for
+      # no record.
+      check tracker.submitting.len == 0
+      check source.heldRecords.len == 0
+      check vm.revision.val == revision
+      disposeRoot()
+
   test "a read answered after the panel was disposed moves nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldChanges()

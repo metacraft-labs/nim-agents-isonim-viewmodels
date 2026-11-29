@@ -22,7 +22,10 @@
 ##
 ## Nothing moves a state but the source's answer: a source that never
 ## answers leaves the trace `connecting`, and one without actions shows it
-## unavailable with the source's reason. Where the host opens a trace is the
+## unavailable with the source's reason. An answer that comes after the
+## opener was disposed moves nothing here, asks the host to open nothing
+## and announces nothing; the shared tracker still records it for the
+## pane's other surfaces. Where the host opens a trace is the
 ## host's setting and modifier (`placement`, `trace_placement.nim`).
 
 import std/strutils
@@ -162,6 +165,9 @@ proc load*(vm: TraceOpenerVM; reference: TraceReference; testId = ""; platform =
   vm.announce(reference, rsLoading)
   let target = vm
   let sent = vm.tracker.submit(vm.source, action, proc(entry: TrackedAction) =
+    # The shared tracker has recorded the answer; a disposed opener asks
+    # the host to open nothing and announces nothing.
+    if target.isDisposed: return
     case entry.status
     of astConfirmed:
       target.setReplay(reference, ReplayState(phase: rpReplaying))
@@ -188,6 +194,7 @@ proc download*(vm: TraceOpenerVM; reference: TraceReference) =
   vm.setDownload(reference, DownloadState(phase: dpDownloading))
   let target = vm
   let sent = vm.tracker.submit(vm.source, action, proc(entry: TrackedAction) =
+    if target.isDisposed: return   # the tracker has recorded it
     case entry.status
     of astConfirmed:
       let name = if entry.message.len > 0: entry.message else: reference.id & ".ct"
