@@ -40,20 +40,36 @@
 ## answer awaiting auto-switch, the item pages) is cleared on `restart`; what the reader
 ## sets (auto-switch, typing) is kept.
 ##
+## **Reads.** Every read of the inbox with the cursor -- the load's, and a
+## reread on a notice or after a refused post -- is one async value
+## (`source_loads.nim`) asked once per read: a newer read replaces one still
+## out, and an older read's answer, or one that comes after the viewmodel was
+## disposed, writes nothing. `state` and `error` are derived from it: the
+## load's read shows as `asLoading` / `asError`, while a reread keeps the
+## inbox `asReady` and a failed one says why in `cursorError`. Inside a
+## `batch`, a read is asked when the batch ends.
+##
+## **Presses** are not async values: nim-agents' `FastCursor` keeps the posts
+## in flight in the order they were sent, each answer reconciled against the
+## oldest, and none supersedes another, so its queue is the domain's. A
+## post's answer moves nothing once the cursor that sent it was replaced (a
+## restart) or the viewmodel was disposed.
+##
 ## **Pages.** With `showPages` on, the viewmodel keeps an `InboxItemVM` for
 ## the item on screen (`page`), replaced when the cursor moves, visible while
 ## `pagesVisible` is on (its viewing heartbeat runs only then). With items
 ## waiting but none on screen, the page's place holds a hint
 ## (`wantsItemHint`); the viewmodel never puts an item on screen to fill it.
 
-import isonim/core/[signals, owner, clock]
+import isonim/core/[signals, computation, owner, clock, batch, graph]
 import isonim/viewmodel
 import ./data_source
 import ./source_feed
+import ./source_loads
 import ./action_tracker
 import ./inbox_item_vm
 
-export data_source, action_tracker, inbox_item_vm, viewmodel, signals
+export data_source, action_tracker, inbox_item_vm, viewmodel, signals, computation
 
 const
   InboxPanelTitle* = "Inbox"
@@ -61,20 +77,29 @@ const
   InboxErrorTitle* = "Could not load the inbox"
 
 type
+  InboxReadAsk = object
+    ## What one read of the inbox asks: the cursor it reads with, and whether
+    ## it is a reread (on a notice, after a refused post) rather than the
+    ## load's read.
+    cursorName: string
+    reread: bool
+
   InboxVM* = ref object of ViewModel
     source: AgentHarborDataSource
     tracker: ActionTracker
     clock: ClockBase
     cursorName*: string
     feeds: SourceFeeds
-    loadToken: int
     listener: int
     snapshot: InboxSnapshot
-    fast: FastCursor
+    fast: ref FastCursor
       ## The cursor as this viewmodel holds it: the item on screen, the
-      ## targets of the next presses and the posts in flight.
-    readToken: int
-      ## Moves on every read, so an older read's answer is dropped.
+      ## targets of the next presses and the posts in flight. A restart
+      ## replaces it, so a post's answer can tell the cursor that sent it.
+    reading: Signal[SourceAnswer[InboxReadAsk]]
+      ## The read asked last, a new one per read (nil before `load`).
+    reads: AsyncValue[InboxRead]
+      ## The reads of the inbox with the cursor, asked once per `reading`.
     resyncWhileLoading: bool
       ## The stream resynced before the first read answered. That read may
       ## have been served before the stream connected, so whatever changed
@@ -94,10 +119,14 @@ type
     showPages*: bool
     pagesVisible: bool
     currentPage: InboxItemVM
+    root: OwnerBase
+      ## The viewmodel's own root: the item pages are made under it.
     revision*: Signal[int]
       ## Moves whenever the data changes the inbox or the cursor.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The load's read: `asIdle` before `load`, `asLoading` while it is out
+      ## (a reload too), `asReady` (rereads included), `asError` with `error`.
+    error*: Memo[string]
     cursorError*: Signal[string]
       ## Why the cursor could not be read or moved ("" when it could).
     cursorPending*: Signal[bool]
@@ -114,6 +143,14 @@ type
     focusRequests*: Signal[int]
       ## Moves when auto-switch asks the host to focus the new item's input.
 
+proc newCursor(): ref FastCursor =
+  ## A cursor with nothing read and nothing in flight.
+  result = new FastCursor
+  result[] = newFastCursor()
+
+proc bump(vm: InboxVM)
+proc takeAnswer(vm: InboxVM; ask: InboxReadAsk; read: InboxRead)
+
 proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
                  tracker: ActionTracker = nil; clock: ClockBase = nil;
                  showPages = false): InboxVM =
@@ -123,12 +160,12 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
   ## the pages' heartbeat.
   withViewModel proc(disposeRoot: proc()): InboxVM =
     let feeds = newSourceFeeds()
-    let vm = InboxVM(source: source, cursorName: cursorName,
+    let vm = InboxVM(source: source, cursorName: cursorName, root: getOwner(),
                      tracker: (if tracker.isNil: newActionTracker() else: tracker),
                      clock: clock, feeds: feeds, showPages: showPages,
-                     revision: createSignal(0), state: createSignal(asIdle),
-                     error: createSignal(""), cursorError: createSignal(""),
-                     cursorPending: createSignal(false), fast: newFastCursor(),
+                     revision: createSignal(0), cursorError: createSignal(""),
+                     cursorPending: createSignal(false), fast: newCursor(),
+                     reading: createSignal[SourceAnswer[InboxReadAsk]](nil),
                      current: createSignal(InboxItemRef()),
                      autoSwitch: createSignal(false), typing: createSignal(false),
                      requestedSession: createSignal(""), requests: createSignal(0),
@@ -139,6 +176,30 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
       if not vm.currentPage.isNil:
         vm.currentPage.dispose()
         vm.currentPage = nil
+    let target = vm
+    # Each read is a new `SourceAnswer`, never yielded again, so the chained
+    # load's delivery check drops an older read's answer even inside the
+    # batch that asked a newer one (`createChainedLoad`'s precondition).
+    vm.reads = createChainedLoad[InboxReadAsk, InboxRead](
+      proc(): SourceAnswer[InboxReadAsk] = target.reading.val,
+      proc(ask: InboxReadAsk; done: proc(answer: DataResult[InboxRead]) {.closure.}) =
+        target.source.loadInboxRead(ask.cursorName, done),
+      proc(ask: InboxReadAsk; read: InboxRead) = target.takeAnswer(ask, read),
+      onFailed = proc(ask: InboxReadAsk; error: string) =
+        # A failed reread leaves the inbox shown and says why; the load's
+        # failure is `error`, derived below.
+        if ask.reread: target.cursorError.val = error
+        target.bump())
+    let reading = vm.reading
+    let reads = vm.reads
+    vm.state = createMemo(proc(): AsyncState =
+      let ask = reading.val
+      if ask.isNil: asIdle
+      elif ask.question.reread: asReady
+      else: asyncStateOf(reads.status))
+    vm.error = createMemo(proc(): string =
+      let ask = reading.val
+      if ask.isNil or ask.question.reread: "" else: reads.error)
     vm
 
 proc tracker*(vm: InboxVM): ActionTracker = vm.tracker
@@ -150,12 +211,12 @@ proc moveCount*(vm: InboxVM): int =
 
 proc inFlight*(vm: InboxVM): int =
   ## The posts sent and not answered yet.
-  vm.fast.inFlight
+  vm.fast[].inFlight
 
 proc heldAhead*(vm: InboxVM): CursorAhead =
   ## The Next and Prev targets a press would switch to at once. Empty after
   ## the inbox changed or the stream resynced, until the next read answers.
-  vm.fast.heldAhead
+  vm.fast[].heldAhead
 
 proc bump(vm: InboxVM) =
   vm.revision.val = vm.revision.val + 1
@@ -194,7 +255,14 @@ proc syncPage(vm: InboxVM; sessionId: string) =
     vm.currentPage.dispose()
     vm.currentPage = nil
   if r.isNone: return
-  vm.currentPage = newInboxItemVM(vm.source, r, sessionId, vm.tracker, vm.clock)
+  # Made under the viewmodel's root, whatever runs when the cursor moves: a
+  # read's answer may come while the reads' own computation runs (a source
+  # that answers while it is called), and a page owned there would be
+  # disposed when the next read is asked.
+  let target = vm
+  runWithOwner(vm.root, proc() =
+    target.currentPage = newInboxItemVM(target.source, r, sessionId,
+                                        target.tracker, target.clock))
   vm.currentPage.load()
   if vm.pagesVisible: vm.currentPage.setVisible(true)
 
@@ -233,7 +301,7 @@ proc show(vm: InboxVM; r: InboxItemRef; stepped, request, focus: bool) =
   vm.bump()
 
 proc syncPending(vm: InboxVM) =
-  let pending = vm.fast.pending
+  let pending = vm.fast[].pending
   if vm.cursorPending.val != pending: vm.cursorPending.val = pending
 
 proc canNext*(vm: InboxVM): bool =
@@ -253,19 +321,22 @@ proc step(vm: InboxVM; direction: PressDirection; focus: bool): bool =
   ## One press: switches at once when the cursor holds a target for it, and
   ## posts the move behind it; a press that waits shows as pending and moves
   ## the screen when its answer comes.
-  let outcome = vm.fast.press(vm.snapshot, direction)
+  let outcome = vm.fast[].press(vm.snapshot, direction)
   if not outcome.posts: return false
   inc vm.moves
   if outcome.switched:
     vm.show(outcome.target, stepped = true, request = true, focus = focus)
   vm.syncPending()
-  let token = vm.loadToken
+  let cursor = vm.fast
   let target = vm
   vm.source.postInboxCursor(vm.cursorName, outcome.post,
     proc(answer: DataResult[CursorAnswer]) =
-      if token != target.loadToken: return
+      # The answer belongs to the cursor that sent the post (its queue, in
+      # order): once a restart replaced it, or the viewmodel was disposed,
+      # it moves nothing.
+      if target.isDisposed or target.fast != cursor: return
       if not answer.ok:
-        target.fast.reconcileFailure()
+        cursor[].reconcileFailure()
         target.cursorError.val = answer.error
         target.syncPending()
         target.bump()
@@ -273,7 +344,7 @@ proc step(vm: InboxVM; direction: PressDirection; focus: bool): bool =
         return
       target.cursorError.val = ""
       if answer.value.hasItem: target.rememberItem(answer.value.item)
-      let reconciled = target.fast.reconcileAnswer(answer.value)
+      let reconciled = cursor[].reconcileAnswer(answer.value)
       target.syncPending()
       if not reconciled.moveTo.isNone:
         target.show(reconciled.moveTo, stepped = true, request = true,
@@ -345,7 +416,7 @@ proc applyEvent*(vm: InboxVM; event: InboxEvent): bool =
   if result:
     # The targets held came from the order before the change: the next press
     # waits for the server's answer, which brings new ones.
-    vm.fast.forgetAhead()
+    vm.fast[].forgetAhead()
     vm.remember()
     vm.bump()
     vm.maybeAutoSwitch()
@@ -357,28 +428,27 @@ proc takeRead(vm: InboxVM; read: InboxRead) =
   ## cursor reconciled (the first read puts the screen where the cursor is).
   vm.snapshot = read.snapshot
   vm.remember()
-  let reconciled = vm.fast.reconcileRead(read.cursor, read.ahead)
+  let reconciled = vm.fast[].reconcileRead(read.cursor, read.ahead)
   if not reconciled.moveTo.isNone:
     vm.show(reconciled.moveTo, stepped = false, request = false, focus = false)
   vm.syncPending()
   vm.bump()
   vm.maybeAutoSwitch()
 
+proc takeAnswer(vm: InboxVM; ask: InboxReadAsk; read: InboxRead) =
+  ## The answer of the read asked last. The load's read, when the stream
+  ## resynced while it was out, is followed by a reread.
+  vm.takeRead(read)
+  if not ask.reread and vm.resyncWhileLoading:
+    vm.resyncWhileLoading = false
+    vm.fast[].forgetAhead()
+    vm.reread()
+
 proc reread(vm: InboxVM) =
   ## Reads the inbox and the cursor again (on a notice, or after a refused
   ## post); a newer read supersedes an older one still out.
   if vm.state.val != asReady: return
-  inc vm.readToken
-  let token = vm.loadToken
-  let read = vm.readToken
-  let target = vm
-  vm.source.loadInboxRead(vm.cursorName, proc(answer: DataResult[InboxRead]) =
-    if token != target.loadToken or read != target.readToken: return
-    if not answer.ok:
-      target.cursorError.val = answer.error
-      target.bump()
-      return
-    target.takeRead(answer.value))
+  vm.reading.val = answerOf(InboxReadAsk(cursorName: vm.cursorName, reread: true))
 
 proc applyNotice*(vm: InboxVM; notice: InboxNotice): bool =
   ## One notice of the inbox stream. A move of this viewmodel's cursor made
@@ -391,19 +461,19 @@ proc applyNotice*(vm: InboxVM; notice: InboxNotice): bool =
   if vm.state.val != asReady: return false
   case notice.kind
   of inResync:
-    vm.fast.forgetAhead()
+    vm.fast[].forgetAhead()
     vm.reread()
     result = true
   of inChanged:
     let (told, move) = notice.cursorNoticeFor(vm.cursorName)
     if told:
-      let reconciled = vm.fast.reconcileNotice(move, vm.snapshot)
+      let reconciled = vm.fast[].reconcileNotice(move, vm.snapshot)
       if not reconciled.moveTo.isNone:
         vm.show(reconciled.moveTo, stepped = true, request = true, focus = false)
         result = true
     if notice.entered.len > 0 or notice.left.len > 0 or notice.claims.len > 0 or
         (not told and notice.cursors.len == 0):
-      vm.fast.forgetAhead()
+      vm.fast[].forgetAhead()
       vm.reread()
       result = true
   of inOther:
@@ -411,39 +481,25 @@ proc applyNotice*(vm: InboxVM; notice: InboxNotice): bool =
 
 proc load*(vm: InboxVM) =
   ## Subscribes to the source's inbox events, notices and resets, then reads
-  ## the inbox with the cursor; `asLoading` until it answers.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.resyncWhileLoading = false
-  vm.error.val = ""
-  vm.loadStartedMs = vm.nowMs
+  ## the inbox with the cursor; `asLoading` until it answers. A read still
+  ## out (the load's or a reread) is replaced.
   let target = vm
-  if vm.listener == 0:
-    vm.listener = vm.tracker.listen(proc(entry: TrackedAction) =
-      target.noteSettled(entry))
-  vm.feeds.inbox.openInbox(vm.source, proc(event: InboxEvent): bool =
-    target.applyEvent(event))
-  vm.feeds.notices.openNotices(vm.source, proc(notice: InboxNotice): bool =
-    target.applyNotice(notice))
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restart()
-    true)
-  inc vm.readToken
-  let read = vm.readToken
-  vm.source.loadInboxRead(vm.cursorName, proc(answer: DataResult[InboxRead]) =
-    if token != target.loadToken or read != target.readToken: return
-    if not answer.ok:
-      target.error.val = answer.error
-      target.state.val = asError
-      target.bump()
-      return
-    target.state.val = asReady
-    target.takeRead(answer.value)
-    if target.resyncWhileLoading:
-      target.resyncWhileLoading = false
-      target.fast.forgetAhead()
-      target.reread())
+  batch proc() =
+    # The read is asked first, so the inbox reads `asLoading` while the
+    # feeds open, and sent when the batch ends, after they have.
+    target.reading.val = answerOf(InboxReadAsk(cursorName: target.cursorName))
+    target.resyncWhileLoading = false
+    target.loadStartedMs = target.nowMs
+    if target.listener == 0:
+      target.listener = target.tracker.listen(proc(entry: TrackedAction) =
+        target.noteSettled(entry))
+    target.feeds.inbox.openInbox(target.source, proc(event: InboxEvent): bool =
+      target.applyEvent(event))
+    target.feeds.notices.openNotices(target.source, proc(notice: InboxNotice): bool =
+      target.applyNotice(notice))
+    target.feeds.resets.openResets(target.source, proc(reset: StreamReset): bool =
+      target.restart()
+      true)
 
 proc restart*(vm: InboxVM) =
   ## Starts over, as after a source's reset: the inbox, the cursor, the
@@ -451,7 +507,7 @@ proc restart*(vm: InboxVM) =
   ## again; auto-switch and typing are kept.
   vm.snapshot = InboxSnapshot()
   vm.current.val = InboxItemRef()
-  vm.fast = newFastCursor()
+  vm.fast = newCursor()
   vm.cursorPending.val = false
   vm.stepped = false
   vm.ownAnswer = InboxItemRef()

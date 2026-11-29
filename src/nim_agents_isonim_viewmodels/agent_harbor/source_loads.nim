@@ -72,7 +72,9 @@
 ##   or not the batch has ended. The parent's owner withdraws its answer
 ##   (yields nil) at once when it loads again, so an answer of the chained
 ##   load that comes while the reload is out, or after it failed, writes
-##   nothing either.
+##   nothing either. A load asked once per request rather than per answer
+##   of a parent (the inbox's reads) is the same form: each request is a
+##   new `SourceAnswer`, so a newer one supersedes an older one for good.
 ##
 ## - `createChainedFanOut` is a chained load of many items, one load each
 ##   (`sourceFanOut`, the callback form of `isonim/services/fan_out`'s
@@ -132,12 +134,21 @@ proc createSourceLoad*[S, T](
     input: proc(): Option[S];
     load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
     onDone: proc(question: S; value: T);
-    marks: ReadinessMarks = nil; element = ""): AsyncValue[T] =
+    marks: ReadinessMarks = nil; element = "";
+    onFailed: proc(question: S; error: string) = nil): AsyncValue[T] =
   ## An async value over one load of the seam: `load(question, done)` is
   ## called for each question `input` yields (`none` asks nothing) and for
   ## each `refresh`; each answer replaces the value whole, and `onDone` is
   ## called with it; with `marks`, each answer marks `element` ready (see
-  ## the module documentation).
+  ## the module documentation). `onFailed`, when given, is called with the
+  ## source's reason when the current question fails, in the batch that
+  ## shows the failure, as `onDone` is for an answer.
+  let settled =
+    if onFailed == nil: nil
+    else:
+      proc(question: Option[S]; outcome: Outcome[T]) =
+        if outcome.kind == OutcomeKind.failed:
+          onFailed(question.get, outcome.error)
   createAsyncStream[Option[S], T, T](
     input,
     proc(question: Option[S]): ServiceStream[T] =
@@ -147,7 +158,8 @@ proc createSourceLoad*[S, T](
     proc(question: Option[S]): T = default(T),
     proc(acc: var T; chunk: T) = acc = chunk,
     marks = marks, element = element,
-    onDone = proc(question: Option[S]; value: T) = onDone(question.get, value))
+    onDone = proc(question: Option[S]; value: T) = onDone(question.get, value),
+    onSettled = settled)
 
 type
   SourceAnswer*[S] = ref object
@@ -187,7 +199,8 @@ proc createChainedLoad*[S, T](
     answered: proc(): SourceAnswer[S];
     load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
     onDone: proc(question: S; value: T);
-    marks: ReadinessMarks = nil; element = ""): AsyncValue[T] =
+    marks: ReadinessMarks = nil; element = "";
+    onFailed: proc(question: S; error: string) = nil): AsyncValue[T] =
   ## `createSourceLoad` asked once per answer of a parent load (see the
   ## module documentation): `answered` (tracked) yields the parent's answer
   ## shown, or nil to ask nothing (the parent has not answered, or a new
@@ -198,7 +211,9 @@ proc createChainedLoad*[S, T](
   ## `answered` (read again, untracked) still yields the answer it was
   ## asked for (`whileAnswered`). Yield nil at once when the parent loads
   ## again, so an answer still out for its previous answer is dropped as
-  ## well.
+  ## well. `onFailed`, when given, is called with the reason of a failure
+  ## of the current answer's load (as in `createSourceLoad`); a dropped
+  ## failure calls nothing.
   ##
   ## Precondition: every answer `answered` yields is a new `SourceAnswer`
   ## (`answerOf`), never one it yielded before. The delivery check rests on
@@ -215,7 +230,11 @@ proc createChainedLoad*[S, T](
       # yet too, where the flight is still live.
       load(answer.question, whileAnswered(answered, answer, done)),
     proc(answer: SourceAnswer[S]; value: T) = onDone(answer.question, value),
-    marks, element)
+    marks, element,
+    if onFailed == nil: nil
+    else:
+      proc(answer: SourceAnswer[S]; error: string) =
+        onFailed(answer.question, error))
 
 proc sourceFanOut*[I, T](items: openArray[I];
     load: proc(item: I; done: proc(answer: DataResult[T]) {.closure.});

@@ -28,7 +28,7 @@
 ## reducer or the cursor rule.
 
 import std/[strutils, unittest]
-import isonim/core/[owner, signals, clock]
+import isonim/core/[owner, signals, clock, batch, graph]
 import nim_agents_isonim_viewmodels
 
 proc ids(vm: InboxVM): seq[string] =
@@ -69,6 +69,12 @@ proc release(source: HeldPostSource) =
   source.held = @[]
   for h in held:
     procCall postInboxCursor(ScriptedActionSource(source), h.name, h.post, h.done)
+
+proc releaseFirst(source: HeldPostSource) =
+  ## Answers the oldest held post alone.
+  let h = source.held[0]
+  source.held.delete(0)
+  procCall postInboxCursor(ScriptedActionSource(source), h.name, h.post, h.done)
 
 method postInboxCursor(source: RefusingPostSource; name: string; post: CursorPost;
                        done: CursorAnswerCallback) =
@@ -694,4 +700,329 @@ suite "the long inbox":
       check vm.current.val.id == order[30].id
       check vm.page.state.val == asReady
       vm.dispose()
+      disposeRoot()
+
+suite "reads and presses with answers still out":
+  # Every read of the inbox (the load's and each reread) is asked once, as a
+  # new read that is never asked again, so no read can move away and back:
+  # there is no question that returns, and the cases below cover an older
+  # read's answer inside the batch of a newer one, a reload in a batch, a
+  # failed reload or reread then an older answer, and a disposal with reads
+  # and posts out. A press's post is the cursor's own: it is answered in
+  # order and superseded by nothing but a restart.
+
+  test "a read answered after the inbox was disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      let before = vm.revision.val
+      vm.dispose()
+      source.answerRead(0)
+      check vm.revision.val == before
+      check vm.count == 0
+      check vm.current.val.isNone
+      # A reread still out at the disposal, likewise.
+      let other = newInboxVM(source)
+      other.load()
+      source.answerRead(1)
+      check other.count == 3
+      source.resync()
+      check source.reads.len == 3
+      let shown = other.revision.val
+      other.dispose()
+      source.answerRead(2)
+      check other.revision.val == shown
+      disposeRoot()
+
+  test "a post answered after the inbox was disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldPostSource)
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      check vm.next()
+      check vm.next()
+      check vm.next()
+      check vm.next()              # past the targets held: it waits
+      check vm.cursorPending.val
+      check vm.current.val.id == P
+      let before = vm.revision.val
+      vm.dispose()
+      source.release()             # the waiting press's answer would move it
+      check vm.current.val.id == P
+      check vm.revision.val == before
+      check vm.page.isNil
+      disposeRoot()
+
+  test "a post answered after a second load still reconciles its press":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldPostSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      check vm.next()
+      check vm.next()
+      check vm.next()
+      check vm.next()              # waits
+      check vm.inFlight == 4
+      vm.load()                    # the host loads again: the cursor stays
+      check vm.state.val == asReady
+      source.release()
+      check vm.inFlight == 0
+      check not vm.cursorPending.val
+      check vm.current.val.id == Q # where the server put the waiting press
+      # A restart replaces the cursor: the answers of the posts sent before
+      # it, a press that waited among them, move nothing, and none is taken
+      # as the answer to the new cursor's post.
+      check vm.next()
+      check vm.next()
+      check vm.next()
+      check vm.next()              # waits
+      check vm.cursorPending.val
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      check vm.inFlight == 0
+      check not vm.cursorPending.val
+      check vm.next()
+      check vm.inFlight == 1
+      let shown = vm.current.val
+      let requests = vm.requests.val
+      check source.held.len == 5
+      for _ in 1 .. 4: source.releaseFirst()   # the posts sent before it
+      check vm.inFlight == 1
+      check vm.current.val == shown
+      check vm.requests.val == requests
+      source.release()
+      check vm.inFlight == 0
+      vm.dispose()
+      disposeRoot()
+
+  test "rereads asked inside one batch send one read, when the batch ends":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.state.val == asReady
+      batch proc() =
+        source.resync()
+        source.resync()
+        check source.reads.len == 1  # nothing is sent inside the batch
+        check vm.state.val == asReady
+      check source.reads.len == 2
+      source.answerRead(1)
+      check vm.heldAhead.known
+      # A load in a batch is sent when the batch ends too, after its feeds
+      # are open.
+      batch proc() =
+        vm.load()
+        check vm.state.val == asLoading
+        check source.reads.len == 2
+      check source.reads.len == 3
+      source.answerRead(2)
+      check vm.state.val == asReady
+      vm.dispose()
+      disposeRoot()
+
+  test "an older read's answer delivered in the batch that asks a newer one writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      source.resync()
+      check source.reads.len == 2
+      # A newer reread and the older one's answer, in one batch.
+      let before = vm.revision.val
+      batch proc() =
+        source.resync()
+        source.answerRead(1)
+      check vm.revision.val == before
+      check source.reads.len == 3
+      source.answerRead(2)
+      check vm.revision.val > before
+      # A restart and an older reread's answer, in one batch.
+      source.resync()
+      check source.reads.len == 4
+      batch proc() =
+        discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+        source.answerRead(3)
+      check vm.state.val == asLoading
+      check vm.count == 0
+      check vm.current.val.isNone
+      check source.reads.len == 5
+      source.answerRead(4)
+      check vm.state.val == asReady
+      check vm.count == 3
+      vm.dispose()
+      disposeRoot()
+
+  test "a reload and a reread inside a batch, with a source that answers while it is called":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source)
+      vm.load()
+      check vm.next()
+      check vm.current.val.id == P
+      batch proc() =
+        discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      check vm.state.val == asReady
+      check vm.current.val.id == P   # the source's cursor, read again
+      check vm.ids == @[P, Q, E, L, F]
+      batch proc() =
+        source.resync()
+      check vm.state.val == asReady
+      check vm.heldAhead.known
+      check vm.ids == @[P, Q, E, L, F]
+      vm.dispose()
+      disposeRoot()
+
+  test "a failed reload or reread, then an older read's answer, writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      # A reread fails while an older one is still out.
+      source.resync()
+      source.resync()
+      check source.reads.len == 3
+      source.reads[2][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check vm.state.val == asReady
+      check vm.cursorError.val == "GET /api/v1/inbox answered 503"
+      let shown = vm.revision.val
+      source.answerRead(1)
+      check vm.revision.val == shown
+      # The reload fails while a reread is still out.
+      source.resync()
+      check source.reads.len == 4
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      check source.reads.len == 5
+      source.reads[4][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check vm.state.val == asError
+      check vm.error.val == "GET /api/v1/inbox answered 503"
+      source.answerRead(3)
+      check vm.state.val == asError
+      check vm.count == 0
+      check vm.cursorError.val == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "the item page made by a read stays alive across the next read":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.setCursor("default", InboxCursor(current: InboxItemRef(id: Q)))
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      check vm.current.val.id == Q
+      let page = vm.page
+      check not page.isNil
+      check page.state.val == asReady
+      source.resync()              # a reread: the item on screen stays
+      check vm.page == page
+      check not page.isDisposed
+      vm.dispose()
+      check page.isDisposed
+      disposeRoot()
+
+suite "reads and presses: batches, reloads and restarts together":
+  # Orderings the cases above do not reach: a notice and a load inside one
+  # batch (either order), posts still out across a load and then a restart,
+  # and the item pages' place under the viewmodel across many moves.
+
+  test "a resync after a load inside one batch still reads the inbox again":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.state.val == asReady
+      batch proc() =
+        vm.load()
+        source.resync()            # the load's read may predate the stream
+      check source.reads.len == 2
+      check vm.state.val == asLoading
+      source.answerRead(1)
+      check vm.state.val == asReady
+      check source.reads.len == 3  # the reread the resync asked for
+      check not vm.heldAhead.known
+      source.answerRead(2)
+      check vm.state.val == asReady
+      check vm.heldAhead.known
+      vm.dispose()
+      disposeRoot()
+
+  test "a load after a reread inside one batch is the load's read":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      batch proc() =
+        source.resync()
+        vm.load()
+      check source.reads.len == 2
+      check vm.state.val == asLoading
+      source.reads[1][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check vm.state.val == asError
+      check vm.error.val == "GET /api/v1/inbox answered 503"
+      check vm.cursorError.val == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "posts still out across a load and then a restart move nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldPostSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      check vm.next()
+      check vm.next()
+      check vm.next()
+      check vm.next()              # waits
+      check vm.cursorPending.val
+      vm.load()
+      check vm.cursorPending.val   # a load keeps the cursor and its posts
+      check vm.inFlight == 4
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      check vm.inFlight == 0
+      check not vm.cursorPending.val
+      # One press of the new cursor out, then every answer in the order
+      # sent: the four older ones are the replaced cursor's and move
+      # nothing; only the last is reconciled.
+      check vm.next()
+      check vm.inFlight == 1
+      check source.held.len == 5
+      source.release()
+      check vm.inFlight == 0
+      check not vm.cursorPending.val
+      check vm.cursorError.val == ""
+      # The server applied all five; the screen follows it.
+      let other = newInboxVM(source)
+      other.load()
+      check vm.current.val == other.current.val
+      other.dispose()
+      vm.dispose()
+      disposeRoot()
+
+  test "the item pages live under the viewmodel, one at a time, however often it moves":
+    var host: OwnerBase
+    createRoot proc(disposeRoot: proc()) =
+      host = getOwner()
+      let source = populated()
+      source.setCursor("default", InboxCursor(current: InboxItemRef(id: Q)))
+      let vm = newInboxVM(source, showPages = true)
+      check host.owned.len == 1
+      let vmRoot = host.owned[0]
+      vm.load()
+      check not vm.page.isNil
+      let settled = vmRoot.owned.len
+      var pages: seq[InboxItemVM]
+      for _ in 1 .. 12:
+        check vm.next()
+        pages.add vm.page
+        source.resync()
+      check vmRoot.owned.len == settled
+      for p in pages[0 ..< pages.len - 1]: check p.isDisposed
+      check not vm.page.isDisposed
+      vm.dispose()
+      check vm.page.isNil or vm.page.isDisposed
+      for p in pages: check p.isDisposed
       disposeRoot()
