@@ -14,13 +14,19 @@
 ## source does not provide the events). It also subscribes to the source's
 ## resets (`subscribeResets`): when the source starts over, so does the
 ## panel (`restart`).
+##
+## The initiatives' load is an async value (`source_loads.nim`): `state`
+## and `error` are derived from it, a reload's answer replaces an older
+## one still out, and an answer that comes after the panel was disposed
+## moves nothing.
 
 import std/strutils
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import ./data_source
 import ./progress_feed
 import ./source_feed
+import ./source_loads
 
 export data_source, progress_feed, viewmodel, signals, computation
 
@@ -46,10 +52,14 @@ type
     source: AgentHarborDataSource
     initiatives: seq[Initiative]
     revision*: Signal[int]
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The initiatives' load: `asIdle` before `load`, `asLoading` while it
+      ## is out (a reload too), `asReady`, `asError` with `error`.
+    error*: Memo[string]
     initiativeId*: Signal[string]
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: the plans' question is asked.
+    plans: AsyncValue[seq[Initiative]]
     feeds: SourceFeeds
     progressState*: Signal[AsyncState]
       ## The progress feed: `asIdle` before `load`, `asReady` while subscribed,
@@ -62,11 +72,28 @@ proc newInitiativeProgressVM*(source: AgentHarborDataSource;
     let feeds = newSourceFeeds()
     # Disposing the viewmodel's root unsubscribes it from its source.
     onCleanup proc() = feeds.close()
-    InitiativeProgressVM(source: source, revision: createSignal(0),
-                         state: createSignal(asIdle), error: createSignal(""),
-                         initiativeId: createSignal(initiativeId),
-                         feeds: feeds, progressState: feeds.progress.state,
-                         progressError: feeds.progress.error)
+    let vm = InitiativeProgressVM(source: source, revision: createSignal(0),
+                                  initiativeId: createSignal(initiativeId),
+                                  loaded: createSignal(false),
+                                  feeds: feeds, progressState: feeds.progress.state,
+                                  progressError: feeds.progress.error)
+    let target = vm
+    vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
+      proc(): Option[AgentHarborDataSource] =
+        if target.loaded.val: some(target.source) else: none(AgentHarborDataSource),
+      proc(source: AgentHarborDataSource; done: InitiativesCallback) =
+        source.loadInitiatives(done),
+      proc(source: AgentHarborDataSource; initiatives: seq[Initiative]) =
+        # The answer becomes the panel's own copy, which progress events
+        # then move; the next answer replaces it.
+        target.initiatives = initiatives
+        if target.initiativeId.val.len == 0 and initiatives.len > 0:
+          target.initiativeId.val = initiatives[0].id
+        target.revision.val = target.revision.val + 1)
+    let plans = vm.plans
+    vm.state = createMemo(proc(): AsyncState = asyncStateOf(plans.status))
+    vm.error = createMemo(proc(): string = plans.error)
+    vm
 
 proc sourceLabel*(vm: InitiativeProgressVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -99,30 +126,20 @@ proc feeds*(vm: InitiativeProgressVM): SourceFeeds =
 proc restart*(vm: InitiativeProgressVM)
 
 proc load*(vm: InitiativeProgressVM) =
-  ## Ready once the initiatives answer. Subscribes to the source's progress
-  ## events first, replacing an earlier subscription, so no event falls
-  ## between the answer and the subscription.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
+  ## Ready once the initiatives answer; a load while one is out replaces
+  ## it. Subscribes to the source's progress events first, replacing an
+  ## earlier subscription, so no event falls between the answer and the
+  ## subscription.
   let target = vm
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
-  vm.source.loadInitiatives proc(answer: DataResult[seq[Initiative]]) =
-    if token != target.loadToken: return
-    if answer.ok:
-      target.initiatives = answer.value
-      if target.initiativeId.val.len == 0 and answer.value.len > 0:
-        target.initiativeId.val = answer.value[0].id
-      target.revision.val = target.revision.val + 1
-      target.state.val = asReady
-    else:
-      target.error.val = answer.error
-      target.state.val = asError
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.plans.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc show*(vm: InitiativeProgressVM; id: string) =
   vm.initiativeId.val = id

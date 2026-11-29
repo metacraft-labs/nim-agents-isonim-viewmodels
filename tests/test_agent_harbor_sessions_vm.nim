@@ -22,7 +22,12 @@
 ## `AnswerThenSendSource` is a `SnapshotDataSource` that sends an event at
 ## once after answering the plans, as a server whose plan moves right after
 ## it answered would; it pins that a viewmodel subscribes before it loads, a
-## race no production source in this repo can stage on demand. The
+## race no production source in this repo can stage on demand.
+## `HeldPlansSource` is an `InitiativesOnlySource` that keeps each plans
+## load's callback and answers only when the test says, so the test can
+## answer a load after a newer one was made or after the viewmodel was
+## disposed, as a slow server would; the pending source never answers and
+## the snapshot source answers at once, so neither can stage it. The
 ## sending source is the production `SnapshotDataSource` (`sendProgress`).
 ## The expected progress after each event is written out by hand in the
 ## test (counts, percentages, groups, current milestone), not computed
@@ -972,6 +977,10 @@ type
     ## A snapshot source that also keeps every raw callback it was given.
     rawCallbacks: seq[ProgressCallback]
 
+  HeldPlansSource = ref object of InitiativesOnlySource
+    ## Keeps every plans load's callback until the test answers it.
+    held: seq[InitiativesCallback]
+
   AnswerThenSendSource = ref object of SnapshotDataSource
     ## A snapshot source that, once it has answered the plans, at once sends
     ## the events queued in `afterAnswer` (each once).
@@ -982,6 +991,9 @@ method loadFleet(source: InitiativesOnlySource; done: FleetCallback) =
 
 method loadInitiatives(source: InitiativesOnlySource; done: InitiativesCallback) =
   done(success(source.initiatives))
+
+method loadInitiatives(source: HeldPlansSource; done: InitiativesCallback) =
+  source.held.add done
 
 method subscribeProgress(source: LeakySource;
                          callback: ProgressCallback): ProgressSubscription =
@@ -1280,6 +1292,45 @@ suite "progress events through the data-source seam":
       check leaky.rawCallbacks[3](late) == pdApplied
       check live.headline == AfterA2.aHeadline
       live.dispose()
+      disposeRoot()
+
+  test "a plans answer for a replaced load or a disposed panel moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldPlansSource(label: "held", initiatives: handPlans())
+      let panel = newInitiativeProgressVM(held, "plan-a")
+      check panel.state.val == asIdle
+      panel.load()
+      check panel.state.val == asLoading
+      # A reload while the first load is out: the first answer is void.
+      panel.load()
+      check held.held.len == 2
+      check panel.state.val == asLoading
+      var moved = handPlans()
+      moved[0].progress.summary.completedMilestones = 3
+      held.held[0](success(moved))
+      check panel.state.val == asLoading
+      check panel.revision.val == 0
+      check panel.groups.len == 0
+      held.held[1](success(handPlans()))
+      check panel.state.val == asReady and panel.error.val == ""
+      check panel.revision.val == 1
+      check panel.headline == AtLoad.aHeadline
+      # A reload shows the wait and keeps the plans shown; its failure
+      # reports the source's reason and keeps them too.
+      panel.load()
+      check panel.state.val == asLoading and panel.error.val == ""
+      check panel.headline == AtLoad.aHeadline
+      held.held[2](failure[seq[Initiative]]("server down"))
+      check panel.state.val == asError and panel.error.val == "server down"
+      check panel.headline == AtLoad.aHeadline
+      # The panel is disposed with a load out: its answer, when it comes,
+      # moves nothing.
+      panel.load()
+      check held.held.len == 4
+      panel.dispose()
+      held.held[3](success(moved))
+      check panel.revision.val == 1
+      check panel.headline == AtLoad.aHeadline
       disposeRoot()
 
   test "a subscription handle delivers until it is cancelled or its stream fails":
