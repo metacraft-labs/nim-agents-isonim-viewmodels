@@ -38,6 +38,8 @@
 
 import std/[algorithm, json, sequtils, sets, strutils, tables, unittest]
 import isonim/core/[computation, owner, signals]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 from nim_agents/agent_harbor/activity_words import planStepsOf
 
@@ -1397,6 +1399,44 @@ suite "progress events through the data-source seam":
       check list.rowOf("plan-a").progressText == AtLoad.aRow
       check list.rowOf("plan-a").sessions.mapIt(it.id) == @["s1"]
       disposeRoot()
+
+  test "the Initiatives panel's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    var seen: seq[bool]
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let list = newInitiativesVM(held)
+      list.load()
+      clock.advance(40)
+      held.heldFleet[0](success(FleetSnapshot(capturedAtMs: Now)))
+      marks.add list.readiness.firstAt("initiative-sessions")      # 0
+      marks.add list.readiness.completeAt("initiative-sessions")   # 1
+      seen.add list.readiness.has("initiatives")                   # 0
+      clock.advance(80)
+      held.held[0](success(handPlans()))
+      marks.add list.readiness.firstAt("initiatives")              # 2
+      marks.add list.readiness.completeAt("initiatives")           # 3
+      # A reload starts the marks again; the answer of a load it replaced
+      # marks nothing, and neither does a failure.
+      list.load()
+      seen.add list.readiness.has("initiatives")                   # 1
+      list.load()
+      clock.advance(30)
+      held.held[1](success(handPlans()))
+      held.heldFleet[1](success(FleetSnapshot(capturedAtMs: Now)))
+      seen.add list.readiness.has("initiatives")                   # 2
+      seen.add list.readiness.has("initiative-sessions")           # 3
+      held.heldFleet[2](failure[FleetSnapshot]("listing down"))
+      seen.add list.readiness.has("initiative-sessions")           # 4
+      held.held[2](success(handPlans()))
+      marks.add list.readiness.completeAt("initiatives")           # 4
+      list.dispose()
+      disposeRoot()
+    check marks == @[40'i64, 40, 120, 120, 30]
+    check seen == @[false, false, false, false, false]
 
   test "a subscription handle delivers until it is cancelled or its stream fails":
     var calls: seq[DataResult[ProgressEvent]]

@@ -24,6 +24,8 @@
 ## are async values (`source_loads.nim`): `state` and `error` are derived
 ## from the listing's, a reload's answers replace older ones still out, and
 ## an answer that comes after the strip was disposed moves nothing.
+## `readiness` records when each load's answer is shown (elements
+## `session-tabs` and `session-tab-groups`), per `load`.
 ##
 ## It follows the source after the load, through the seam's subscriptions,
 ## which `load` opens first and disposing the viewmodel cancels: fleet frames
@@ -138,6 +140,9 @@ type
       ## True from the first `load`: both loads' questions are asked.
     plans: AsyncValue[seq[Initiative]]
     listing: AsyncValue[FleetSnapshot]
+    readiness*: ReadinessMarks
+      ## Per `load`: `session-tabs` (the listing's sessions) and
+      ## `session-tab-groups` (the initiatives' titles) are shown.
     feeds: SourceFeeds
 
 # ---------------------------------------------------------------------------
@@ -167,7 +172,8 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
       collapsed: createSignal(false), overflowOpen: createSignal(false),
       stripWidthPx: createSignal(0), tabMinWidth: TabMinWidthPx,
       tabGap: TabGapPx, tabControlsWidth: TabStripButtonsPx,
-      activeTabExtra: ActiveTabExtraPx, loaded: createSignal(false))
+      activeTabExtra: ActiveTabExtraPx, loaded: createSignal(false),
+      readiness: newReadinessMarks("agent-harbor:"))
     let target = vm
     proc asked(): Option[AgentHarborDataSource] =
       if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
@@ -185,7 +191,8 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
           target.initiativeTitles[initiative.id] = initiative.title
           target.initiativeOrder.add initiative.id
           target.initiativeProgress[initiative.id] = initiative.progress
-        target.bump())
+        target.bump(),
+      vm.readiness, "session-tab-groups")
     vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
       asked,
       proc(source: AgentHarborDataSource; done: FleetCallback) =
@@ -196,7 +203,8 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
         target.loadedCount = target.directory.len
         target.serverTotal = max(snapshot.total, target.loadedCount)
         target.keepActiveATab()
-        target.bump())
+        target.bump(),
+      vm.readiness, "session-tabs")
     let listing = vm.listing
     vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
     vm.error = createMemo(proc(): string = listing.error)
@@ -241,7 +249,8 @@ proc load*(vm: SessionTabStripVM) =
   ## Reads the sessions and the initiatives. The first session becomes active
   ## when none is. Subscribes to the source's frames, resumes, progress
   ## events and resets first, replacing earlier subscriptions. A load
-  ## while one is out replaces it.
+  ## while one is out replaces it, and starts its readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))

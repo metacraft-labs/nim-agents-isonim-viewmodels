@@ -21,6 +21,11 @@
 ##   is out (also when an earlier answer is still shown), `asReady`,
 ##   `asError` with the source's reason as the value's `error`.
 ##
+## - with `marks` and `element`, each answer records the element's
+##   readiness marks (`isonim/services/readiness`: `<element>:first` and
+##   `<element>`, at once, since an answer comes whole); the viewmodel
+##   starts each load's marks (`beginLoad`).
+##
 ## Why a stream of one chunk (`fromCallbacks` and `createAsyncStream`)
 ## rather than `createAsyncFromCallback`: a source that answers while the
 ## load is called must be shown at once, in the propagation that asked, as
@@ -32,10 +37,10 @@ import std/options
 
 import isonim/core/batch
 import isonim/viewmodel
-import isonim/services/[async_value, callbacks, streams]
+import isonim/services/[async_value, callbacks, readiness, streams]
 import ./data_source
 
-export async_value, options
+export async_value, options, readiness
 
 proc asyncStateOf*(status: AsyncStatus): AsyncState =
   ## An async value's status in the viewmodels' `AsyncState` vocabulary. A
@@ -68,11 +73,13 @@ proc sourceLoad*[T](start: proc(done: proc(answer: DataResult[T]) {.closure.})):
 proc createSourceLoad*[S, T](
     input: proc(): Option[S];
     load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
-    onDone: proc(question: S; value: T)): AsyncValue[T] =
+    onDone: proc(question: S; value: T);
+    marks: ReadinessMarks = nil; element = ""): AsyncValue[T] =
   ## An async value over one load of the seam: `load(question, done)` is
   ## called for each question `input` yields (`none` asks nothing) and for
   ## each `refresh`; each answer replaces the value whole, and `onDone` is
-  ## called with it (see the module documentation).
+  ## called with it; with `marks`, each answer marks `element` ready (see
+  ## the module documentation).
   createAsyncStream[Option[S], T, T](
     input,
     proc(question: Option[S]): ServiceStream[T] =
@@ -81,4 +88,5 @@ proc createSourceLoad*[S, T](
         load(asked, done)),
     proc(question: Option[S]): T = default(T),
     proc(acc: var T; chunk: T) = acc = chunk,
+    marks = marks, element = element,
     onDone = proc(question: Option[S]; value: T) = onDone(question.get, value))

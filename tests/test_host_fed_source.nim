@@ -17,6 +17,8 @@
 
 import std/[json, sequtils, strutils, unittest]
 import isonim/core/owner
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/[host_messages, host_fed_source]
 
@@ -264,6 +266,34 @@ suite "a window's source, fed by its host":
     check log[5].state == asLoading and log[5].error == ""
     check revisions[2] == revisions[1]
     check afterDispose.len == 48
+
+  test "the strip's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let asked = Asked()
+    var tabs: seq[int64]
+    var groups: seq[bool]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(asked))
+      let vm = newSessionTabStripVM(source, tabs = tsOpenedOnly)
+      vm.load()
+      clock.advance(25)
+      tabs.add vm.readiness.completeAt("session-tabs")    # -1: not yet
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[0].loadId)))
+      tabs.add vm.readiness.firstAt("session-tabs")
+      tabs.add vm.readiness.completeAt("session-tabs")
+      # This source serves no initiatives: their load failed, unmarked.
+      groups.add vm.readiness.has("session-tab-groups")
+      vm.load()
+      tabs.add vm.readiness.completeAt("session-tabs")    # -1: a new load
+      clock.advance(10)
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[1].loadId)))
+      tabs.add vm.readiness.completeAt("session-tabs")
+      vm.dispose()
+      disposeRoot()
+    check tabs == @[-1'i64, 25, 25, -1, 10]
+    check groups == @[false]
 
 suite "the messages, as IPC carries them":
   test "every kind round-trips through its text":

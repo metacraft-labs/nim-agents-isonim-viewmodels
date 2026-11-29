@@ -30,7 +30,8 @@
 ## Both loads are async values (`source_loads.nim`): `state` and `error`
 ## are derived from the initiatives' load, a reload's answers replace older
 ## ones still out, and an answer that comes after the panel was disposed
-## moves nothing.
+## moves nothing. `readiness` records when each load's answer is shown
+## (elements `initiatives` and `initiative-sessions`), per `load`.
 
 import std/strutils
 import isonim/core/[signals, computation, owner, batch]
@@ -85,6 +86,9 @@ type
       ## True from the first `load`: both loads' questions are asked.
     listing: AsyncValue[FleetSnapshot]
     plans: AsyncValue[seq[Initiative]]
+    readiness*: ReadinessMarks
+      ## Per `load`: `initiatives` (the rows) and `initiative-sessions`
+      ## (their sessions) are shown.
     feeds: SourceFeeds
     progressState*: Signal[AsyncState]
       ## The progress feed: `asIdle` before `load`, `asReady` while subscribed,
@@ -102,6 +106,7 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
                            revision: createSignal(0),
                            selectedId: createSignal(""),
                            loaded: createSignal(false),
+                           readiness: newReadinessMarks("agent-harbor:"),
                            feeds: feeds, progressState: feeds.progress.state,
                            progressError: feeds.progress.error)
     let target = vm
@@ -116,7 +121,8 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
       proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
         target.directory = initSessionDirectory(snapshot.sessions)
         target.nowMs = snapshot.capturedAtMs
-        target.revision.val = target.revision.val + 1)
+        target.revision.val = target.revision.val + 1,
+      vm.readiness, "initiative-sessions")
     vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
       asked,
       proc(source: AgentHarborDataSource; done: InitiativesCallback) =
@@ -125,7 +131,8 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
         # The answer becomes the panel's own copy, which progress events
         # then move; the next answer replaces it.
         target.initiatives = initiatives
-        target.revision.val = target.revision.val + 1)
+        target.revision.val = target.revision.val + 1,
+      vm.readiness, "initiatives")
     let plans = vm.plans
     vm.state = createMemo(proc(): AsyncState = asyncStateOf(plans.status))
     vm.error = createMemo(proc(): string = plans.error)
@@ -175,7 +182,8 @@ proc load*(vm: InitiativesVM) =
   ## answers (a listing failure leaves the sessions as counts only). Subscribes
   ## to the source's progress events first, replacing an earlier subscription,
   ## so no event falls between the answer and the subscription. A load
-  ## while one is out replaces it.
+  ## while one is out replaces it, and starts its readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))

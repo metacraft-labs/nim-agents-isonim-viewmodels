@@ -19,6 +19,8 @@
 
 import std/[json, strutils, unittest]
 import isonim/core/[owner, signals, computation]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
 
@@ -354,6 +356,25 @@ suite "the waiting sessions follow the source":
     check answer(asked[4 .. 5], firstOnly)
     check vm.revision.val == r
     check vm.waitingIds == waiting
+
+  test "the waiting list's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    const sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
+    let all = parseJson(sessionsJson)["items"]
+    var asked: seq[int]
+    let source = newHostFedDataSource(proc(loadId, pageSize: int) = asked.add loadId)
+    let vm = center(source)
+    clock.advance(50)
+    check vm.readiness.completeAt("waiting") == -1
+    for loadId in asked:
+      discard source.deliver(HostMessage(kind: hmFleet, loadId: loadId, ok: true,
+        text: $(%*{"items": all, "total": all.len})))
+    check vm.readiness.firstAt("waiting") == 50
+    check vm.readiness.completeAt("waiting") == 50
+    check vm.initiatives.readiness.completeAt("initiative-sessions") == 50
+    vm.dispose()
 
 suite "the gaze mark":
   test "off draws nothing; tracking and paused, with the key":

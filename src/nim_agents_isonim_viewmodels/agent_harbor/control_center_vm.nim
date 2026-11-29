@@ -37,7 +37,9 @@
 ## list when it comes to wait, with the frame that introduces it; nothing is
 ## reloaded. The listing's load is an async value (`source_loads.nim`): a
 ## reload's answer replaces an older one still out, and an answer that comes
-## after the control center was disposed moves nothing.
+## after the control center was disposed moves nothing. `readiness` records
+## when the waiting list's listing is shown (element `waiting`), per load;
+## the Initiatives panel records its own (`initiatives.readiness`).
 ##
 ## The keys walk the waiting list (`moveFocus`: the next or previous row,
 ## wrapping; the first or last when none is focused) and `openFocused` opens
@@ -108,6 +110,8 @@ type
     listing: AsyncValue[FleetSnapshot]
       ## The listing the waiting sessions are taken from. It shows no state
       ## of its own (the overview's is the Initiatives panel's).
+    readiness*: ReadinessMarks
+      ## Per load of the waiting list: `waiting` is shown.
     narrowBelow*: int
     revision*: Signal[int]
       ## Moves whenever the waiting sessions change.
@@ -163,7 +167,8 @@ proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRoute
       focused: createSignal(""),
       requestedSession: createSignal(""), requests: createSignal(0),
       lastNotice: createSignal((line: "", failed: false)),
-      loaded: createSignal(false))
+      loaded: createSignal(false),
+      readiness: newReadinessMarks("agent-harbor:"))
     vm.initiatives = newInitiativesVM(source)
     let answers = LaunchAnswers(label: actions.label, inner: actions)
     vm.composer = newOmniboxComposerVM(router, answers, launchTargets("", ""),
@@ -177,7 +182,8 @@ proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRoute
       proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
         target.directory = initSessionDirectory(snapshot.sessions)
         target.nowMs = snapshot.capturedAtMs
-        target.bump())
+        target.bump(),
+      vm.readiness, "waiting")
     answers.sent = proc() =
       # A launch on its way: its form stays open, locked, so the operator
       # sees what is being launched until Agent Harbor answers (the
@@ -244,7 +250,9 @@ proc restartWaiting(vm: ControlCenterVM)
 
 proc loadWaiting(vm: ControlCenterVM) =
   ## Follows the source's frames, resumes and resets, then reads the listing
-  ## (again, replacing a read still out, after the first time).
+  ## (again, replacing a read still out, after the first time), and starts
+  ## its readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))
