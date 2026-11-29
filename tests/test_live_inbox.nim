@@ -15,13 +15,22 @@
 ##   published contract's (`InboxCursorPosition`, `InboxCursorAhead`).
 ##   These cases move to a real server when one serves the routes.
 ## - The last case runs against a real `ah server` (nim-agent-harbor's
-##   `testing/real_server`), which serves the inbox and not its stream: it is
-##   skipped, with the reason printed, when no `ah` binary is available.
+##   `testing/real_server`): it is skipped, with the reason printed, when no
+##   `ah` binary is available. What it checks depends on what that build
+##   serves, which the case asks the server first (`serverServes`), because
+##   the version an `ah` binary reports does not say: builds that all report
+##   `0.6.16-dev` differ on whether they serve `GET /api/v1/inbox`, and builds
+##   that all report `0.6.17-dev` differ on whether they serve its stream
+##   (measured 2026-11-29 over every 0.6.16 and 0.6.17 build on two hosts).
+##   A build without the inbox fails the case, saying so; with the inbox and
+##   not its stream, the missing stream must be said once; with both, the
+##   source must follow the stream and never say it is missing.
 ##
 ## The test is the host: it calls `pump()`, as a UI loop does. Checks sit
 ## outside the reactive roots, as in `test_live_source.nim`. Native only.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, atomics, json, locks, monotimes,
+            osproc,
             net, os, strutils, times, unittest]
 import isonim/core/[owner, signals]
 import nim_agent_harbor
@@ -152,8 +161,39 @@ suite "LiveDataSource: the inbox and its cursor (fake server)":
 
 let binary = serverBinary()
 
-suite "LiveDataSource: the inbox on a server without its stream (real server)":
-  test "the read answers with no cursor, and the missing stream is said once":
+proc statusOf(baseUrl, path, apiKey: string): int =
+  ## The HTTP status `GET <path>` answers, read from the status line alone so
+  ## that a stream, which never ends its body, answers too; 0 when nothing
+  ## answers within two seconds.
+  let hostPort = baseUrl.split("://")[1]
+  let host = hostPort.split(':')[0]
+  let port = Port(parseInt(hostPort.split(':')[1]))
+  var socket = newSocket()
+  defer: socket.close()
+  try:
+    socket.connect(host, port, timeout = 2_000)
+    socket.send("GET " & path & " HTTP/1.1\r\nHost: " & hostPort &
+      "\r\nAuthorization: ApiKey " & apiKey & "\r\nConnection: close\r\n\r\n")
+    let line = socket.recvLine(timeout = 2_000)   # "HTTP/1.1 200 OK"
+    let parts = line.split(' ')
+    if parts.len >= 2: result = parseInt(parts[1])
+  except CatchableError:
+    result = 0
+
+type ServerServes = object
+  inbox: int    ## `GET /api/v1/inbox?cursor=default`
+  stream: int   ## `GET /api/v1/inbox/events`
+
+proc serverServes(baseUrl, apiKey: string): ServerServes =
+  ServerServes(inbox: statusOf(baseUrl, "/api/v1/inbox?cursor=default", apiKey),
+               stream: statusOf(baseUrl, "/api/v1/inbox/events", apiKey))
+
+proc versionOf(binary: string): string =
+  try: execProcess(binary, args = ["--version"], options = {poUsePath}).strip
+  except CatchableError: "(no --version)"
+
+suite "LiveDataSource: the inbox on a real server":
+  test "the read answers with no cursor; the stream is followed if served, else said gone once":
     if binary.len == 0:
       echo "SKIPPED: no Agent Harbor server binary: `ah` is not on PATH and " &
         "AH_SERVER_BIN is unset"
@@ -161,32 +201,57 @@ suite "LiveDataSource: the inbox on a server without its stream (real server)":
     else:
       let server = startServer(binary, "test-key")
       defer: server.stop()
-      let source = newLiveDataSource(server.baseUrl, apiKeyAuth("test-key"),
-                                     readTimeoutMs = 2_000)
-      defer: source.close()
-      var state = asIdle
-      var count = -1
-      var gone = false
-      var connectionsAfterGone = -1
-      createRoot proc(disposeRoot: proc()) =
-        let vm = newInboxVM(source)
-        vm.load()
-        discard [source].pumpUntil(proc(): bool = vm.state.val != asLoading)
-        state = vm.state.val
-        count = vm.count
-        gone = [source].pumpUntil(proc(): bool =
-          "does not serve the inbox stream" in source.lastError(skInbox))
-        # Counted from the moment the 404 is said, not from the start: on a
-        # loaded host the first connection can fail another way (a read
-        # timeout) and be retried before the server's 404 arrives, which is
-        # the worker's ordinary backoff, not a second "gone".
-        let atGone = source.connections(skInbox)
-        sleep(1_000)   # four times the worker's 250 ms minimum backoff
-        discard source.pump()
-        connectionsAfterGone = source.connections(skInbox) - atGone
-        vm.dispose()
-        disposeRoot()
-      check state == asReady
-      check count == 0
-      check gone
-      check connectionsAfterGone == 0   # said once, never asked again
+      let serves = serverServes(server.baseUrl, "test-key")
+      let build = binary & " (" & versionOf(binary) & ")"
+      echo "  server: ", build, ": GET /api/v1/inbox ", serves.inbox,
+        ", GET /api/v1/inbox/events ", serves.stream
+      if serves.inbox != 200:
+        # Not this case's to excuse: the inbox is what it holds the source to.
+        checkpoint "needs an Agent Harbor server that serves GET /api/v1/inbox; " &
+          build & " answers " & $serves.inbox & ". Put such an `ah` on PATH or " &
+          "name it in AH_SERVER_BIN (ah 0.6.17 release builds serve it; many " &
+          "0.6.16 builds do not)."
+        fail()
+      else:
+        let source = newLiveDataSource(server.baseUrl, apiKeyAuth("test-key"),
+                                       readTimeoutMs = 2_000)
+        defer: source.close()
+        let streamServed = serves.stream == 200
+        var state = asIdle
+        var count = -1
+        var gone = false
+        var connectionsAfterGone = -1
+        var followed = false
+        var saidGone = false
+        createRoot proc(disposeRoot: proc()) =
+          let vm = newInboxVM(source)
+          vm.load()
+          discard [source].pumpUntil(proc(): bool = vm.state.val != asLoading)
+          state = vm.state.val
+          count = vm.count
+          if streamServed:
+            followed = [source].pumpUntil(proc(): bool = source.connected(skInbox))
+            sleep(1_000)
+            discard source.pump()
+            saidGone = "does not serve the inbox stream" in source.lastError(skInbox)
+          else:
+            gone = [source].pumpUntil(proc(): bool =
+              "does not serve the inbox stream" in source.lastError(skInbox))
+            # Counted from the moment the 404 is said, not from the start: on a
+            # loaded host the first connection can fail another way (a read
+            # timeout) and be retried before the server's 404 arrives, which is
+            # the worker's ordinary backoff, not a second "gone".
+            let atGone = source.connections(skInbox)
+            sleep(1_000)   # four times the worker's 250 ms minimum backoff
+            discard source.pump()
+            connectionsAfterGone = source.connections(skInbox) - atGone
+          vm.dispose()
+          disposeRoot()
+        check state == asReady
+        check count == 0
+        if streamServed:
+          check followed            # the stream's frames reach the source
+          check not saidGone        # and it is never said to be missing
+        else:
+          check gone
+          check connectionsAfterGone == 0   # said once, never asked again
