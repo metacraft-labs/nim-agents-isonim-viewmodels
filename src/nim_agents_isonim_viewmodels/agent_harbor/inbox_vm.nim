@@ -47,7 +47,9 @@
 ## disposed, writes nothing. `state` and `error` are derived from it: the
 ## load's read shows as `asLoading` / `asError`, while a reread keeps the
 ## inbox `asReady` and a failed one says why in `cursorError`. Inside a
-## `batch`, a read is asked when the batch ends.
+## `batch`, a read is asked when the batch ends. `readiness` records when the
+## load's read is shown (element `inbox`), per load; a failed read marks
+## nothing.
 ##
 ## **Presses** are not async values: nim-agents' `FastCursor` keeps the posts
 ## in flight in the order they were sent, each answer reconciled against the
@@ -121,6 +123,8 @@ type
     currentPage: InboxItemVM
     root: OwnerBase
       ## The viewmodel's own root: the item pages are made under it.
+    readiness*: ReadinessMarks
+      ## When the inbox is shown (`inbox`), started again by each `load`.
     revision*: Signal[int]
       ## Moves whenever the data changes the inbox or the cursor.
     state*: Memo[AsyncState]
@@ -166,6 +170,7 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
                      revision: createSignal(0), cursorError: createSignal(""),
                      cursorPending: createSignal(false), fast: newCursor(),
                      reading: createSignal[SourceAnswer[InboxReadAsk]](nil),
+                     readiness: newReadinessMarks("agent-harbor:"),
                      current: createSignal(InboxItemRef()),
                      autoSwitch: createSignal(false), typing: createSignal(false),
                      requestedSession: createSignal(""), requests: createSignal(0),
@@ -189,7 +194,10 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
         # A failed reread leaves the inbox shown and says why; the load's
         # failure is `error`, derived below.
         if ask.reread: target.cursorError.val = error
-        target.bump())
+        target.bump(),
+      # Marks are recorded once per load: a reread, asked only once the
+      # load's read is shown, adds none.
+      marks = vm.readiness, element = "inbox")
     let reading = vm.reading
     let reads = vm.reads
     vm.state = createMemo(proc(): AsyncState =
@@ -487,6 +495,7 @@ proc load*(vm: InboxVM) =
   batch proc() =
     # The read is asked first, so the inbox reads `asLoading` while the
     # feeds open, and sent when the batch ends, after they have.
+    target.readiness.beginLoad()
     target.reading.val = answerOf(InboxReadAsk(cursorName: target.cursorName))
     target.resyncWhileLoading = false
     target.loadStartedMs = target.nowMs

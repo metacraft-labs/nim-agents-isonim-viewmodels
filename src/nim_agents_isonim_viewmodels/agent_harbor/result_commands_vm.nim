@@ -39,6 +39,13 @@
 ## query, every provider's state and rows as they come in parts, and drops
 ## the answers of an older query by its generation, for every front-end
 ## alike; the viewmodel only passes each provider's answers to it.
+##
+## **Readiness marks.** `readiness` records when the discovery is shown
+## (element `agent-harbor-commands`), started again by each refresh;
+## `queryReadiness` records, per query that asks providers, when the first
+## rows or the first settled group are shown (`results:first`) and when
+## every provider has answered (`results`). A failed discovery marks
+## nothing; a provider's failure settles its group.
 
 import std/strutils
 import isonim/core/[signals, computation, owner, batch]
@@ -86,6 +93,10 @@ type
       ## after a failure (`pending`, as after an answer) would show the
       ## commands the failure withdrew; no accessor of the value tells the
       ## two refreshes apart.
+    readiness*: ReadinessMarks
+      ## When the discovery is shown (`agent-harbor-commands`), per ask.
+    queryReadiness*: ReadinessMarks
+      ## When the query's groups are shown (`results`), per query.
     openedRow: string
     openedTarget: OpenTarget
     openedText: string
@@ -141,8 +152,11 @@ proc newResultCommandsVM*(providers: openArray[SearchProvider];
     let vm = ResultCommandsVM(providers: list, commands: commands, surface: surface,
       revision: createSignal(0), selected: createSignal(0),
       alone: createSignal(""), htmlEnabled: createSignal(true),
+      readiness: newReadinessMarks("agent-harbor:"),
+      queryReadiness: newReadinessMarks("agent-harbor:"),
       maxSheetWidth: 640, sheetInset: 8, narrowBelow: 480)
     let target = vm
+    vm.readiness.beginLoad()
     # One question, asked at once; `refreshCommands` asks it again. The
     # surface is read when the source is called, so a host that changes it
     # before a refresh is asked for the new one.
@@ -152,6 +166,7 @@ proc newResultCommandsVM*(providers: openArray[SearchProvider];
         target.commands.discover(target.surface, done),
       proc(asked: bool; commands: seq[InputCommand]) =
         target.showDiscovered(commands),
+      marks = vm.readiness, element = "agent-harbor-commands",
       onFailed = proc(asked: bool; error: string) =
         target.showDiscovered(@[]))
     vm
@@ -429,7 +444,17 @@ proc refreshCommands*(vm: ResultCommandsVM) =
   ## Agent Harbor reachable again): `dsLoading` until it answers, the
   ## commands of the last answer kept meanwhile, none after a failure. Does
   ## nothing after `dispose`.
+  if vm.isDisposed: return
+  vm.readiness.beginLoad()
   vm.discovery.refresh(pending = true)
+
+proc markAnswered(vm: ResultCommandsVM) =
+  ## A provider answered the current query, in part or whole: the query's
+  ## readiness marks, first once a group shows rows or has settled,
+  ## complete once every group has.
+  if vm.search.complete: vm.queryReadiness.markComplete("results")
+  elif vm.search.answered > 0 or vm.search.totalRows > 0:
+    vm.queryReadiness.markFirst("results")
 
 proc sinkFor(vm: ResultCommandsVM; generation: int; provider: string): ResultSink =
   ## Where the answer of `provider` to the query of `generation` goes. A
@@ -439,13 +464,20 @@ proc sinkFor(vm: ResultCommandsVM; generation: int; provider: string): ResultSin
   ResultSink(
     rows: proc(rows: seq[ResultRow]; final: bool) =
       if target.isDisposed: return
-      if target.search.applyRows(generation, provider, rows, final): target.bump(),
+      if target.search.applyRows(generation, provider, rows, final):
+        target.markAnswered()
+        target.bump(),
     failed: proc(error: string) =
       if target.isDisposed: return
-      if target.search.applyFailure(generation, provider, error): target.bump())
+      if target.search.applyFailure(generation, provider, error):
+        target.markAnswered()
+        target.bump())
 
 proc run(vm: ResultCommandsVM) =
-  ## Starts what the query asks for: every provider, or one command.
+  ## Starts what the query asks for: every provider, or one command. Starts
+  ## the query's readiness marks again (a query that asks nothing marks
+  ## nothing).
+  vm.queryReadiness.beginLoad()
   for p in vm.providers: p.cancel()
   vm.commands.cancel()
   case vm.query.kind

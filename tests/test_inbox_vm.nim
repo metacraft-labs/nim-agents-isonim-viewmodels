@@ -21,7 +21,8 @@
 ##   `RefusingPostSource` refuses every cursor post, as a server that is down
 ##   would. `HeldReadSource` holds its reads of the inbox the same way, the
 ##   only way to put a stream's resync before the first read's answer.
-## - IsoNim's `TestClock` dates the loading line.
+## - IsoNim's `TestClock` dates the loading line; the readiness marks run on
+##   `FakeAsyncContext`, so nothing reads wall time.
 ##
 ## Expected values are written out by hand from the invented inboxes'
 ## documented order (`synthetic_inbox.nim`), never computed through the
@@ -29,6 +30,8 @@
 
 import std/[strutils, unittest]
 import isonim/core/[owner, signals, clock, batch, graph]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 
 proc ids(vm: InboxVM): seq[string] =
@@ -1026,3 +1029,36 @@ suite "reads and presses: batches, reloads and restarts together":
       check vm.page.isNil or vm.page.isDisposed
       for p in pages: check p.isDisposed
       disposeRoot()
+
+suite "readiness marks":
+  test "the inbox's readiness mark, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      clock.advance(10)
+      marks.add vm.readiness.completeAt("inbox")     # -1: not yet
+      source.answerRead(0)
+      marks.add vm.readiness.firstAt("inbox")        # 10, first and whole at once
+      marks.add vm.readiness.completeAt("inbox")     # 10
+      source.resync()
+      clock.advance(5)
+      source.answerRead(1)                           # a reread adds none
+      marks.add vm.readiness.completeAt("inbox")     # 10
+      # A restart starts them again; a replaced load's answer and a failed
+      # read mark nothing.
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+      check source.reads.len == 4
+      source.answerRead(2)                           # the replaced load's
+      marks.add vm.readiness.completeAt("inbox")     # -1
+      source.reads[3][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      marks.add vm.readiness.completeAt("inbox")     # -1: failed
+      check vm.state.val == asError
+      vm.dispose()
+      disposeRoot()
+    check marks == @[-1'i64, 10, 10, 10, -1, -1]

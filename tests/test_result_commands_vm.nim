@@ -18,10 +18,13 @@
 ## the test releases or fails them, the only way to have a discovery still
 ## out when it is asked again or the sheet is disposed (the scripted source
 ## answers its discovery at once). Every expectation is written out by hand.
-## The data is invented (an upload client's retry work).
+## The data is invented (an upload client's retry work). The readiness
+## marks run on `FakeAsyncContext`; nothing reads wall time.
 
 import std/[strutils, unittest]
 import isonim/core/[owner, batch, computation]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 
 const Discovery = """{"commands": [
@@ -511,6 +514,52 @@ suite "the discovery with answers still out":
       check vm.revision.val == before
       check vm.commandList.len == 0
       disposeRoot()
+
+suite "readiness marks":
+  test "the discovery's and a query's readiness marks, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      clock.advance(7)
+      marks.add vm.readiness.completeAt("agent-harbor-commands")   # -1
+      harbor.answerDiscovery(0)
+      marks.add vm.readiness.completeAt("agent-harbor-commands")   # 7
+      # A refresh starts them again; a failed one marks nothing, and the
+      # replaced answer neither.
+      vm.refreshCommands()
+      vm.refreshCommands()
+      harbor.answerDiscovery(1)
+      marks.add vm.readiness.completeAt("agent-harbor-commands")   # -1
+      harbor.failDiscovery(2, "connection refused")
+      marks.add vm.readiness.completeAt("agent-harbor-commands")   # -1
+      vm.refreshCommands()
+      clock.advance(3)
+      harbor.answerDiscovery(3)
+      marks.add vm.readiness.completeAt("agent-harbor-commands")   # 3
+      vm.dispose()
+      disposeRoot()
+    # A query's groups: the first shown at once (Files and Agent Harbor's
+    # search answer while they are called), all once the held one answers.
+    let f = fixture()
+    f.symbols.hold = true
+    f.vm.setInput("/s retry")
+    marks.add f.vm.queryReadiness.firstAt("results")               # 0
+    marks.add f.vm.queryReadiness.completeAt("results")            # -1
+    clock.advance(4)
+    f.symbols.release()
+    marks.add f.vm.queryReadiness.completeAt("results")            # 4
+    # A new query starts them again; the older query's answer marks nothing.
+    f.vm.setInput("/s upload")
+    f.vm.setInput("/s retry jitter")
+    f.symbols.releaseOne()                                         # "upload"'s
+    marks.add f.vm.queryReadiness.completeAt("results")            # -1
+    clock.advance(2)
+    f.symbols.releaseOne()
+    marks.add f.vm.queryReadiness.completeAt("results")            # 2
+    check marks == @[-1'i64, 7, -1, -1, 3, 0, -1, 4, -1, 2]
 
 suite "the commands listed, over every order of answers, failures and refreshes":
   # The commands listed are those of the discovery's last answer, kept
