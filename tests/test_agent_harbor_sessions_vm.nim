@@ -1727,3 +1727,57 @@ suite "the initiative tab bar's two loads":
       check bar.progressOf("plan-a") == "1/4"
       bar.dispose()
       disposeRoot()
+
+  test "the initiative tab bar's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var marks: seq[int64]
+    var seen: seq[bool]
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      seen.add bar.readiness.has("initiative-tabs")                  # 0
+      bar.load()
+      clock.advance(25)
+      held.held[0](success(handPlans()))
+      marks.add bar.readiness.firstAt("initiative-tabs")             # 0
+      marks.add bar.readiness.completeAt("initiative-tabs")          # 1
+      seen.add bar.readiness.has("initiative-tab-sessions")          # 1
+      clock.advance(50)
+      held.heldFleet[0](success(barListing("loose-1")))
+      marks.add bar.readiness.firstAt("initiative-tab-sessions")     # 2
+      marks.add bar.readiness.completeAt("initiative-tab-sessions")  # 3
+      # A reload starts the marks again; the answers of a load it replaced
+      # mark nothing, and neither does a failure.
+      bar.load()
+      seen.add bar.readiness.has("initiative-tabs")                  # 2
+      bar.load()
+      clock.advance(10)
+      held.held[1](success(handPlans()))
+      held.heldFleet[1](success(barListing("stale-1")))
+      seen.add bar.readiness.has("initiative-tabs")                  # 3
+      seen.add bar.readiness.has("initiative-tab-sessions")          # 4
+      held.heldFleet[2](failure[FleetSnapshot]("listing down"))
+      seen.add bar.readiness.has("initiative-tab-sessions")          # 5
+      clock.advance(5)
+      held.held[2](success(handPlans()))
+      marks.add bar.readiness.completeAt("initiative-tabs")          # 4
+      # Both answers inside one batch, on a restart: each is marked.
+      bar.restart()
+      clock.advance(7)
+      batch proc() =
+        held.held[3](success(handPlans()))
+        held.heldFleet[3](success(barListing("loose-1")))
+      marks.add bar.readiness.completeAt("initiative-tabs")          # 5
+      marks.add bar.readiness.completeAt("initiative-tab-sessions")  # 6
+      # Disposed with both loads out: their answers mark nothing.
+      bar.load()
+      bar.dispose()
+      held.held[4](success(handPlans()))
+      held.heldFleet[4](success(barListing("late-1")))
+      seen.add bar.readiness.has("initiative-tabs")                  # 6
+      seen.add bar.readiness.has("initiative-tab-sessions")          # 7
+      disposeRoot()
+    check marks == @[25'i64, 25, 75, 75, 15, 7, 7]
+    check seen == @[false, false, false, false, false, false, false, false]

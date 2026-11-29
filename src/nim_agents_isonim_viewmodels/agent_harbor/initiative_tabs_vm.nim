@@ -42,7 +42,9 @@
 ## Each answer is folded into the bar's own copy as it comes, so a tracked
 ## reader sees it at once; a failure keeps what an earlier answer showed. A
 ## reload's answers replace older ones still out, and an answer that comes
-## after the bar was disposed moves nothing.
+## after the bar was disposed moves nothing. `readiness` records when each
+## load's answer is shown (elements `initiative-tabs` and
+## `initiative-tab-sessions`), per `load`.
 
 import std/[strutils, tables]
 import isonim/core/[signals, computation, owner, batch]
@@ -116,6 +118,10 @@ type
       ## True from the first `load`: both loads' questions are asked.
     plans: AsyncValue[seq[Initiative]]
     listing: AsyncValue[FleetSnapshot]
+    readiness*: ReadinessMarks
+      ## Per `load`: `initiative-tabs` (the initiatives' tabs) and
+      ## `initiative-tab-sessions` (the listing's sessions: their tabs, the
+      ## sessions started elsewhere, the inbox) are shown.
     activeTab*: Signal[string]
       ## `initiative:<id>` or `session:<id>`; "" for none.
     popupId*: Signal[string]
@@ -202,6 +208,7 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
       recordings: initTable[string, seq[RecordingEntry]](),
       activeRecording: initTable[string, string](),
       revision: createSignal(0), loaded: createSignal(false),
+      readiness: newReadinessMarks("agent-harbor:"),
       activeTab: createSignal(""),
       popupId: createSignal(""), elsewhereOpen: createSignal(false),
       autoSwitch: createSignal(false), overflowOpen: createSignal(false),
@@ -227,6 +234,7 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
       proc(source: AgentHarborDataSource; initiatives: seq[Initiative]) =
         target.initiatives = initiatives
         target.settle(),
+      vm.readiness, "initiative-tabs",
       onFailed = proc(source: AgentHarborDataSource; error: string) =
         target.settle())
     vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
@@ -238,6 +246,7 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
         target.directory.replaceAll(snapshot.sessions)
         target.openOwn()
         target.settle(),
+      vm.readiness, "initiative-tab-sessions",
       onFailed = proc(source: AgentHarborDataSource; error: string) =
         target.settle())
     let plans = vm.plans
@@ -309,7 +318,9 @@ proc load*(vm: InitiativeTabStripVM) =
   ## started are open, and the first tab is active when none is. Subscribes
   ## to the source's frames, resumes, recordings, progress events and resets
   ## first, replacing earlier subscriptions. A load while one is out
-  ## replaces it: an answer for the earlier one moves nothing.
+  ## replaces it: an answer for the earlier one moves nothing. Each load
+  ## starts the readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))
