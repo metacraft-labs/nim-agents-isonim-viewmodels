@@ -121,6 +121,9 @@ type
     posting: bool
     sessions: seq[SessionFeed]
     followEnded: bool     ## follow a session in a final state live too
+    finalSettleMs: int
+      ## How long after a final session's newest event its stream stays
+      ## open for the events still written then (`DefaultFinalSettleMs`).
     closed: bool
 
   JsObjectRef = ref object  ## an opaque JavaScript object
@@ -199,6 +202,7 @@ proc nodeStop(controller: JsObjectRef) {.importjs: "#.__stop()".}
 proc nodeSetTimeout(ms: int; callback: proc()): JsObjectRef {.importjs:
   "((ms, cb) => setTimeout(cb, ms))(#, #)".}
 proc nodeClearTimeout(timer: JsObjectRef) {.importjs: "clearTimeout(#)".}
+proc jsDateNow(): float {.importjs: "Date.now()".}
 
 proc headerArrays(request: HttpRequest): (seq[cstring], seq[cstring]) =
   for item in request.headers:
@@ -320,7 +324,8 @@ proc newNodeHarborFollower*(baseUrl: string; post: HostPost;
                             auth = HarborAuth(kind: akNone); after = "";
                             readTimeoutMs = 30_000; minBackoffMs = 250;
                             maxBackoffMs = 30_000;
-                            followEnded = false): NodeHarborFollower =
+                            followEnded = false;
+                            finalSettleMs = DefaultFinalSettleMs): NodeHarborFollower =
   ## A follower of the server at `baseUrl`, posting to `post`; it opens the
   ## lifecycle feed now. `after` resumes the feed from a cursor a previous
   ## follower read ("" for none). `readTimeoutMs` is how long the feed may
@@ -328,6 +333,7 @@ proc newNodeHarborFollower*(baseUrl: string; post: HostPost;
   ## session in a final state live too, as any other (a test exercising the
   ## session stream's reconnects on a session that has ended).
   result = NodeHarborFollower(followEnded: followEnded,
+    finalSettleMs: max(0, finalSettleMs),
     client: newHarborClient(baseUrl, noTransport(), auth), post: post,
     readTimeoutMs: max(1, readTimeoutMs),
     minBackoffMs: max(1, minBackoffMs),
@@ -505,15 +511,20 @@ proc readHistory(follower: NodeHarborFollower; feed: SessionFeed; total: int;
   ## after the first asks for the events up to and including the previous
   ## page's oldest millisecond and drops the ones it already has at that
   ## millisecond, so events sharing a boundary millisecond are neither lost
-  ## nor doubled. `complete` is false when the events read are not `total`.
+  ## nor doubled. `complete` is false when the events read are not the
+  ## history's `total_count` as its first page gave it, or that is less than
+  ## `total`, the count read before: a history that grew since (a server
+  ## still writing a final session's last events) is read whole.
   var newestFirst: seq[string]
+  var pageTotal = -1
   var before = 0'i64
   var boundary: seq[string]
   let target = follower
   proc finish(read: bool) =
     var events: seq[string]
     for i in countdown(newestFirst.high, 0): events.add newestFirst[i]
-    done(read and newestFirst.len == total, events)
+    done(read and pageTotal >= total and newestFirst.len == max(pageTotal, 0),
+         events)
   proc page() =
     let request = target.client.eventHistoryRequest(feed.id, limit = 200,
       before = (if before > 0: before + 1 else: 0'i64))
@@ -528,6 +539,7 @@ proc readHistory(follower: NodeHarborFollower; feed: SessionFeed; total: int;
         except HarborError:
           finish(false)
           return
+        if pageTotal < 0: pageTotal = answer{"total_count"}.getInt(-1)
         let events = answer{"events"}
         if events.len == 0:
           finish(true)
@@ -653,6 +665,68 @@ proc replayOnce(follower: NodeHarborFollower; feed: SessionFeed; total: int;
       true,
     proc(why: string) = finish())
 
+proc nowMs(): int64 = int64(jsDateNow())
+
+proc settleFinal(follower: NodeHarborFollower; feed: SessionFeed;
+                 events: seq[string]; status: string) =
+  ## A final session's last events, then `hmSessionDone`: the server may
+  ## still write some after its terminal status (`ah` 0.6.17 wrote `status:
+  ## failed` three times, the last about 96 ms after the first), which a
+  ## history read between them missed. Its stream stays open until
+  ## `finalSettleMs` after its newest event (`settleUntil`), its replay of
+  ## what was read skipped and every event after it posted; then its count
+  ## is read again, and what landed since is read from its history. A
+  ## session that ended earlier than that opens no stream.
+  let target = follower
+  proc finish() =
+    if feed.stopped or target.closed: return
+    target.readCount(feed, proc(ok, missing: bool; text: string) =
+      if feed.stopped or target.closed: return
+      let total = if ok: (try: parseInt(text) except ValueError: 0) else: 0
+      if total <= feed.posted:
+        target.sendSession(feed, HostMessage(kind: hmSessionDone, text: status))
+        return
+      target.readHistory(feed, total, proc(complete: bool; all: seq[string]) =
+        if feed.stopped or target.closed: return
+        if complete:
+          for i in feed.posted ..< all.len:
+            target.sendSession(feed, HostMessage(kind: hmFrame, event: "session",
+                                                 data: all[i]))
+          feed.posted = all.len
+        target.sendSession(feed, HostMessage(kind: hmSessionDone, text: status))))
+  let until = settleUntil(events, follower.finalSettleMs, nowMs())
+  if until <= nowMs():
+    finish()
+    return
+  let read = feed.posted
+  var replayed = 0
+  var settled = false
+  proc settle() =
+    ## Closes the stream and reads the count again, once.
+    if settled: return
+    settled = true
+    if not feed.timer.isNil:
+      nodeClearTimeout(feed.timer)
+      feed.timer = nil
+    if not feed.stream.isNil:
+      nodeStop(feed.stream)
+      feed.stream = nil
+    finish()
+  feed.timer = nodeSetTimeout(int(until - nowMs()), proc() = settle())
+  feed.stream = followSse(follower.client.sessionEventsRequest(feed.id),
+    follower.readTimeoutMs,
+    proc(status: int; body: string) = settle(),
+    proc(frame: SseFrame): bool =
+      if feed.stopped or target.closed or settled: return false
+      if replayed < read:
+        inc replayed      # the replay of an event already posted
+        return true
+      inc feed.posted
+      target.sendSession(feed, HostMessage(kind: hmFrame, event: frame.event,
+        data: frame.data, id: frame.id))
+      true,
+    proc(why: string) = settle())
+
 proc startSession(follower: NodeHarborFollower; feed: SessionFeed) =
   if feed.posted > 0:
     # Followed again, from the events the window holds.
@@ -682,7 +756,8 @@ proc startSession(follower: NodeHarborFollower; feed: SessionFeed) =
         for data in events:
           target.sendSession(feed, HostMessage(kind: hmFrame, event: "session",
                                                data: data))
-        target.sendSession(feed, HostMessage(kind: hmSessionDone, text: status)))))
+        feed.posted = events.len
+        target.settleFinal(feed, events, status))))
 
 proc stop(feed: SessionFeed) =
   feed.stopped = true

@@ -15,7 +15,11 @@
 ## frames of event `session`) and `GET /api/v1/session-lifecycle/events`
 ## (`lifecycle` frames). The test changes the session's state through it
 ## (`setStatus`, `appendEvent`) and counts the streams opened
-## (`streamsOpened`). Every other route answers 404.
+## (`streamsOpened`). It can hold events back until the session's history
+## has been read (`appendAfterHistoryRead`), the moment a real server's
+## trailing terminal events land in (measured 2026-11-29: `ah` 0.6.17 wrote a
+## probe session's `status: failed` three times, the last about 96 ms after
+## the first). Every other route answers 404.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, atomics, json, locks,
             os, strutils]
@@ -31,6 +35,10 @@ var
   events: seq[JsonNode]         ## guarded by stateLock, oldest first
   lifecycle: seq[string]        ## guarded by stateLock: frames to send
   streams: int                  ## guarded by stateLock: event streams opened
+  afterHistory: seq[JsonNode]   ## guarded by stateLock: appended once the
+                                ## next history read is answered
+  afterCount: seq[JsonNode]     ## guarded by stateLock: appended once the
+                                ## next count read is answered
   stopServer: Atomic[bool]
 
 initLock(stateLock)
@@ -96,6 +104,15 @@ proc handle(req: Request) {.async, gcsafe.} =
         body = %*{"events": page, "total_count": events.len, "has_more": false,
                   "oldest_timestamp": oldest}
       await req.respond(Http200, $body, json)
+      # After a read of the history itself, or of its count (`limit=1`).
+      let countRead = "limit=1" in req.url.query.split('&')
+      withLock stateLock:
+        if countRead:
+          for event in afterCount: events.add event
+          afterCount = @[]
+        else:
+          for event in afterHistory: events.add event
+          afterHistory = @[]
     elif req.reqMethod == HttpGet and path == session & "/events":
       withLock stateLock: inc streams
       await req.startStream()
@@ -139,6 +156,8 @@ proc startFakeSession*(initialStatus: string;
     events = initialEvents
     lifecycle = @[]
     streams = 0
+    afterHistory = @[]
+    afterCount = @[]
   stopServer.store(false)
   result.port = freePort()
   new result.thread
@@ -168,3 +187,15 @@ proc appendEvent*(event: JsonNode) =
 proc streamsOpened*(): int =
   ## The session's event streams opened so far.
   withLock stateLock: result = streams
+
+proc appendAfterHistoryRead*(event: JsonNode) =
+  ## One more event of the session, appended once the next read of its
+  ## history (not of its count) has been answered: an event the client's
+  ## history read missed.
+  withLock stateLock: afterHistory.add event
+
+proc appendAfterCountRead*(event: JsonNode) =
+  ## One more event of the session, appended once the next read of its count
+  ## (`limit=1`) has been answered: the history read after it then holds
+  ## more events than the count said.
+  withLock stateLock: afterCount.add event

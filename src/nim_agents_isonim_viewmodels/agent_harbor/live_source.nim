@@ -83,7 +83,7 @@ import nim_agent_harbor
 import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor]
 import ./[data_source, session_follows]
 
-export SessionStreamResetReason, isFinal
+export SessionStreamResetReason, isFinal, DefaultFinalSettleMs
 
 type
   StreamKind* = enum
@@ -163,6 +163,9 @@ type
     followEnded: bool
       ## Follow a session in a final state live too (a test exercising the
       ## stream's reconnects on a session that has ended).
+    finalSettleMs: int
+      ## How long after a final session's newest event its stream stays
+      ## open for the events still written then (`DefaultFinalSettleMs`).
 
   LoadWork = enum
     lwFleet      ## read the newest page of sessions
@@ -365,8 +368,12 @@ proc readHistory(client: HarborClient; id: string; total: int;
   ## events up to and including the previous page's oldest millisecond, and
   ## drops the ones it already has at that millisecond, so events sharing a
   ## boundary millisecond are neither lost nor doubled. `ok` is false when
-  ## the events read are not the history's `total_count`.
+  ## the events read are not the history's `total_count` as its first page
+  ## gave it, or that is less than `total`, the count read before: a history
+  ## that grew since (a server still writing a final session's last events)
+  ## is read whole, its new events included.
   var newestFirst: seq[string]
+  var pageTotal = -1
   var before = 0'i64
   var boundary: seq[string]
     ## The events already read at the previous page's oldest millisecond.
@@ -375,6 +382,7 @@ proc readHistory(client: HarborClient; id: string; total: int;
     while true:
       let page = client.readEventHistoryJson(id, limit = 200,
         before = (if before > 0: before + 1 else: 0'i64))
+      if pageTotal < 0: pageTotal = page{"total_count"}.getInt(-1)
       let events = page{"events"}
       if events.isNil or events.kind != JArray or events.len == 0: break
       var oldest = high(int64)
@@ -397,8 +405,52 @@ proc readHistory(client: HarborClient; id: string; total: int;
       before = oldest
   except CatchableError:
     return
-  ok = newestFirst.len == total
+  ok = pageTotal >= total and newestFirst.len == max(pageTotal, 0)
   for i in countdown(newestFirst.high, 0): result.add newestFirst[i]
+
+proc settleFinal(client: var HarborClient; args: StreamArgs; posted: var int;
+                 events: seq[string]) =
+  ## A final session's last events: the server may still write some after
+  ## its terminal status (`ah` 0.6.17 wrote `status: failed` three times, the
+  ## last about 96 ms after the first), which a history read between them
+  ## missed. Its stream stays open until `finalSettleMs` after its newest
+  ## event (`settleUntil`), its replay of what was read skipped and every
+  ## event after it posted; then its count is read again, and what landed
+  ## since is read from its history. A session that ended earlier than that
+  ## opens no stream.
+  let shared = args.shared
+  let until = settleUntil(events, args.finalSettleMs, nowMs())
+  if until > nowMs() and not args.halted:
+    client.frameStreamTransport = nativeHarborFrameStream(args.readTimeoutMs,
+                                                          untilEpochMs = until)
+    let read = posted
+    var replayed, added = 0
+    try:
+      client.followSessionEvents(args.sessionId, proc(frame: SseFrame): bool =
+        if args.halted: return false
+        if replayed < read:
+          inc replayed      # the replay of an event already posted
+          return true
+        inc added
+        shared.post Message(kind: mkFrame, stream: skSession,
+          session: args.sessionId, follow: args.follow, event: frame.event,
+          data: frame.data, id: frame.id)
+        true)
+    except CatchableError:
+      discard
+    posted += added
+  if args.halted: return
+  let again = client.readCount(args)
+  if not again.ok: return
+  let total = try: parseInt(again.text) except ValueError: 0
+  if total <= posted: return
+  var complete = false
+  let all = client.readHistory(args.sessionId, total, complete)
+  if args.halted or not complete: return
+  for i in posted ..< all.len:
+    shared.post Message(kind: mkFrame, stream: skSession,
+      session: args.sessionId, follow: args.follow, event: "session", data: all[i])
+  posted = all.len
 
 proc followSession(args: StreamArgs) =
   ## Follows one session's events until told to stop.
@@ -407,7 +459,8 @@ proc followSession(args: StreamArgs) =
   ## so the host knows where what follows ends. A session in a final state
   ## is read once from its history and not followed (`mkSessionDone`): an
   ## ended session's stream stays open and silent, and would stall and
-  ## reconnect for as long as its tab is open. Any other session is
+  ## reconnect for as long as its tab is open. Only its last events are
+  ## awaited, for a short while (`settleFinal`). Any other session is
   ## followed live from its stream, which replays the session first.
   ##
   ## A reconnect cannot resume after the last event read: Agent Harbor's
@@ -442,6 +495,9 @@ proc followSession(args: StreamArgs) =
           for data in events:
             shared.post Message(kind: mkFrame, stream: skSession,
               session: args.sessionId, follow: args.follow, event: "session", data: data)
+          posted = events.len
+          client.settleFinal(args, posted, events)
+          if args.halted: return
           shared.post Message(kind: mkSessionDone, stream: skSession,
             session: args.sessionId, follow: args.follow, text: status)
           return
@@ -622,13 +678,17 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
                         after = ""; readTimeoutMs = 30_000;
                         minBackoffMs = 250; maxBackoffMs = 30_000;
                         fleetPageSize = 200;
-                        followEnded = false): LiveDataSource =
+                        followEnded = false;
+                        finalSettleMs = DefaultFinalSettleMs): LiveDataSource =
   ## A source over the server at `baseUrl`, starting its stream workers now.
   ## `after` resumes the lifecycle feed from a cursor a previous source
   ## applied ("" for none). `readTimeoutMs` is how long a stream may stay
   ## silent before its worker reconnects; a quiet fleet costs one reconnect
   ## per period. `fleetPageSize` is how many of the newest sessions
-  ## `loadFleet` reads (the server's maximum page is 200).
+  ## `loadFleet` reads (the server's maximum page is 200). `finalSettleMs`
+  ## is how long after a final session's newest event its stream stays open
+  ## for the events a server still writes then (0: none; the count is read
+  ## again all the same).
   reapRetired()
   let shared = cast[ptr Shared](allocShared0(sizeof(Shared)))
   shared.channel.open()
@@ -641,7 +701,8 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
     pendingPosts: initTable[int, CursorAnswerCallback](),
     streamArgs: StreamArgs(conn: conn, shared: shared,
       readTimeoutMs: readTimeoutMs, minBackoffMs: max(1, minBackoffMs),
-      maxBackoffMs: max(minBackoffMs, maxBackoffMs), followEnded: followEnded))
+      maxBackoffMs: max(minBackoffMs, maxBackoffMs), followEnded: followEnded,
+      finalSettleMs: max(0, finalSettleMs)))
   result.states[skLifecycle].cursor = after
   for kind in [skLifecycle]:
     var thread: ref Thread[StreamArgs]

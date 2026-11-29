@@ -79,6 +79,19 @@ proc waitForEnd(server: RealServer; id: string): bool =
   ## quiet history on a loaded host.
   server.creator.waitForEnd(id)
 
+proc settledCount(server: RealServer; id: string): int =
+  ## The session's history count once it has not changed for two seconds:
+  ## every event it writes, its last terminal ones included.
+  var last = server.historyCount(id)
+  var still = 0
+  let deadline = getMonoTime() + initDuration(seconds = 20)
+  while still < 4 and getMonoTime() < deadline:
+    sleep(500)
+    let now = server.historyCount(id)
+    if now == last: inc still else: still = 0
+    last = now
+  last
+
 proc ofFollow(messages: seq[HostMessage]; id: string; follow: int): seq[HostMessage] =
   messages.filterIt(it.stream == hsSession and it.session == id and
                     it.follow == follow)
@@ -124,13 +137,16 @@ proc held(window: Window): seq[string] =
   result.sort()
 
 suite "NodeHarborFollower: one session's activity, for a window":
-  test "an ended session is read once from its history and opens no stream":
+  test "a session followed the moment it ends gets every event it writes, once each, then done":
+    # The server writes a session's terminal status more than once, the last
+    # about 96 ms after the first (measured 2026-11-29): followed as the
+    # first lands, the session's last events still reach the window before
+    # it is said done (the follower's settle window).
     needsServer:
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("ended node probe")
       require server.waitForEnd(id)
-      let total = server.historyCount(id)
       let probe = startProbePiped(server.baseUrl, apiKey)
       defer: probe.stop()
       let window = newWindow()
@@ -139,21 +155,25 @@ suite "NodeHarborFollower: one session's activity, for a window":
       probe.command("session-follow " & id & " " & $follow & " 0")
       let done = probe.waitFor(proc(m: seq[HostMessage]): bool =
         m.ofFollow(id, follow).kinds(hmSessionDone).len > 0)
+      let total = server.settledCount(id)
       sleep(500)
       let got = probe.messages.ofFollow(id, follow)
       window.feed(got)
+      var framesBeforeDone = 0
+      for m in got:
+        if m.kind == hmSessionDone: break
+        if m.kind == hmFrame: inc framesBeforeDone
       let counts = got.kinds(hmSessionCount)
       check total > 0
       check done
       check counts.len == 1
-      check counts.len == 1 and counts[0].ok and counts[0].text == $total
       check got[0].kind == hmSessionCount
       check got.kinds(hmFrame).len == total
+      check framesBeforeDone == total
       check got.kinds(hmConnecting).len == 0
       check window.answers.len == 1
       check window.answers.len == 1 and window.answers[0].ok and
-        window.answers[0].value.rawEvents.len == total
-      check window.live.len == 0
+        window.answers[0].value.rawEvents.len + window.live.len == total
       check not window.source.followedLive(id)
 
   test "a session followed from its start holds what a follow after its end holds, once each":

@@ -20,6 +20,7 @@
 import std/strutils
 import nim_agent_harbor
 import nim_agents/agent_harbor/inbox_cursor
+import nim_agents_isonim_viewmodels/agent_harbor/session_follows
 import nim_agents_isonim_viewmodels/agent_harbor/node_follower
 
 proc argv(i: int): cstring {.importjs: "(process.argv[# + 2] || '')".}
@@ -47,6 +48,7 @@ let
   after = $argv(3)
   readTimeout = $argv(4)
   followEnded = $argv(5) == "follow-ended"
+  settleText = $argv(6)
 
 let auth = if key.len == 0 or key == "-": HarborAuth(kind: akNone)
            else: apiKeyAuth(key)
@@ -54,7 +56,9 @@ let follower = newNodeHarborFollower(baseUrl,
   proc(message: HostMessage) = appendLine(outFile, cstring encodeHostMessage(message)),
   auth = auth, after = after,
   readTimeoutMs = (if readTimeout.len > 0: parseInt(readTimeout) else: 30_000),
-  minBackoffMs = 100, maxBackoffMs = 1_000, followEnded = followEnded)
+  minBackoffMs = 100, maxBackoffMs = 1_000, followEnded = followEnded,
+  finalSettleMs = (if settleText.len > 0 and settleText != "undefined" and settleText != "-":
+                     parseInt(settleText) else: DefaultFinalSettleMs))
 appendLine(outFile, """{"probe":"started"}""")
 
 onStdinLine(proc(line: cstring) =

@@ -421,7 +421,11 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       defer: server.stop()
       let id = server.createSession("ended probe, read once")
       require server.waitForEnd(id)
-      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      # A one-second settle window: the session is read once, its last
+      # events are awaited for a second, and the stream is closed before the
+      # connections are counted.
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
+                                     finalSettleMs = 1_000)
       defer: source.close()
       var lines: seq[string]
       var ready, live = false
@@ -440,11 +444,54 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       check not live
       check source.sessionConnections(id) == 0
 
+suite "SessionTimelineVM over LiveDataSource: a session loaded the moment it ends":
+  # The server writes a session's terminal status more than once, the last
+  # about 96 ms after the first (measured 2026-11-29); loaded as the first
+  # lands, the session's last events still reach its timeline (the source's
+  # settle window, `DefaultFinalSettleMs`).
+  test "a session loaded the moment it ends draws what a load after it settled draws":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let id = server.createSession("loaded as it ends")
+      require server.waitForEnd(id)
+      let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      defer: source.close()
+      var atEnd: seq[string]
+      var ready = false
+      var connections = -1
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSessionTimelineVM(source, id)
+        vm.load()
+        ready = source.pumpUntil(proc(): bool = vm.state.val == asReady)
+        source.settle(DefaultFinalSettleMs + 1_500)
+        atEnd = vm.texts
+        connections = source.sessionConnections(id)
+        vm.dispose()
+        disposeRoot()
+      let fresh = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
+      defer: fresh.close()
+      var later: seq[string]
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSessionTimelineVM(fresh, id)
+        vm.load()
+        discard fresh.pumpUntil(proc(): bool = vm.state.val == asReady)
+        fresh.settle(DefaultFinalSettleMs + 1_500)
+        later = vm.texts
+        vm.dispose()
+        disposeRoot()
+      check ready
+      check atEnd.len > 0
+      check atEnd.sorted == later.sorted
+      check connections == 0
+
 suite "SessionTimelineVM over LiveDataSource: a final session comes back (fake server)":
   test "a session read once in a final state is followed live when it leaves it":
+    # A minute ago: an ended session, past its settle window.
+    let base = int64(epochTime() * 1000) - 60_000
     proc stamped(i: int; event: JsonNode): JsonNode =
       result = event.copy
-      result["timestamp"] = %(1_800_000_000_000'i64 + i * 1000)
+      result["timestamp"] = %(base + i * 1000)
     let fake = startFakeSession("completed", @[
       stamped(1, statusEvent("running")),
       stamped(2, userInput("Add jitter to the upload client.")),
@@ -501,3 +548,119 @@ suite "SessionTimelineVM over LiveDataSource: a final session comes back (fake s
     check resets == 0
     check after.filterIt("Resumed" in it).len == 1
     check after.sorted == later.sorted
+
+suite "SessionTimelineVM over LiveDataSource: a final session's last events (fake server)":
+  # A real server writes a session's terminal status more than once, the
+  # last about 96 ms after the first (`ah` 0.6.17, measured 2026-11-29); a
+  # read of the session's history between them misses the last one. The fake
+  # writes it right after the history read, every time.
+  proc stampedAt(at: int64; event: JsonNode): JsonNode =
+    result = event.copy
+    result["timestamp"] = %at
+
+  test "a terminal event written after the history was read still reaches the timeline":
+    let now = int64(epochTime() * 1000)
+    let fake = startFakeSession("failed", @[
+      stampedAt(now - 300, statusEvent("running")),
+      stampedAt(now - 200, userInput("Add jitter to the upload client.")),
+      stampedAt(now - 100, statusEvent("failed", "the workspace could not be prepared"))])
+    defer: fake.stop()
+    appendAfterHistoryRead(stampedAt(now, statusEvent("failed", "retried: still failing")))
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000,
+                                   finalSettleMs = 1_500)
+    defer: source.close()
+    var drawn = false
+    var lines: seq[string]
+    var connectionsAfter = -1
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(source, SessionId)
+      vm.load()
+      discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+      drawn = source.pumpUntil(proc(): bool = vm.texts.anyIt("still failing" in it))
+      source.settle(2_500)
+      lines = vm.texts
+      connectionsAfter = source.sessionConnections(SessionId)
+      vm.dispose()
+      disposeRoot()
+    check drawn
+    check lines.filterIt("still failing" in it).len == 1
+    check connectionsAfter == 0
+
+  test "an ended session past its settle window opens no stream; its count read again finds a late event":
+    let old = int64(epochTime() * 1000) - 60_000
+    let fake = startFakeSession("failed", @[
+      stampedAt(old, statusEvent("running")),
+      stampedAt(old + 100, statusEvent("failed", "the workspace could not be prepared"))])
+    defer: fake.stop()
+    appendAfterHistoryRead(stampedAt(old + 200, statusEvent("failed", "late: still failing")))
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000,
+                                   finalSettleMs = 1_500)
+    defer: source.close()
+    var drawn = false
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(source, SessionId)
+      vm.load()
+      discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+      drawn = source.pumpUntil(proc(): bool = vm.texts.anyIt("late: still failing" in it))
+      source.settle(500)
+      vm.dispose()
+      disposeRoot()
+    check drawn
+    check streamsOpened() == 0
+
+  test "an event written during the settle window reaches the timeline through the stream, before the window ends":
+    let now = int64(epochTime() * 1000)
+    let fake = startFakeSession("failed", @[
+      stampedAt(now - 200, statusEvent("running")),
+      stampedAt(now - 100, statusEvent("failed", "the workspace could not be prepared"))])
+    defer: fake.stop()
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000,
+                                   finalSettleMs = 3_000)
+    defer: source.close()
+    var drawnLive = false
+    var streams = 0
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(source, SessionId)
+      vm.load()
+      discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+      discard source.pumpUntil(proc(): bool = streamsOpened() >= 1, seconds = 2)
+      appendEvent(stampedAt(int64(epochTime() * 1000),
+                            statusEvent("failed", "during the window")))
+      # Well before the window ends (3 s after the newest event): only the
+      # stream can have brought it.
+      drawnLive = source.pumpUntil(proc(): bool =
+        vm.texts.anyIt("during the window" in it), seconds = 1)
+      streams = streamsOpened()
+      source.settle(3_500)
+      vm.dispose()
+      disposeRoot()
+    check streams == 1
+    check drawnLive
+
+  test "an event written between the count read and the history read reaches the timeline":
+    # The history then holds more events than the count said: read again,
+    # not replayed up to the stale count.
+    let old = int64(epochTime() * 1000) - 60_000
+    let fake = startFakeSession("failed", @[
+      stampedAt(old, statusEvent("running")),
+      stampedAt(old + 100, statusEvent("failed", "the workspace could not be prepared"))])
+    defer: fake.stop()
+    appendAfterCountRead(stampedAt(old + 200, statusEvent("failed", "between: still failing")))
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000,
+                                   finalSettleMs = 1_500)
+    defer: source.close()
+    var drawn = false
+    var lines: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(source, SessionId)
+      vm.load()
+      discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
+      drawn = source.pumpUntil(proc(): bool =
+        vm.texts.anyIt("between: still failing" in it), seconds = 5)
+      source.settle(500)
+      lines = vm.texts
+      vm.dispose()
+      disposeRoot()
+    check drawn
+    check lines.filterIt("between: still failing" in it).len == 1
+    check streamsOpened() == 0

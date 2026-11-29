@@ -36,6 +36,31 @@ const
     ## The states a session does not leave by itself: nothing more happens in
     ## it unless it is resumed, which the lifecycle feed says.
 
+const DefaultFinalSettleMs* = 5_000
+  ## How long after a final session's newest event its stream stays open for
+  ## the events a server still writes then: `ah` 0.6.17 wrote a session's
+  ## `status: failed` three times, the last about 96 ms after the first
+  ## (measured 2026-11-29).
+
+proc settleUntil*(events: openArray[string]; settleMs: int;
+                  nowMs: int64): int64 =
+  ## The moment a final session's stream stays open until, for the events a
+  ## server still writes after its terminal status: `settleMs` after its
+  ## newest event (each event's JSON `timestamp`, in milliseconds), and never
+  ## later than `settleMs` from `nowMs`, so a clock ahead of ours cannot
+  ## stretch it. 0 when there is no window: `settleMs` is 0, or no event
+  ## carries a timestamp.
+  if settleMs <= 0: return 0
+  var newest = 0'i64
+  for data in events:
+    try:
+      let at = parseJson(data){"timestamp"}.getBiggestInt(0)
+      if at > newest: newest = at
+    except CatchableError:
+      discard
+  if newest <= 0: return 0
+  min(newest, nowMs) + settleMs
+
 proc isFinal*(status: string): bool =
   ## Whether `status` is a state a session does not leave by itself.
   parseFleetStatus(status) in FinalStatuses
