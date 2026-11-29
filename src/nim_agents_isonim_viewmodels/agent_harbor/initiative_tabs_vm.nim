@@ -35,11 +35,20 @@
 ## each subscription. Front-end neutral: every width it counts is a field in the
 ## renderer's unit, set to the web's pixels by default; a terminal front-end
 ## sets cells.
+##
+## Both loads are async values (`source_loads.nim`). `state` and `error` are
+## derived from the two together: `asLoading` until both have settled, then
+## `asError` if either failed (the listing's reason first), else `asReady`.
+## Each answer is folded into the bar's own copy as it comes, so a tracked
+## reader sees it at once; a failure keeps what an earlier answer showed. A
+## reload's answers replace older ones still out, and an answer that comes
+## after the bar was disposed moves nothing.
 
 import std/[strutils, tables]
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import ./data_source
+import ./source_loads
 import ./session_items
 import ./recording_switcher
 import ./source_feed
@@ -96,8 +105,17 @@ type
     feeds: SourceFeeds
     policy*: SessionPolicy
     revision*: Signal[int]
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## Both loads together: `asIdle` before `load`, `asLoading` until both
+      ## have settled (a reload too), then `asError` with `error` if either
+      ## failed, else `asReady`.
+    error*: Memo[string]
+      ## The failed load's reason while `state` reads `asError` (the
+      ## listing's when both failed), "" otherwise.
+    loaded: Signal[bool]
+      ## True from the first `load`: both loads' questions are asked.
+    plans: AsyncValue[seq[Initiative]]
+    listing: AsyncValue[FleetSnapshot]
     activeTab*: Signal[string]
       ## `initiative:<id>` or `session:<id>`; "" for none.
     popupId*: Signal[string]
@@ -130,7 +148,6 @@ type
       ## Narrower than this, the bar is compact (`InitiativeBarCompactBelowPx`).
     stackedBelow*: int
       ## Narrower than this, the bar is stacked (`InitiativeBarStackedBelowPx`).
-    loadToken: int
 
 const
   InitiativeTabMinWidthPx* = 192
@@ -169,20 +186,23 @@ const
 proc initiativeKey*(id: string): string = "initiative:" & id
 proc sessionKey*(id: string): string = "session:" & id
 
+proc openOwn(vm: InitiativeTabStripVM)
+proc settle(vm: InitiativeTabStripVM)
+
 proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
                               policy = tabStripSessionPolicy()): InitiativeTabStripVM =
   withViewModel proc(dispose: proc()): InitiativeTabStripVM =
     let feeds = newSourceFeeds()
     # Disposing the viewmodel's root unsubscribes it from its source.
     onCleanup proc() = feeds.close()
-    InitiativeTabStripVM(
+    let vm = InitiativeTabStripVM(
       source: source, directory: initSessionDirectory(), policy: policy,
       feeds: feeds,
       selectedSession: initTable[string, string](),
       recordings: initTable[string, seq[RecordingEntry]](),
       activeRecording: initTable[string, string](),
-      revision: createSignal(0), state: createSignal(asIdle),
-      error: createSignal(""), activeTab: createSignal(""),
+      revision: createSignal(0), loaded: createSignal(false),
+      activeTab: createSignal(""),
       popupId: createSignal(""), elsewhereOpen: createSignal(false),
       autoSwitch: createSignal(false), overflowOpen: createSignal(false),
       stripWidth: createSignal(0), tabMinWidth: InitiativeTabMinWidthPx,
@@ -193,6 +213,50 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
       compactActiveTabExtra: ActiveInitiativeExtraCompactPx,
       compactBelow: InitiativeBarCompactBelowPx,
       stackedBelow: InitiativeBarStackedBelowPx)
+    let target = vm
+    proc asked(): Option[AgentHarborDataSource] =
+      if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
+    # The initiatives first, as the bar always asked. Each answer becomes
+    # the bar's own copy, which the source's events then move; a failure
+    # leaves the copy an earlier answer made (nothing is withdrawn), and
+    # either way the bar settles (`settle`).
+    vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
+      asked,
+      proc(source: AgentHarborDataSource; done: InitiativesCallback) =
+        source.loadInitiatives(done),
+      proc(source: AgentHarborDataSource; initiatives: seq[Initiative]) =
+        target.initiatives = initiatives
+        target.settle(),
+      onFailed = proc(source: AgentHarborDataSource; error: string) =
+        target.settle())
+    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
+      asked,
+      proc(source: AgentHarborDataSource; done: FleetCallback) =
+        source.loadFleet(done),
+      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
+        target.nowMs = snapshot.capturedAtMs
+        target.directory.replaceAll(snapshot.sessions)
+        target.openOwn()
+        target.settle(),
+      onFailed = proc(source: AgentHarborDataSource; error: string) =
+        target.settle())
+    let plans = vm.plans
+    let listing = vm.listing
+    # The join of the two loads, as the bar always reported it: it waits
+    # for both, then fails if either did.
+    vm.state = createMemo(proc(): AsyncState =
+      let p = asyncStateOf(plans.status)
+      let l = asyncStateOf(listing.status)
+      if p == asIdle and l == asIdle: asIdle
+      elif p == asLoading or l == asLoading: asLoading
+      elif p == asError or l == asError: asError
+      else: asReady)
+    let state = vm.state
+    vm.error = createMemo(proc(): string =
+      if state.val != asError: ""
+      elif listing.status == AsyncStatus.failed: listing.error
+      else: plans.error)
+    vm
 
 proc sourceLabel*(vm: InitiativeTabStripVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -232,15 +296,20 @@ proc applyRecording*(vm: InitiativeTabStripVM; event: RecordingEvent): bool
 proc applyProgress*(vm: InitiativeTabStripVM; event: ProgressEvent): bool
 proc restart*(vm: InitiativeTabStripVM)
 
+proc settle(vm: InitiativeTabStripVM) =
+  ## Called as each load answers or fails: the bar moves, and once both
+  ## have answered (`state` reads `asReady`, derived from the loads; current
+  ## inside the batch that settles) the first tab is active when none is.
+  if vm.state.val == asReady and vm.activeTab.val.len == 0:
+    vm.activeTab.val = vm.firstTabKey
+  vm.bump()
+
 proc load*(vm: InitiativeTabStripVM) =
   ## Reads the sessions and the initiatives; the sessions this front-end
   ## started are open, and the first tab is active when none is. Subscribes
   ## to the source's frames, resumes, recordings, progress events and resets
-  ## first, replacing earlier subscriptions.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
+  ## first, replacing earlier subscriptions. A load while one is out
+  ## replaces it: an answer for the earlier one moves nothing.
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))
@@ -255,32 +324,11 @@ proc load*(vm: InitiativeTabStripVM) =
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
-  var pending = 2
-  var failed = ""
-  proc settle() =
-    dec pending
-    if pending > 0: return
-    if failed.len > 0:
-      target.error.val = failed
-      target.state.val = asError
-    else:
-      if target.activeTab.val.len == 0: target.activeTab.val = target.firstTabKey
-      target.state.val = asReady
-    target.bump()
-  vm.source.loadInitiatives proc(answer: DataResult[seq[Initiative]]) =
-    if token != target.loadToken: return
-    if answer.ok: target.initiatives = answer.value
-    else: failed = answer.error
-    settle()
-  vm.source.loadFleet proc(answer: DataResult[FleetSnapshot]) =
-    if token != target.loadToken: return
-    if answer.ok:
-      target.nowMs = answer.value.capturedAtMs
-      target.directory.replaceAll(answer.value.sessions)
-      target.openOwn()
-    else:
-      failed = answer.error
-    settle()
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.plans.refresh(pending = true)
+    vm.listing.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc itemOf(vm: InitiativeTabStripVM; session: FleetSession): SessionItem =
   result = sessionItemOf(session, vm.nowMs, vm.policy)
