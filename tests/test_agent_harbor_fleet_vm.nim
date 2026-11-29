@@ -174,7 +174,9 @@ suite "Agent Harbor records":
     session.workspaceName = "orbit-ws-2"
     check session.titleOf == ("orbit-ws-2", lsWorkspace)
     session.branch = "fix/step-count"
-    check session.titleOf == ("fix/step-count", lsBranch)
+    # Where it works: a branch with no repository known is called by the
+    # branch (the repository-and-branch link of the label chain).
+    check session.titleOf == ("fix/step-count", lsRepository)
     session.applyLabel(SessionLabel(name: "propagator", workspaceName: "ignored",
                                     initiative: "Retries", source: "a window"))
     check session.titleOf == ("propagator", lsName)

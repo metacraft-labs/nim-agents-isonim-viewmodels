@@ -60,6 +60,25 @@ suite "opened-only session strip":
     check log[0].listed == @["a", "b", "c"]
     check log[0].active == ""
 
+  test "the list shows the sessions needing input, then the running ones, then the rest, each in launch order":
+    # CTF-M3 slice 3d: live-first ordering of the session list.
+    var snapshot = FleetSnapshot(capturedAtMs: Now)
+    proc add(id: string; status: FleetStatus; awaiting = false) =
+      snapshot.sessions.add FleetSession(id: id, status: status,
+        awaitingInput: awaiting, createdAtMs: Now - 1000 + snapshot.sessions.len)
+    add("ended", fsCompleted)
+    add("busy-1", fsRunning)
+    add("asking", fsRunning, awaiting = true)
+    add("done", fsFailed)
+    add("busy-2", fsRunning)
+    add("paused", fsPaused)
+    let log = run(snapshot) do (vm: SessionTabStripVM; log: var seq[Seen]):
+      discard vm.openSession("busy-2")
+      log.add vm.seen
+    check log[0].listed == @["asking", "paused", "busy-1", "busy-2", "ended", "done"]
+    # An opened session leaves the list; the others keep their places.
+    check log[1].listed == @["asking", "paused", "busy-1", "ended", "done"]
+
   test "opening moves a session from the list to the strip and activates it":
     var opened: seq[bool]
     let log = run(fleet("a", "b", "c")) do (vm: SessionTabStripVM; log: var seq[Seen]):

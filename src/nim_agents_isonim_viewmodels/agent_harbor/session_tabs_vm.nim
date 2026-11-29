@@ -364,15 +364,29 @@ proc tabs*(vm: SessionTabStripVM): seq[SessionItem] =
       elif id in vm.openedRecords:
         result.add vm.itemOf(vm.openedRecords[id], active)
 
+proc liveFirstRank(session: FleetSession; policy: SessionPolicy): int =
+  ## Where a session goes in the session list (CTF-M3 slice 3d, live-first):
+  ## the sessions needing input, then the running ones, then the rest.
+  case session.attentionOf(policy.status)
+  of saNeedsInput: 0
+  of saRunning: 1
+  else: 2
+
 proc listedSessions*(vm: SessionTabStripVM): seq[SessionItem] =
   ## Tracked: the session list, the switcher tabs are opened from: every
-  ## listed session that is not a tab, in launch order. Always empty in
-  ## `tsEveryListed`, where every listed session is a tab.
+  ## listed session that is not a tab, live first -- the sessions needing
+  ## input, then the running ones, then the rest -- each group in launch
+  ## order. Always empty in `tsEveryListed`, where every listed session is a
+  ## tab.
   discard vm.revision.val
   if vm.tabsRule == tsEveryListed: return
+  var ranked: seq[tuple[rank, at: int]]
   for i in orderedIndexes(vm.directory.sessions, vm.policy):
     if vm.directory.sessions[i].id notin vm.opened:
-      result.add vm.itemAt(i, "")
+      ranked.add (liveFirstRank(vm.directory.sessions[i], vm.policy), i)
+  # A stable sort by rank alone keeps launch order within each group.
+  ranked.sort(proc(a, b: tuple[rank, at: int]): int = cmp(a.rank, b.rank))
+  for r in ranked: result.add vm.itemAt(r.at, "")
 
 proc partialListingNote*(vm: SessionTabStripVM): string =
   ## Tracked: `showing newest N of M` while the strip holds only the newest
