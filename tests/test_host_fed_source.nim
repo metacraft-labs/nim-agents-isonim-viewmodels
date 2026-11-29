@@ -209,6 +209,62 @@ suite "a window's source, fed by its host":
     check asked.loads.len == 1
     check "closed" in log[1].error
 
+  test "a listing for a replaced load or a disposed strip moves nothing":
+    # The host answers each load when the test says, as a slow host would:
+    # the answers of a load the strip replaced, and of one still out when
+    # the strip was disposed, are delivered and change nothing.
+    let asked = Asked()
+    let firstOnly = block:
+      let node = parseJson(sessionsJson)
+      $(%*{"items": [node["items"][0]]})
+    var log: seq[Seen]
+    var delivered: seq[bool]
+    var revisions: seq[int]
+    var afterDispose: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(asked))
+      let vm = newSessionTabStripVM(source, tabs = tsOpenedOnly)
+      vm.load()
+      vm.load()
+      log.add vm.seen                                             # 0
+      delivered.add source.deliver(viaIpc(fleetAnswer(asked.loads[0].loadId,
+                                                      firstOnly)))
+      log.add vm.seen                                             # 1
+      revisions.add vm.revision.val
+      delivered.add source.deliver(viaIpc(fleetAnswer(asked.loads[1].loadId)))
+      log.add vm.seen                                             # 2
+      # A reload shows the wait and keeps the list shown; its refusal says
+      # why and keeps it too.
+      vm.load()
+      log.add vm.seen                                             # 3
+      delivered.add source.deliver(viaIpc(HostMessage(kind: hmFleet,
+        loadId: asked.loads[2].loadId, ok: false, text: "refused (HTTP 503)")))
+      log.add vm.seen                                             # 4
+      vm.load()
+      log.add vm.seen                                             # 5
+      revisions.add vm.revision.val
+      vm.dispose()
+      delivered.add source.deliver(viaIpc(fleetAnswer(asked.loads[3].loadId,
+                                                      firstOnly)))
+      revisions.add vm.revision.val
+      afterDispose = vm.listedSessions.mapIt(it.id)
+      disposeRoot()
+    check asked.loads.len == 4
+    check delivered == @[true, true, true, true]
+    check log[0].state == asLoading
+    check log[1].state == asLoading
+    check log[1].listed.len == 0
+    check revisions[0] == 0
+    check log[2].state == asReady and log[2].error == ""
+    check log[2].listed.len == 48
+    check log[3].state == asLoading and log[3].error == ""
+    check log[3].listed.len == 48
+    check log[4].state == asError and "503" in log[4].error
+    check log[4].listed.len == 48
+    check log[5].state == asLoading and log[5].error == ""
+    check revisions[2] == revisions[1]
+    check afterDispose.len == 48
+
 suite "the messages, as IPC carries them":
   test "every kind round-trips through its text":
     let messages = @[

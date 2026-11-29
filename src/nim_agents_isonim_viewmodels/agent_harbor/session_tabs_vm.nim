@@ -20,7 +20,10 @@
 ##
 ## Reads through the data-source seam: `loadFleet` for the sessions,
 ## `loadInitiatives` for the initiatives' titles (an initiatives failure only
-## loses the group titles; the strip still shows every session).
+## loses the group titles; the strip still shows every session). Both loads
+## are async values (`source_loads.nim`): `state` and `error` are derived
+## from the listing's, a reload's answers replace older ones still out, and
+## an answer that comes after the strip was disposed moves nothing.
 ##
 ## It follows the source after the load, through the seam's subscriptions,
 ## which `load` opens first and disposing the viewmodel cancels: fleet frames
@@ -44,11 +47,12 @@
 ## leaves whichever it was in; a reset keeps the opened tabs.
 
 import std/[algorithm, sequtils, strutils, tables]
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import ./data_source
 import ./session_items
 import ./source_feed
+import ./source_loads
 import ./tab_layout
 
 export data_source, session_items, source_feed, tab_layout, viewmodel, signals,
@@ -103,8 +107,12 @@ type
       ## read only the newest page of a large fleet.
     loadedCount: int
     revision*: Signal[int]
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The listing's load: `asIdle` before `load`, `asLoading` while it is
+      ## out (a reload too), `asReady`, `asError` with `error`. The
+      ## initiatives' load has no state of its own: a failure only loses the
+      ## group titles.
+    error*: Memo[string]
     mode*: Signal[TabStripMode]
     activeId*: Signal[string]
     focusedPlan*: Signal[string]
@@ -126,12 +134,18 @@ type
       ## The overflow and "+" controls together, in that unit.
     activeTabExtra*: int
       ## How much wider than `tabMinWidth` the active tab is drawn.
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: both loads' questions are asked.
+    plans: AsyncValue[seq[Initiative]]
+    listing: AsyncValue[FleetSnapshot]
     feeds: SourceFeeds
 
 # ---------------------------------------------------------------------------
 # The viewmodel
 # ---------------------------------------------------------------------------
+
+proc bump(vm: SessionTabStripVM)
+proc keepActiveATab(vm: SessionTabStripVM)
 
 proc newSessionTabStripVM*(source: AgentHarborDataSource;
                            mode = tsmSingleLine;
@@ -143,18 +157,50 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
     let feeds = newSourceFeeds()
     # Disposing the viewmodel's root unsubscribes it from its source.
     onCleanup proc() = feeds.close()
-    SessionTabStripVM(
+    let vm = SessionTabStripVM(
       source: source, directory: initSessionDirectory(), policy: policy,
       tabsRule: tabs, feeds: feeds,
       initiativeTitles: initTable[string, string](),
-      revision: createSignal(0), state: createSignal(asIdle),
-      error: createSignal(""), mode: createSignal(mode),
+      revision: createSignal(0), mode: createSignal(mode),
       activeId: createSignal(""), focusedPlan: createSignal(""),
       grouped: createSignal(mode in {tsmSidebar, tsmDocked}),
       collapsed: createSignal(false), overflowOpen: createSignal(false),
       stripWidthPx: createSignal(0), tabMinWidth: TabMinWidthPx,
       tabGap: TabGapPx, tabControlsWidth: TabStripButtonsPx,
-      activeTabExtra: ActiveTabExtraPx)
+      activeTabExtra: ActiveTabExtraPx, loaded: createSignal(false))
+    let target = vm
+    proc asked(): Option[AgentHarborDataSource] =
+      if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
+    # The initiatives first, as the strip always asked: their titles name
+    # the groups the listing's sessions fall in.
+    vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
+      asked,
+      proc(source: AgentHarborDataSource; done: InitiativesCallback) =
+        source.loadInitiatives(done),
+      proc(source: AgentHarborDataSource; initiatives: seq[Initiative]) =
+        target.initiativeTitles.clear()
+        target.initiativeOrder.setLen 0
+        target.initiativeProgress.clear()
+        for initiative in initiatives:
+          target.initiativeTitles[initiative.id] = initiative.title
+          target.initiativeOrder.add initiative.id
+          target.initiativeProgress[initiative.id] = initiative.progress
+        target.bump())
+    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
+      asked,
+      proc(source: AgentHarborDataSource; done: FleetCallback) =
+        source.loadFleet(done),
+      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
+        target.nowMs = snapshot.capturedAtMs
+        target.directory.replaceAll(snapshot.sessions)
+        target.loadedCount = target.directory.len
+        target.serverTotal = max(snapshot.total, target.loadedCount)
+        target.keepActiveATab()
+        target.bump())
+    let listing = vm.listing
+    vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
+    vm.error = createMemo(proc(): string = listing.error)
+    vm
 
 proc sourceLabel*(vm: SessionTabStripVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -194,11 +240,8 @@ proc restart*(vm: SessionTabStripVM)
 proc load*(vm: SessionTabStripVM) =
   ## Reads the sessions and the initiatives. The first session becomes active
   ## when none is. Subscribes to the source's frames, resumes, progress
-  ## events and resets first, replacing earlier subscriptions.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
+  ## events and resets first, replacing earlier subscriptions. A load
+  ## while one is out replaces it.
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))
@@ -209,29 +252,11 @@ proc load*(vm: SessionTabStripVM) =
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
-  vm.source.loadInitiatives proc(answer: DataResult[seq[Initiative]]) =
-    if token != target.loadToken or not answer.ok: return
-    target.initiativeTitles.clear()
-    target.initiativeOrder.setLen 0
-    target.initiativeProgress.clear()
-    for initiative in answer.value:
-      target.initiativeTitles[initiative.id] = initiative.title
-      target.initiativeOrder.add initiative.id
-      target.initiativeProgress[initiative.id] = initiative.progress
-    target.bump()
-  vm.source.loadFleet proc(answer: DataResult[FleetSnapshot]) =
-    if token != target.loadToken: return
-    if answer.ok:
-      target.nowMs = answer.value.capturedAtMs
-      target.directory.replaceAll(answer.value.sessions)
-      target.loadedCount = target.directory.len
-      target.serverTotal = max(answer.value.total, target.loadedCount)
-      target.keepActiveATab()
-      target.bump()
-      target.state.val = asReady
-    else:
-      target.error.val = answer.error
-      target.state.val = asError
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.plans.refresh(pending = true)
+    vm.listing.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool =
   ## A fleet frame from the source: a lifecycle frame (a session appears as
