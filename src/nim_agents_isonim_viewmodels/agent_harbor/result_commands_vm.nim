@@ -29,11 +29,22 @@
 ##
 ## **Answers** are applied only to the query they answer: a provider's rows
 ## for an older text, or any answer after `dispose`, change nothing.
+##
+## **Discovery** is an async value (`source_loads.nim`): `discoveryState` is
+## derived from it, `refreshCommands` asks again (a refresh's answer replaces
+## one still out), and an answer after `dispose` writes nothing. The
+## commands listed are folded from its answers (a failure lists none), as
+## before the port, in every order of answers, failures and refreshes. The
+## queries are not async values: nim-agents' `ResultSearch` holds the newest
+## query, every provider's state and rows as they come in parts, and drops
+## the answers of an older query by its generation, for every front-end
+## alike; the viewmodel only passes each provider's answers to it.
 
 import std/strutils
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import ./result_sources
+import ./source_loads
 
 export result_sources, viewmodel, signals, computation
 
@@ -64,10 +75,17 @@ type
     input: string
     query: ResultQuery
     search: ResultSearch
+    discovery: AsyncValue[seq[InputCommand]]
+      ## Agent Harbor's discovery for `surface`, asked at once and again by
+      ## `refreshCommands`.
     discovered: seq[InputCommand]
-    discovery: DiscoveryState
-    discoveryError: string
-    discoveryToken: int
+      ## The commands listed, folded by the discovery's hooks: its last
+      ## answer, kept while it is asked again; none before the first answer
+      ## and from a failure until the next answer. Not the value's `val`,
+      ## which keeps the last answer through a failure, so that a refresh
+      ## after a failure (`pending`, as after an answer) would show the
+      ## commands the failure withdrew; no accessor of the value tells the
+      ## two refreshes apart.
     openedRow: string
     openedTarget: OpenTarget
     openedText: string
@@ -103,7 +121,14 @@ const
 proc bump(vm: ResultCommandsVM) =
   vm.revision.val = vm.revision.val + 1
 
-proc refreshCommands*(vm: ResultCommandsVM)
+proc showDiscovered(vm: ResultCommandsVM; commands: seq[InputCommand]) =
+  ## The discovery settled with `commands` (none for a failure), in the
+  ## batch that shows its status: they are the commands listed, and a query
+  ## typed before it settled is read again.
+  vm.discovered = commands
+  if vm.input.len > 0:
+    vm.query = classifyResultQuery(vm.input, commands)
+  vm.bump()
 
 proc newResultCommandsVM*(providers: openArray[SearchProvider];
                           commands: InputCommandSource;
@@ -112,14 +137,24 @@ proc newResultCommandsVM*(providers: openArray[SearchProvider];
   ## Agent Harbor's `commands`, whose discovery is asked for `surface` at
   ## once.
   let list = @providers
-  let vm = withViewModel proc(dispose: proc()): ResultCommandsVM =
+  withViewModel proc(dispose: proc()): ResultCommandsVM =
     let vm = ResultCommandsVM(providers: list, commands: commands, surface: surface,
-      discovery: dsLoading, revision: createSignal(0), selected: createSignal(0),
+      revision: createSignal(0), selected: createSignal(0),
       alone: createSignal(""), htmlEnabled: createSignal(true),
       maxSheetWidth: 640, sheetInset: 8, narrowBelow: 480)
+    let target = vm
+    # One question, asked at once; `refreshCommands` asks it again. The
+    # surface is read when the source is called, so a host that changes it
+    # before a refresh is asked for the new one.
+    vm.discovery = createSourceLoad[bool, seq[InputCommand]](
+      proc(): Option[bool] = some(true),
+      proc(asked: bool; done: proc(answer: DataResult[seq[InputCommand]]) {.closure.}) =
+        target.commands.discover(target.surface, done),
+      proc(asked: bool; commands: seq[InputCommand]) =
+        target.showDiscovered(commands),
+      onFailed = proc(asked: bool; error: string) =
+        target.showDiscovered(@[]))
     vm
-  vm.refreshCommands()
-  vm
 
 # ---------------------------------------------------------------------------
 # Reading
@@ -139,8 +174,17 @@ proc kind*(vm: ResultCommandsVM): QueryKind =
   vm.query.kind
 
 proc discoveryState*(vm: ResultCommandsVM): DiscoveryState =
+  ## Tracked: `dsLoading` while the discovery is out (a refresh too),
+  ## `dsReady`, `dsFailed` with `discoveryError`.
   discard vm.revision.val
-  vm.discovery
+  case vm.discovery.status
+  of AsyncStatus.ready: dsReady
+  of AsyncStatus.failed: dsFailed
+  of AsyncStatus.idle, AsyncStatus.loading, AsyncStatus.pending: dsLoading
+
+proc discoveryError(vm: ResultCommandsVM): string =
+  ## Tracked: why the discovery failed ("" unless it did).
+  vm.discovery.error
 
 proc commandList*(vm: ResultCommandsVM): seq[InputCommand] =
   discard vm.revision.val
@@ -172,7 +216,7 @@ proc rawGroups(vm: ResultCommandsVM): seq[ProviderGroup] =
   case vm.query.kind
   of qkSearch, qkAhRun: vm.search.groups
   of qkAhList:
-    if vm.discovery != dsReady: @[]
+    if vm.discoveryState != dsReady: @[]
     else:
       var rows: seq[ResultRow]
       for c in commandsMatching(vm.discovered, vm.query.typed):
@@ -243,7 +287,7 @@ proc notice*(vm: ResultCommandsVM): Notice =
              term: "\xE2\x80\x9C" & vm.search.text & "\xE2\x80\x9D")
     else: Notice()
   of qkAhList, qkAhRun:
-    case vm.discovery
+    case vm.discoveryState
     of dsFailed:
       Notice(text: "Agent Harbor is not reachable: " & vm.discoveryError, role: "error")
     of dsLoading: Notice()
@@ -253,7 +297,7 @@ proc notice*(vm: ResultCommandsVM): Notice =
                hint: "/ah lists them", term: vm.query.typed)
       else: Notice()
   of qkAhUnknown:
-    if vm.discovery == dsFailed:
+    if vm.discoveryState == dsFailed:
       Notice(text: "Agent Harbor is not reachable: " & vm.discoveryError, role: "error")
     else:
       Notice(text: "No Agent Harbor command named " & vm.query.typed, role: "caption",
@@ -347,7 +391,7 @@ proc headerText*(vm: ResultCommandsVM): string =
     $n & (if n == 1: " result" else: " results") & " from " & answeredBy & failedPart &
       Dot & "Enter opens" & textOnly
   of qkAhList:
-    case vm.discovery
+    case vm.discoveryState
     of dsLoading: "Asking Agent Harbor for its commands" & Ellipsis
     of dsFailed: "Agent Harbor commands"
     of dsReady: "Agent Harbor commands" & Dot & "Enter chooses one"
@@ -382,25 +426,10 @@ proc isNarrow*(vm: ResultCommandsVM; window: int): bool = window < vm.narrowBelo
 
 proc refreshCommands*(vm: ResultCommandsVM) =
   ## Asks Agent Harbor's discovery again (an extension enabled or disabled,
-  ## Agent Harbor reachable again).
-  inc vm.discoveryToken
-  let token = vm.discoveryToken
-  vm.discovery = dsLoading
-  let target = vm
-  vm.commands.discover(vm.surface, proc(answer: DataResult[seq[InputCommand]]) =
-    if target.isDisposed or token != target.discoveryToken: return
-    if answer.ok:
-      target.discovered = answer.value
-      target.discovery = dsReady
-      target.discoveryError = ""
-    else:
-      target.discovered = @[]
-      target.discovery = dsFailed
-      target.discoveryError = answer.error
-    # A query typed before the discovery answered is read again.
-    if target.input.len > 0:
-      target.query = classifyResultQuery(target.input, target.discovered)
-    target.bump())
+  ## Agent Harbor reachable again): `dsLoading` until it answers, the
+  ## commands of the last answer kept meanwhile, none after a failure. Does
+  ## nothing after `dispose`.
+  vm.discovery.refresh(pending = true)
 
 proc sinkFor(vm: ResultCommandsVM; generation: int; provider: string): ResultSink =
   ## Where the answer of `provider` to the query of `generation` goes. A

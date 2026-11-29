@@ -8,17 +8,20 @@
 ## their text form, opening each kind of row, completions, the launcher's
 ## abilities, and answers after disposal.
 ##
-## No test doubles beyond the seams' own implementations:
+## Test doubles: the seams' own implementations,
 ## `ScriptedSearchProvider` (rows computed from the text, held until
 ## released where a test needs a provider still searching) and
 ## `ScriptedCommandSource` (a discovery answer in Agent Harbor's documented
 ## shape, rows by command and text) -- what the prototype's stories use,
-## because no live provider or Agent Harbor search is wired. Every
-## expectation is written out by hand. The data is invented (an upload
-## client's retry work).
+## because no live provider or Agent Harbor search is wired -- and one more,
+## `HeldDiscoverySource`: that source with its discovery answers held until
+## the test releases or fails them, the only way to have a discovery still
+## out when it is asked again or the sheet is disposed (the scripted source
+## answers its discovery at once). Every expectation is written out by hand.
+## The data is invented (an upload client's retry work).
 
 import std/[strutils, unittest]
-import isonim/core/owner
+import isonim/core/[owner, batch, computation]
 import nim_agents_isonim_viewmodels
 
 const Discovery = """{"commands": [
@@ -88,6 +91,29 @@ proc fixture(unreachable = ""): ref Fixture =
   let f = result
   result.vm.onOpen = proc(row: ResultRow; target: OpenTarget) =
     f.opened.add (row.id, target)
+
+type
+  HeldDiscoverySource = ref object of ScriptedCommandSource
+    discoveries: seq[(string, DiscoveryCallback)]
+
+method discover(s: HeldDiscoverySource; surface: string; done: DiscoveryCallback) =
+  s.discoveries.add((surface, done))
+
+proc answerDiscovery(s: HeldDiscoverySource; at: int) =
+  ## Answers the discovery at `at` with the commands the source lists now.
+  let (surface, done) = s.discoveries[at]
+  procCall discover(ScriptedCommandSource(s), surface, done)
+
+proc failDiscovery(s: HeldDiscoverySource; at: int; reason: string) =
+  s.discoveries[at][1](failure[seq[InputCommand]](reason))
+
+proc heldFixture(): (ResultCommandsVM, HeldDiscoverySource) =
+  let d = parseDiscovery(Discovery, [("runbook-index", "Runbook index")])
+  doAssert d.ok
+  let harbor = HeldDiscoverySource(label: "held Agent Harbor commands",
+                                   commands: d.commands, rowsFor: commandRows)
+  (newResultCommandsVM([SearchProvider(newScriptedSearchProvider("files", "Files", fileRows))],
+                       harbor), harbor)
 
 proc ids(g: ShownGroup): seq[string] =
   for r in g.rows: result.add r.id
@@ -392,3 +418,238 @@ suite "the launcher's abilities (OMNI-AREQ5)":
     let f = fixture(unreachable = "connection refused")
     let missing = unroutedAbilities(LauncherAbilities, f.vm.commandList)
     check missing == @["run an input command by its name", "run an input command by its alias"]
+
+suite "the discovery with answers still out":
+  # The discovery asks one question (the surface's commands), asked again
+  # by `refreshCommands`, which replaces the call still out at once, so
+  # there is no question that moves away and back. The queries keep
+  # nim-agents' `ResultSearch` generation: an older query's late rows and
+  # rows after the disposal are covered in the suites above.
+
+  test "a refresh shows its wait to a reader that tracks the sheet":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      check vm.discoveryState == dsLoading
+      harbor.answerDiscovery(0)
+      vm.setInput("/ah")
+      let state = createMemo(proc(): DiscoveryState = vm.discoveryState)
+      let header = createMemo(proc(): string = vm.headerText)
+      check state.val == dsReady
+      check header.val == "Agent Harbor commands \xC2\xB7 Enter chooses one"
+      vm.refreshCommands()
+      check state.val == dsLoading
+      check header.val == "Asking Agent Harbor for its commands\xE2\x80\xA6"
+      check vm.commandList.len == 3      # the commands listed before, kept
+      harbor.answerDiscovery(1)
+      check state.val == dsReady
+      check header.val == "Agent Harbor commands \xC2\xB7 Enter chooses one"
+      vm.dispose()
+      disposeRoot()
+
+  test "a refresh's answer replaces an older one still out, inside a batch too":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      vm.setInput("/ah")
+      vm.refreshCommands()
+      check harbor.discoveries.len == 2
+      let before = vm.revision.val
+      harbor.answerDiscovery(0)          # the first discovery's late answer
+      check vm.discoveryState == dsLoading
+      check vm.revision.val == before
+      batch proc() =
+        vm.refreshCommands()
+        harbor.answerDiscovery(1)        # replaced in this batch
+      check harbor.discoveries.len == 3
+      check vm.discoveryState == dsLoading
+      check vm.revision.val == before
+      harbor.disableExtension("runbook-index")
+      harbor.answerDiscovery(2)
+      check vm.discoveryState == dsReady
+      check vm.groups[0].ids == @["search", "search-chats"]
+      vm.dispose()
+      disposeRoot()
+
+  test "a refresh inside a batch, with a source that answers while it is called":
+    let f = fixture()
+    f.vm.setInput("/ahrb retry")
+    check f.vm.kind == qkAhRun
+    batch proc() =
+      f.harbor.disableExtension("runbook-index")
+      f.vm.refreshCommands()
+    check f.vm.discoveryState == dsReady
+    check f.vm.kind == qkAhUnknown       # the open query is read again
+    check f.vm.commandList.len == 2
+
+  test "a failed refresh, then the older answer, writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      vm.setInput("/ah")
+      vm.refreshCommands()
+      harbor.failDiscovery(1, "GET /api/v1/input-commands failed: connection refused")
+      check vm.discoveryState == dsFailed
+      check vm.notice.text ==
+        "Agent Harbor is not reachable: GET /api/v1/input-commands failed: connection refused"
+      harbor.answerDiscovery(0)
+      check vm.discoveryState == dsFailed
+      check vm.commandList.len == 0
+      check vm.groups.len == 0
+      # Asked again, it recovers.
+      vm.refreshCommands()
+      harbor.answerDiscovery(2)
+      check vm.discoveryState == dsReady
+      check vm.commandList.len == 3
+      vm.dispose()
+      disposeRoot()
+
+  test "a discovery answered after the sheet was disposed writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      vm.setInput("/ah")
+      let before = vm.revision.val
+      vm.dispose()
+      harbor.answerDiscovery(0)
+      check vm.revision.val == before
+      check vm.commandList.len == 0
+      disposeRoot()
+
+suite "the commands listed, over every order of answers, failures and refreshes":
+  # The commands listed are those of the discovery's last answer, kept
+  # while it is asked again, and none from a failure until the next answer:
+  # the async value keeps its last answer through a failure, and a refresh
+  # after one reads `pending` as one after an answer does, so a sheet that
+  # listed the value's answer would bring back the commands the failure
+  # withdrew while the refresh is out.
+
+  test "a refresh after a failed discovery lists no commands until it answers":
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      harbor.answerDiscovery(0)
+      check vm.commandList.len == 3
+      vm.refreshCommands()
+      harbor.failDiscovery(1, "connection refused")
+      check vm.discoveryState == dsFailed
+      check vm.commandList.len == 0
+      vm.refreshCommands()
+      check vm.discoveryState == dsLoading
+      check vm.commandList.len == 0      # the failure listed none
+      vm.setInput("/ahrb retry")
+      check vm.kind != qkAhRun           # no command is known to run
+      harbor.answerDiscovery(2)
+      check vm.discoveryState == dsReady
+      check vm.commandList.len == 3
+      vm.dispose()
+      disposeRoot()
+
+  test "a refresh after the sheet was disposed asks nothing":
+    # Before the port a refresh after the disposal still called the source
+    # (its answer was then dropped); now it does nothing.
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      vm.dispose()
+      vm.refreshCommands()
+      check harbor.discoveries.len == 1
+      disposeRoot()
+
+  type Seen = tuple[commands: int, state: DiscoveryState, typed: QueryKind]
+
+  proc play(steps: string): Seen =
+    ## Plays `steps` on a fresh sheet whose discovery answers are held:
+    ## `a` the newest discovery answers, `f` it fails, `o` the one asked
+    ## before it answers late, `p` that one fails late, `m` the newest
+    ## answers that the source does not know the surface (`missing`), `r`
+    ## `refreshCommands`, `x` the extension is disabled (later answers list
+    ## 2 commands), `d` the sheet is disposed, `[..]` those steps inside one
+    ## batch. Then reads the commands listed, the discovery's state and what
+    ## `/ahrb retry` typed now asks for.
+    var seen: Seen
+    createRoot proc(disposeRoot: proc()) =
+      let (vm, harbor) = heldFixture()
+      proc step(c: char) =
+        case c
+        of 'a': harbor.answerDiscovery(harbor.discoveries.high)
+        of 'f': harbor.failDiscovery(harbor.discoveries.high, "connection refused")
+        of 'o': harbor.answerDiscovery(harbor.discoveries.high - 1)
+        of 'p': harbor.failDiscovery(harbor.discoveries.high - 1, "connection reset")
+        of 'r': vm.refreshCommands()
+        of 'x': harbor.disableExtension("runbook-index")
+        of 'm': harbor.discoveries[^1][1](missingResult[seq[InputCommand]]("no such surface"))
+        of 'd': vm.dispose()
+        else: doAssert false, "unknown step " & c
+      var i = 0
+      while i < steps.len:
+        if steps[i] == '[':
+          let close = steps.find(']', i)
+          let inner = steps[i + 1 ..< close]
+          batch proc() =
+            for c in inner: step(c)
+          i = close + 1
+        else:
+          step(steps[i])
+          inc i
+      seen.commands = vm.commandList.len
+      seen.state = vm.discoveryState
+      vm.setInput("/ahrb retry")
+      seen.typed = vm.kind
+      vm.dispose()
+      disposeRoot()
+    seen
+
+  # Each row written out by hand; every row also holds for the sheet
+  # before the discovery was an async value (its own counter and phase).
+  const Orders: seq[(string, Seen)] = @[
+    ("", (0, dsLoading, qkAhUnknown)),       # the first discovery out
+    ("a", (3, dsReady, qkAhRun)),
+    ("f", (0, dsFailed, qkAhUnknown)),
+    ("r", (0, dsLoading, qkAhUnknown)),      # refreshed before any answer
+    ("ra", (3, dsReady, qkAhRun)),
+    ("ro", (0, dsLoading, qkAhUnknown)),     # the replaced first ask's answer
+    ("ar", (3, dsLoading, qkAhRun)),         # a refresh keeps the answer
+    ("arxa", (2, dsReady, qkAhUnknown)),
+    ("arxo", (3, dsLoading, qkAhRun)),       # the replaced ask's late answer
+    ("arf", (0, dsFailed, qkAhUnknown)),
+    ("fr", (0, dsLoading, qkAhUnknown)),     # a refresh after a failure
+    ("fra", (3, dsReady, qkAhRun)),
+    ("frf", (0, dsFailed, qkAhUnknown)),
+    ("arfr", (0, dsLoading, qkAhUnknown)),   # ... after an answer, then a failure
+    ("arfra", (3, dsReady, qkAhRun)),
+    ("arfro", (0, dsLoading, qkAhUnknown)),  # the failed ask's late answer
+    ("arrxo", (3, dsLoading, qkAhRun)),
+    ("a[r]", (3, dsLoading, qkAhRun)),
+    ("a[xra]", (2, dsReady, qkAhUnknown)),
+    ("a[rf]", (0, dsFailed, qkAhUnknown)),
+    ("f[ra]", (3, dsReady, qkAhRun)),
+    ("[fr]", (0, dsLoading, qkAhUnknown)),
+    ("[ar]", (3, dsLoading, qkAhRun)),
+    ("[arf]", (0, dsFailed, qkAhUnknown)),
+    ("[arfr]", (0, dsLoading, qkAhUnknown)),
+    ("[arfra]", (3, dsReady, qkAhRun)),
+    ("ar[xo]", (3, dsLoading, qkAhRun)),
+    ("arf[r]", (0, dsLoading, qkAhUnknown)),
+    ("m", (0, dsFailed, qkAhUnknown)),       # the source does not know the surface
+    ("arm", (0, dsFailed, qkAhUnknown)),
+    ("armr", (0, dsLoading, qkAhUnknown)),
+    ("ardf", (3, dsLoading, qkAhRun)),       # a failure after the disposal
+    ("arfda", (0, dsFailed, qkAhUnknown)),   # an answer after the disposal
+    # A replaced ask's late answer or failure inside the batch whose refresh
+    # replaced it, and a disposal inside a batch.
+    ("ar[rxo]", (3, dsLoading, qkAhRun)),
+    ("ar[rxoa]", (2, dsReady, qkAhUnknown)),
+    ("ar[rxo]a", (2, dsReady, qkAhUnknown)),
+    ("ar[rp]", (3, dsLoading, qkAhRun)),
+    ("ar[rp]a", (3, dsReady, qkAhRun)),
+    ("arrp", (3, dsLoading, qkAhRun)),
+    ("[rxo]", (0, dsLoading, qkAhUnknown)),
+    ("[rp]", (0, dsLoading, qkAhUnknown)),
+    ("[rpa]", (3, dsReady, qkAhRun)),
+    ("rr[or]", (0, dsLoading, qkAhUnknown)),
+    ("r[ar]", (3, dsLoading, qkAhRun)),
+    ("arf[rxo]", (0, dsLoading, qkAhUnknown)),
+    ("arf[rp]a", (3, dsReady, qkAhRun)),
+    ("ar[da]", (3, dsLoading, qkAhRun)),
+    ("ar[rd]p", (3, dsLoading, qkAhRun)),
+    ("[ard]f", (3, dsLoading, qkAhRun)),
+  ]
+
+  for (steps, expected) in Orders:
+    test "steps '" & steps & "'":
+      check play(steps) == expected
