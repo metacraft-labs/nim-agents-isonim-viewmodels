@@ -26,13 +26,19 @@
 ## (`FleetSession.planId`): a session launched for it after the load joins
 ## its row with the frame that introduces it, no reload. `feeds` reports
 ## every subscription.
+##
+## Both loads are async values (`source_loads.nim`): `state` and `error`
+## are derived from the initiatives' load, a reload's answers replace older
+## ones still out, and an answer that comes after the panel was disposed
+## moves nothing.
 
 import std/strutils
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import ./data_source
 import ./progress_feed
 import ./source_feed
+import ./source_loads
 import ./session_items
 
 export data_source, progress_feed, session_items, viewmodel, signals, computation
@@ -66,12 +72,19 @@ type
     nowMs: int64
     policy*: SessionPolicy
     revision*: Signal[int]
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The initiatives' load: `asIdle` before `load`, `asLoading` while it
+      ## is out (a reload too), `asReady`, `asError` with `error`. The
+      ## listing's load has no state of its own: a failure leaves the
+      ## sessions as counts only.
+    error*: Memo[string]
     selectedId*: Signal[string]
     folded: seq[string]
     expanded: seq[string]
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: both loads' questions are asked.
+    listing: AsyncValue[FleetSnapshot]
+    plans: AsyncValue[seq[Initiative]]
     feeds: SourceFeeds
     progressState*: Signal[AsyncState]
       ## The progress feed: `asIdle` before `load`, `asReady` while subscribed,
@@ -84,12 +97,39 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
     let feeds = newSourceFeeds()
     # Disposing the viewmodel's root unsubscribes it from its source.
     onCleanup proc() = feeds.close()
-    InitiativesVM(source: source, policy: policy,
-                  directory: initSessionDirectory(),
-                  revision: createSignal(0), state: createSignal(asIdle),
-                  error: createSignal(""), selectedId: createSignal(""),
-                  feeds: feeds, progressState: feeds.progress.state,
-                  progressError: feeds.progress.error)
+    let vm = InitiativesVM(source: source, policy: policy,
+                           directory: initSessionDirectory(),
+                           revision: createSignal(0),
+                           selectedId: createSignal(""),
+                           loaded: createSignal(false),
+                           feeds: feeds, progressState: feeds.progress.state,
+                           progressError: feeds.progress.error)
+    let target = vm
+    proc asked(): Option[AgentHarborDataSource] =
+      if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
+    # The listing first, as the panel always asked: its sessions give the
+    # initiatives' rows their states.
+    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
+      asked,
+      proc(source: AgentHarborDataSource; done: FleetCallback) =
+        source.loadFleet(done),
+      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
+        target.directory = initSessionDirectory(snapshot.sessions)
+        target.nowMs = snapshot.capturedAtMs
+        target.revision.val = target.revision.val + 1)
+    vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
+      asked,
+      proc(source: AgentHarborDataSource; done: InitiativesCallback) =
+        source.loadInitiatives(done),
+      proc(source: AgentHarborDataSource; initiatives: seq[Initiative]) =
+        # The answer becomes the panel's own copy, which progress events
+        # then move; the next answer replaces it.
+        target.initiatives = initiatives
+        target.revision.val = target.revision.val + 1)
+    let plans = vm.plans
+    vm.state = createMemo(proc(): AsyncState = asyncStateOf(plans.status))
+    vm.error = createMemo(proc(): string = plans.error)
+    vm
 
 proc sourceLabel*(vm: InitiativesVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -134,11 +174,8 @@ proc load*(vm: InitiativesVM) =
   ## Ready once the initiatives answer; the sessions fill in when the listing
   ## answers (a listing failure leaves the sessions as counts only). Subscribes
   ## to the source's progress events first, replacing an earlier subscription,
-  ## so no event falls between the answer and the subscription.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
+  ## so no event falls between the answer and the subscription. A load
+  ## while one is out replaces it.
   let target = vm
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
@@ -149,20 +186,11 @@ proc load*(vm: InitiativesVM) =
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
-  vm.source.loadFleet proc(answer: DataResult[FleetSnapshot]) =
-    if token != target.loadToken or not answer.ok: return
-    target.directory = initSessionDirectory(answer.value.sessions)
-    target.nowMs = answer.value.capturedAtMs
-    target.revision.val = target.revision.val + 1
-  vm.source.loadInitiatives proc(answer: DataResult[seq[Initiative]]) =
-    if token != target.loadToken: return
-    if answer.ok:
-      target.initiatives = answer.value
-      target.revision.val = target.revision.val + 1
-      target.state.val = asReady
-    else:
-      target.error.val = answer.error
-      target.state.val = asError
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.listing.refresh(pending = true)
+    vm.plans.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc progressText*(progress: MilestoneFileProgress): string =
   let s = progress.summary

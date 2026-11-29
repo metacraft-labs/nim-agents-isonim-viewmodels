@@ -27,7 +27,10 @@
 ## load's callback and answers only when the test says, so the test can
 ## answer a load after a newer one was made or after the viewmodel was
 ## disposed, as a slow server would; the pending source never answers and
-## the snapshot source answers at once, so neither can stage it. The
+## the snapshot source answers at once, so neither can stage it.
+## `HeldLoadsSource` is a `HeldPlansSource` that keeps each listing load's
+## callback too, for the Initiatives panel, which loads both; the host-fed
+## source holds a listing until its host answers, but serves no plans. The
 ## sending source is the production `SnapshotDataSource` (`sendProgress`).
 ## The expected progress after each event is written out by hand in the
 ## test (counts, percentages, groups, current milestone), not computed
@@ -981,6 +984,10 @@ type
     ## Keeps every plans load's callback until the test answers it.
     held: seq[InitiativesCallback]
 
+  HeldLoadsSource = ref object of HeldPlansSource
+    ## Keeps every listing load's callback too.
+    heldFleet: seq[FleetCallback]
+
   AnswerThenSendSource = ref object of SnapshotDataSource
     ## A snapshot source that, once it has answered the plans, at once sends
     ## the events queued in `afterAnswer` (each once).
@@ -994,6 +1001,9 @@ method loadInitiatives(source: InitiativesOnlySource; done: InitiativesCallback)
 
 method loadInitiatives(source: HeldPlansSource; done: InitiativesCallback) =
   source.held.add done
+
+method loadFleet(source: HeldLoadsSource; done: FleetCallback) =
+  source.heldFleet.add done
 
 method subscribeProgress(source: LeakySource;
                          callback: ProgressCallback): ProgressSubscription =
@@ -1331,6 +1341,61 @@ suite "progress events through the data-source seam":
       held.held[3](success(moved))
       check panel.revision.val == 1
       check panel.headline == AtLoad.aHeadline
+      disposeRoot()
+
+  test "an initiatives or listing answer for a replaced load or a disposed panel moves nothing":
+    proc listing(ids: varargs[string]): FleetSnapshot =
+      result = FleetSnapshot(capturedAtMs: Now)
+      for i, id in ids:
+        result.sessions.add FleetSession(id: id, planId: "plan-a",
+          status: fsRunning, rawStatus: "running", createdAtMs: Now - 1000 + int64(i))
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let list = newInitiativesVM(held)
+      check list.state.val == asIdle
+      list.load()
+      check list.state.val == asLoading
+      # A reload while the first load is out: the first answers are void.
+      list.load()
+      check held.held.len == 2 and held.heldFleet.len == 2
+      check list.state.val == asLoading
+      var moved = handPlans()
+      moved[0].progress.summary.completedMilestones = 3
+      held.heldFleet[0](success(listing("stale-1", "stale-2")))
+      held.held[0](success(moved))
+      check list.state.val == asLoading
+      check list.revision.val == 0
+      check list.rows.len == 0
+      held.heldFleet[1](success(listing("s1")))
+      held.held[1](success(handPlans()))
+      check list.state.val == asReady and list.error.val == ""
+      check list.revision.val == 2
+      check list.rowOf("plan-a").progressText == AtLoad.aRow
+      check list.rowOf("plan-a").sessions.mapIt(it.id) == @["s1"]
+      # A reload shows the wait and keeps the rows shown; its failure
+      # reports the source's reason and keeps them too.
+      list.load()
+      check list.state.val == asLoading and list.error.val == ""
+      check list.rowOf("plan-a").progressText == AtLoad.aRow
+      held.held[2](failure[seq[Initiative]]("server down"))
+      check list.state.val == asError and list.error.val == "server down"
+      check list.rowOf("plan-a").progressText == AtLoad.aRow
+      # A failed listing leaves the sessions as they are; it has no state.
+      held.heldFleet[2](failure[FleetSnapshot]("listing down"))
+      check list.state.val == asError and list.error.val == "server down"
+      check list.rowOf("plan-a").sessions.mapIt(it.id) == @["s1"]
+      # The panel is disposed with both loads out: their answers, when they
+      # come, move nothing.
+      list.load()
+      check list.state.val == asLoading and list.error.val == ""
+      check held.held.len == 4 and held.heldFleet.len == 4
+      let before = list.revision.val
+      list.dispose()
+      held.heldFleet[3](success(listing("late-1", "late-2")))
+      held.held[3](success(moved))
+      check list.revision.val == before
+      check list.rowOf("plan-a").progressText == AtLoad.aRow
+      check list.rowOf("plan-a").sessions.mapIt(it.id) == @["s1"]
       disposeRoot()
 
   test "a subscription handle delivers until it is cancelled or its stream fails":
