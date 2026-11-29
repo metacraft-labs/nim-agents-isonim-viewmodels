@@ -24,7 +24,7 @@
 ## break them and an emptied one does.
 
 import std/[algorithm, json, os, sets, strutils, tables, unittest]
-import isonim/core/[computation, owner, signals]
+import isonim/core/[batch, computation, owner, signals]
 import nim_agents/agent_harbor/session_replay
 import nim_agents_isonim_viewmodels
 
@@ -589,6 +589,30 @@ suite "FleetSnapshotVM":
       source.heldEvents[1](history("session-b", 3))   # B is no longer selected
       check vm.selectedEvents.val.sessionId == "session-a"
       check vm.selectedEvents.val.totalCount == 2
+      vm.dispose()
+      disposeRoot()
+
+  test "a selection moved away and back inside one batch still shows its history":
+    # Inside one batch the selection moves to another session and back,
+    # and the source delivers the first selection's history while the other
+    # one is selected: the session selected when the batch ends is the one
+    # asked, so its history shows (or is asked again), and is not lost.
+    createRoot proc(disposeRoot: proc()) =
+      let source = OutOfOrderSource(label: "out of order")
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.select("session-a")
+      proc history(id: string; total: int): DataResult[SessionEventHistory] =
+        success(SessionEventHistory(sessionId: id, totalCount: total))
+      batch proc() =
+        vm.select("session-b")
+        source.heldEvents[0](history("session-a", 1))
+        vm.select("session-a")
+      if source.heldEvents.len > 1:
+        source.heldEvents[^1](history("session-a", 2))
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.sessionId == "session-a"
+      check vm.selectedEvents.val.totalCount > 0
       vm.dispose()
       disposeRoot()
 

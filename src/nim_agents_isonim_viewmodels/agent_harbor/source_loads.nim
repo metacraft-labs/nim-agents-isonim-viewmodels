@@ -11,11 +11,23 @@
 ##
 ## - the value asks its question when `input` first yields one (`some`),
 ##   and `refresh` asks it again; an answer to a replaced question, or one
-##   that arrives after the viewmodel was disposed, writes nothing;
+##   that arrives after the viewmodel was disposed, writes nothing. Inside
+##   a `batch`, the async value replaces its flight only when the batch
+##   that changed `input` ends, and only if `input` then yields another
+##   question: a selection moved away and back inside one batch keeps its
+##   flight. So until the batch ends a source may still deliver the old
+##   question's answer, and the flight takes it; nothing here can tell at
+##   delivery whether that flight will be kept, so a load whose question
+##   changes inside a batch must not treat such an answer as the new
+##   question's (a chained load drops it, below; a viewmodel derives what
+##   it shows from the value's status, which is right once the batch ends);
 ## - `onDone` is called with each answer of the current question, in the
 ##   same batch as the status turns ready, so the viewmodel folds the answer
 ##   into its own state there and a view never sees the new status with the
-##   old data;
+##   old data. Inside a batch that changes the question it is also called
+##   with the old question's answer when the old flight takes one (above),
+##   so a hook that folds belongs to a load whose question does not change,
+##   or to a chained load;
 ## - its status reads in the viewmodels' usual vocabulary through
 ##   `asyncStateOf`: `asIdle` before the first load, `asLoading` while a load
 ##   is out (also when an earlier answer is still shown), `asReady`,
@@ -33,6 +45,26 @@
 ##   failure carries only its message); `lookupStateOf` reads a missing
 ##   answer as `asError` and `missingReasonOf` gives its reason, while
 ##   `error` stays the reason of a real failure only.
+##
+## - `createChainedLoad` is a load asked once per answer of another load
+##   (its parent): the link spans of a session's messages after each answer
+##   of its history. The parent's answer hook records each answer it shows
+##   as a new `SourceAnswer` (`answerOf`), and the chained load's question
+##   is that answer, which is equal to no other answer. So the chained load
+##   is asked again for every answer of the parent, a reload's answer to
+##   the same question included, even when the reload and its answer come
+##   in one batch (a `batch` around a reload, with a source that answers
+##   while it is called), where the parent's status goes from `ready` back
+##   to `ready` with no change a reader could see. A question keyed on the
+##   parent's status would not be asked again then. An answer of the
+##   chained load for an answer the parent no longer yields is dropped
+##   when it is delivered, inside a batch too: since each answer of the
+##   parent is a new `SourceAnswer`, one the parent no longer yields is
+##   never yielded again, so its flight is superseded for good, whether
+##   or not the batch has ended. The parent's owner withdraws its answer
+##   (yields nil) at once when it loads again, so an answer of the chained
+##   load that comes while the reload is out, or after it failed, writes
+##   nothing either.
 ##
 ## Why a stream of one chunk (`fromCallbacks` and `createAsyncStream`)
 ## rather than `createAsyncFromCallback`: a source that answers while the
@@ -98,6 +130,56 @@ proc createSourceLoad*[S, T](
     proc(acc: var T; chunk: T) = acc = chunk,
     marks = marks, element = element,
     onDone = proc(question: Option[S]; value: T) = onDone(question.get, value))
+
+type
+  SourceAnswer*[S] = ref object
+    ## One answer of a load to `question`, told apart from every other
+    ## answer by identity (`==` of a `ref`), so a load keyed on it
+    ## (`createChainedLoad`) is asked once per answer, two answers to the
+    ## same question included.
+    question*: S
+
+proc answerOf*[S](question: S): SourceAnswer[S] =
+  ## A new answer to `question`, for the parent's answer hook to record.
+  SourceAnswer[S](question: question)
+
+proc createChainedLoad*[S, T](
+    answered: proc(): SourceAnswer[S];
+    load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
+    onDone: proc(question: S; value: T);
+    marks: ReadinessMarks = nil; element = ""): AsyncValue[T] =
+  ## `createSourceLoad` asked once per answer of a parent load (see the
+  ## module documentation): `answered` (tracked) yields the parent's answer
+  ## shown, or nil to ask nothing (the parent has not answered, or a new
+  ## load of it is out); `load` and `onDone` are called with that answer's
+  ## question. Each new answer replaces the chained load in flight, and an
+  ## answer of the chained load for an older answer of the parent writes
+  ## nothing, inside a batch too: it is dropped when it is delivered unless
+  ## `answered` (read again, untracked) still yields the answer it was
+  ## asked for. Yield nil at once when the parent loads again, so an
+  ## answer still out for its previous answer is dropped as well.
+  ##
+  ## Precondition: every answer `answered` yields is a new `SourceAnswer`
+  ## (`answerOf`), never one it yielded before. The delivery check rests on
+  ## it: an answer no longer yielded is then never yielded again, so its
+  ## flight cannot be kept when the batch ends. A question that could come
+  ## back (an id) would break it: inside one batch it could move away and
+  ## back, the async value would keep the flight and start none, and the
+  ## dropped answer would leave the load waiting for good.
+  proc current(): Option[SourceAnswer[S]] =
+    let answer = answered()
+    if answer.isNil: none(SourceAnswer[S]) else: some(answer)
+  createSourceLoad[SourceAnswer[S], T](
+    current,
+    proc(answer: SourceAnswer[S]; done: proc(answer: DataResult[T]) {.closure.}) =
+      load(answer.question, proc(reply: DataResult[T]) =
+        # Asked for an answer of the parent it no longer yields: superseded
+        # (see the precondition above), inside a batch that has not ended
+        # yet too, where the flight is still live.
+        if untrack(current) != some(answer): return
+        done(reply)),
+    proc(answer: SourceAnswer[S]; value: T) = onDone(answer.question, value),
+    marks, element)
 
 proc createSourceLookup*[S, T](
     input: proc(): Option[S];

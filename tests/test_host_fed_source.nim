@@ -770,3 +770,46 @@ suite "a fleet list and its selection, fed by its host":
     check revisions[5] == revisions[4]
     check listed[5] == 48
     check eventStates[5] == asLoading and eventNotes[5].len == 0
+
+suite "a session timeline, fed by its host":
+  test "a timeline's history for a replaced load or a disposed timeline moves nothing":
+    # The host delivers each history when the test says: the answer to a
+    # load the timeline replaced is not folded a second time, and one that
+    # arrives after the timeline was disposed moves nothing.
+    let sessions = SessionsAsked()
+    type Seen = tuple[state: AsyncState, status: string, revision: int]
+    var seenA, seenB: seq[Seen]
+    proc saw(vm: SessionTimelineVM; log: var seq[Seen]) =
+      log.add (vm.state.val, vm.statusLabel, vm.revision.val)
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(sessions))
+      let a = newSessionTimelineVM(source, sessionA)
+      a.load()
+      a.load()
+      let followA = sessions.follows[0].follow
+      a.saw(seenA)                                                # 0
+      discard source.deliver(viaIpc(count(sessionA, followA, 2)))
+      discard source.deliver(viaIpc(sessionFrame(sessionA, followA, 1)))
+      a.saw(seenA)                                                # 1
+      discard source.deliver(viaIpc(sessionFrame(sessionA, followA, 2)))
+      a.saw(seenA)                                                # 2
+      let b = newSessionTimelineVM(source, sessionB)
+      b.load()
+      let followB = sessions.follows[1].follow
+      b.saw(seenB)                                                # 0
+      b.dispose()
+      discard source.deliver(viaIpc(count(sessionB, followB, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionB, followB, 1)))
+      b.saw(seenB)                                                # 1
+      a.dispose()
+      disposeRoot()
+    check sessions.follows.len == 2
+    check seenA[0].state == asLoading and seenA[0].status == "queued"
+    check seenA[1].state == asLoading and seenA[1].revision == seenA[0].revision
+    # The history once: one fold of it, not one per load asked.
+    check seenA[2].state == asReady and seenA[2].status == "running"
+    check seenA[2].revision == seenA[1].revision + 1
+    check seenB[0].state == asLoading and seenB[0].status == "queued"
+    # Disposed: the late history moved nothing.
+    check seenB[1].state == asLoading and seenB[1].status == "queued"
+    check seenB[1].revision == seenB[0].revision

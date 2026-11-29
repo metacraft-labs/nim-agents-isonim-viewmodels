@@ -59,9 +59,29 @@
 ## group, and opens to one line per test. A run still active is followed
 ## through `subscribeTestRun`. A source that serves neither leaves the
 ## timeline as it was.
+##
+## **The loads** are async values (`source_loads.nim`): the history
+## (`createSourceLookup`, so a session the source does not hold is
+## `unresolvable`, not an error), and, asked again after each answer of
+## the history (`createChainedLoad`), the link spans and the test runs.
+## `state`, `error` and `unresolvable` are derived from the history's; a
+## load while one is out replaces it, and withdraws the history's answer
+## until it answers again, so the link-span and test-run loads still out
+## are dropped: an answer of theirs for an earlier answer of the history
+## folds nothing and opens no subscription, inside a `batch` too, and
+## while the reload is out or after it failed (what earlier answers folded
+## stays shown, as a reload always kept it). An answer that comes after
+## the timeline was disposed moves nothing. Keyed on the history's answer, not
+## on its status, the links and runs are asked again however the host
+## groups its calls: a `load` or `restart` inside a `batch`, with a source
+## that answers while it is called, shows `ready` before and after and
+## still asks them. A run's events are a subscription (`SourceFeed`), not
+## a load: they are pushed with no question, each answered at once with
+## what it did; a load closes the previous runs' subscriptions.
 
 import std/[json, sets, strutils]
 import isonim/core/[signals, computation, owner]
+from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/activity_groups
 import nim_agents/agent_harbor/session_replay
@@ -69,6 +89,7 @@ import nim_agents/agent_harbor/trace_links as domain_trace_links
 import nim_agents/agent_harbor/test_runs as domain_test_runs
 import ./data_source
 import ./source_feed
+import ./source_loads
 
 export activity_groups, data_source, viewmodel, signals, computation
 
@@ -135,16 +156,29 @@ type
     session: FleetSession
     folded: int                ## the place in the history of the last event folded
     pending: seq[FleetFrame]   ## frames that came while the history loaded
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: the history is asked.
+    history: AsyncValue[DataResult[SessionEventHistory]]
+    links: AsyncValue[seq[MessageLinkSpans]]
+    runs: AsyncValue[seq[domain_test_runs.TestRunState]]
+      ## The link spans and the test runs, asked after each answer of the
+      ## history.
+    historyAnswer: Signal[SourceAnswer[string]]
+      ## The history's found answer shown (nil before the first, and from
+      ## each `load` until its history is found): the question of the link
+      ## spans and the test runs.
     feeds: SourceFeeds
     expanded: HashSet[string]
     revision*: Signal[int]
       ## Moves whenever the data changes the timeline.
     readerRevision*: Signal[int]
       ## Moves whenever the reader opens or closes a line.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
-    unresolvable*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The history's load: `asIdle` before `load`, `asLoading` while it is
+      ## out (a reload too), `asReady`, `asError` with `error` (the load
+      ## failed) or `unresolvable`.
+    error*: Memo[string]
+    unresolvable*: Memo[string]
       ## Why the session cannot be loaded ("" when it can).
     unseen*: Signal[int]
       ## Items that arrived while the view did not follow the end.
@@ -164,7 +198,12 @@ type
       ## changed.
     linkSpans: seq[MessageLinkSpans]
     testRuns: seq[domain_test_runs.TestRunState]
-    runFeeds: seq[Subscription[TestRunUpdate]]
+    runFeeds: seq[SourceFeed[TestRunUpdate]]
+      ## One per run still active, opened when the runs answer.
+
+proc bump(vm: SessionTimelineVM)
+proc foldHistory(vm: SessionTimelineVM; history: SessionEventHistory)
+proc foldRuns(vm: SessionTimelineVM; runs: seq[domain_test_runs.TestRunState])
 
 proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
                            policies = agentHarborPolicies();
@@ -178,7 +217,7 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
     onCleanup proc() =
       feeds.close()
       if not created.isNil:
-        for s in created.runFeeds: s.cancel()
+        for feed in created.runFeeds: feed.close()
     created = SessionTimelineVM(source: source, sessionId: sessionId,
                       policies: policies, serverOrigin: serverOrigin,
                       fold: initTimelineFold(policies),
@@ -186,11 +225,45 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
                                             status: fsQueued),
                       feeds: feeds, expanded: initHashSet[string](),
                       revision: createSignal(0), readerRevision: createSignal(0),
-                      state: createSignal(asIdle), error: createSignal(""),
-                      unresolvable: createSignal(""), unseen: createSignal(0),
+                      loaded: createSignal(false), unseen: createSignal(0),
+                      historyAnswer: createSignal(SourceAnswer[string](nil)),
                       focus: createSignal(""), follow: createSignal(true),
                       readingAt: createSignal(""), filter: createSignal(""),
                       connection: createSignal(""))
+    let target = created
+    created.history = createSourceLookup[string, SessionEventHistory](
+      proc(): Option[string] =
+        if target.loaded.val: some(target.sessionId) else: none(string),
+      proc(id: string; done: EventsCallback) =
+        target.source.loadSessionEvents(id, done),
+      proc(id: string; history: SessionEventHistory) =
+        target.foldHistory(history)
+        target.historyAnswer.val = answerOf(id))
+    let history = created.history
+    created.state = createMemo(proc(): AsyncState = lookupStateOf(history))
+    created.error = createMemo(proc(): string = history.error)
+    created.unresolvable = createMemo(proc(): string = missingReasonOf(history))
+    let historyAnswer = created.historyAnswer
+    proc shown(): SourceAnswer[string] =
+      # After the history, as before: asked again for each of its answers.
+      # `load` withdraws the answer at once (a signal write, not deferred
+      # to the end of a batch), so an answer still out for the previous one
+      # is dropped when it is delivered (`source_loads.nim`).
+      historyAnswer.val
+    created.links = createChainedLoad[string, seq[MessageLinkSpans]](
+      shown,
+      proc(id: string; done: LinkSpansCallback) =
+        target.source.loadLinkSpans(id, done),
+      proc(id: string; spans: seq[MessageLinkSpans]) =
+        if spans.len == 0: return
+        target.linkSpans = spans
+        target.bump())
+    created.runs = createChainedLoad[string, seq[domain_test_runs.TestRunState]](
+      shown,
+      proc(id: string; done: SessionTestRunsCallback) =
+        target.source.loadSessionTestRuns(id, done),
+      proc(id: string; runs: seq[domain_test_runs.TestRunState]) =
+        target.foldRuns(runs))
     created
 
 proc sourceLabel*(vm: SessionTimelineVM): string =
@@ -290,49 +363,62 @@ proc foldTestRun(vm: SessionTimelineVM; state: domain_test_runs.TestRunState): b
   vm.fold.applyTestRun(state.id, state.startedMs, summaryLine(state), item,
                        testRunBody(state)).changed
 
-proc followRun(vm: SessionTimelineVM; id: string; token: int) =
+proc followRun(vm: SessionTimelineVM; id: string) =
+  ## Follows one run still active; its subscription is closed by the next
+  ## load, a restart or disposal (`SourceFeed`: an event a source delivers
+  ## after that moves nothing).
   let target = vm
-  vm.runFeeds.add vm.source.subscribeTestRun(id,
-    proc(update: DataResult[TestRunUpdate]): ProgressDelivery =
-      if token != target.loadToken or not update.ok or update.value.kind != truEvent:
-        return pdUnchanged
+  let feed = newSourceFeed[TestRunUpdate]()
+  vm.runFeeds.add feed
+  feed.open(
+    proc(callback: FeedCallback[TestRunUpdate]): Subscription[TestRunUpdate] =
+      target.source.subscribeTestRun(id, callback),
+    proc(update: TestRunUpdate): bool =
+      if update.kind != truEvent: return false
       for run in target.testRuns.mitems:
         if run.id == id:
-          var event = update.value.event
+          var event = update.event
           if event.testRunId.len == 0: event.testRunId = id
           if run.applyTestRunEvent(event) and target.foldTestRun(run):
             target.bump()
-            return pdApplied
-      pdUnchanged)
+            return true
+      false)
 
-proc loadLinksAndRuns(vm: SessionTimelineVM; token: int) =
-  ## After the history: the file links of the messages and the session's
-  ## test runs. A source that serves neither changes nothing.
-  let target = vm
-  vm.source.loadLinkSpans(vm.sessionId, proc(answer: DataResult[seq[MessageLinkSpans]]) =
-    if token != target.loadToken or not answer.ok or answer.value.len == 0: return
-    target.linkSpans = answer.value
-    target.bump())
-  vm.source.loadSessionTestRuns(vm.sessionId,
-    proc(answer: DataResult[seq[domain_test_runs.TestRunState]]) =
-      if token != target.loadToken or not answer.ok or answer.value.len == 0: return
-      target.testRuns = answer.value
-      var changed = false
-      for run in target.testRuns:
-        if target.foldTestRun(run): changed = true
-        if run.isActive: target.followRun(run.id, token)
-      if changed: target.bump())
+proc closeRunFeeds(vm: SessionTimelineVM) =
+  for feed in vm.runFeeds: feed.close()
+  vm.runFeeds = @[]
+
+proc foldRuns(vm: SessionTimelineVM; runs: seq[domain_test_runs.TestRunState]) =
+  ## The session's test runs, after its history: each one's line, and a
+  ## subscription to each one still active. None changes nothing.
+  if runs.len == 0: return
+  vm.testRuns = runs
+  var changed = false
+  for run in vm.testRuns:
+    if vm.foldTestRun(run): changed = true
+    if run.isActive: vm.followRun(run.id)
+  if changed: vm.bump()
+
+proc foldHistory(vm: SessionTimelineVM; history: SessionEventHistory) =
+  ## The history's answer, then the frames that came while it loaded
+  ## (`applyFrame` skips those the history held). Called in the batch that
+  ## makes the history ready, so `state` already reads `asReady`.
+  for event in history.rawEvents:
+    discard vm.foldEvent(event)
+  let pending = vm.pending
+  vm.pending = @[]
+  for frame in pending: discard vm.applyFrame(frame)
+  vm.bump()
 
 proc load*(vm: SessionTimelineVM) =
   ## Subscribes to the source's frames and resets, then loads the session's
-  ## history; `asLoading` until it answers. An answer to an older `load` is
-  ## ignored.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
-  vm.unresolvable.val = ""
+  ## history; `asLoading` until it answers. A load while one is out
+  ## replaces it; the previous runs' subscriptions are closed.
   vm.pending = @[]
+  vm.closeRunFeeds()
+  # The history's answer is withdrawn until this load's answers: the link
+  # spans and the test runs still out for it now fold nothing.
+  vm.historyAnswer.val = nil
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFrame(frame))
@@ -343,22 +429,10 @@ proc load*(vm: SessionTimelineVM) =
     proc(reset: StreamReset): bool =
       target.restart()
       true)
-  vm.source.loadSessionEvents(vm.sessionId,
-    proc(answer: DataResult[SessionEventHistory]) =
-      if token != target.loadToken: return
-      if not answer.ok:
-        if answer.missing: target.unresolvable.val = answer.error
-        else: target.error.val = answer.error
-        target.state.val = asError
-        return
-      for event in answer.value.rawEvents:
-        discard target.foldEvent(event)
-      target.state.val = asReady
-      let pending = target.pending
-      target.pending = @[]
-      for frame in pending: discard target.applyFrame(frame)
-      target.bump()
-      target.loadLinksAndRuns(token))
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.history.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc restart*(vm: SessionTimelineVM) =
   ## Starts over, as after a source's reset: what the data put in is
@@ -370,8 +444,7 @@ proc restart*(vm: SessionTimelineVM) =
   vm.ordinals = @[]
   vm.linkSpans = @[]
   vm.testRuns = @[]
-  for s in vm.runFeeds: s.cancel()
-  vm.runFeeds = @[]
+  vm.closeRunFeeds()
   vm.unseen.val = 0
   vm.bump()
   vm.load()

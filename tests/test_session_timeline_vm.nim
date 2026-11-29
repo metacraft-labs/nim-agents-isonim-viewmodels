@@ -5,15 +5,23 @@
 ## of unseen items, the anchor a host keeps still, the filter, and the
 ## invented timelines its static stories show (`synthetic_timelines.nim`).
 ##
-## No test doubles: the sources are the seam's own -- `TimelineDataSource`
-## (given events, and frames the test sends through it), `PendingDataSource`,
-## `FailingDataSource` and `PlaybackDataSource` over the synthetic
-## `session-run` scenario on IsoNim's `TestClock`. Expected lines are written
-## out by hand from the events each test sends, never computed through the
-## fold.
+## The sources are the seam's own -- `TimelineDataSource` (given events,
+## and frames the test sends through it), `PendingDataSource`,
+## `FailingDataSource`, `PlaybackDataSource` over the synthetic
+## `session-run` scenario on IsoNim's `TestClock`, and `TraceLinkSource`
+## (below) -- with one test double, justified here: `HeldAnswers` serves
+## a `TraceLinkSource`'s session, link spans and test runs, but keeps each
+## load the test asks it to hold until the test answers it. It is a server
+## whose history, link-span or test-run read answers late, after the
+## timeline loaded again, which no source of the seam shows: the scripted
+## sources answer while they are called, `PendingDataSource` never answers
+## the history, and `HostFedDataSource` serves no link spans or test runs.
+## Each held answer is the inner source's own answer, so only its timing is
+## invented. Expected lines are written out by hand from the events each
+## test sends, never computed through the fold.
 
 import std/[json, sequtils, sets, strutils, unittest]
-import isonim/core/[owner, signals, clock]
+import isonim/core/[owner, signals, clock, batch]
 import nim_agents_isonim_viewmodels
 import nim_agents/agent_harbor/trace_links
 
@@ -701,3 +709,289 @@ suite "the session's test runs":
       # Disposed: an event no longer reaches it.
       check source.sendEvent(diagnosticEvent("run-9", LinuxX86, "info", "late")) == newSeq[ProgressDelivery]()
       disposeRoot()
+
+  test "a reload or a restart follows a run still active through one subscription":
+    # Each load closes the subscriptions the previous one opened, so a run
+    # is followed once, however often the timeline loaded; a load inside a
+    # batch (as a host may group its writes) follows it again too.
+    createRoot proc(disposeRoot: proc()) =
+      let source = traceLinkFixture("summary")
+      var run = newTestRunState("run-9", @[LinuxX86], @["reprobuild"], relayTests()[0 .. 1])
+      run.startedMs = 8_000
+      run.foldEvents([runStartedEvent("run-9", LinuxX86, "reprobuild", "pytest")])
+      source.runs.add run
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      vm.load()
+      proc lineOf(vm: SessionTimelineVM): TimelineLine =
+        for line in vm.lines:
+          if line.id == "test-run:run-9": return line
+      check vm.lineOf.text == "Running 2 tests on 1 platform"
+      check source.sendEvent(testFinishedEvent("run-9", LinuxX86, relayTests()[0].id, "passed", 9)) ==
+        @[pdApplied]
+      check vm.lineOf.text == "Running 2 tests on 1 platform: 1 passed"
+      vm.restart()
+      check source.sendEvent(testFinishedEvent("run-9", LinuxX86, relayTests()[1].id, "failed", 9)) ==
+        @[pdApplied]
+      check vm.lineOf.text == "Running 2 tests on 1 platform: 1 passed, 1 failed"
+      batch proc() = vm.load()
+      check source.sendEvent(runFinishedEvent("run-9", LinuxX86)) == @[pdApplied]
+      check vm.lineOf.text == "Ran 2 tests on 1 platform: 1 passed, 1 failed"
+      check vm.lineOf.state == tisFailed
+      vm.dispose()
+      disposeRoot()
+
+  test "a restart inside a batch loads the link spans and the test runs again":
+    # A restart drops what the data put in, links and runs included; the
+    # history's answer asks for both again, however the host grouped the
+    # call, and the run still active is followed again, once.
+    createRoot proc(disposeRoot: proc()) =
+      let source = traceLinkFixture("file-links")
+      var run = newTestRunState("run-9", @[LinuxX86], @["reprobuild"], relayTests()[0 .. 1])
+      run.startedMs = 8_000
+      run.foldEvents([runStartedEvent("run-9", LinuxX86, "reprobuild", "pytest")])
+      source.runs.add run
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      proc lineOf(vm: SessionTimelineVM): TimelineLine =
+        for line in vm.lines:
+          if line.id == "test-run:run-9": return line
+      let kinds = vm.agentLine.linkKinds
+      check "file" in kinds
+      check vm.lineOf.text == "Running 2 tests on 1 platform"
+      batch proc() = vm.restart()
+      check vm.state.val == asReady
+      check vm.agentLine.linkKinds == kinds
+      check vm.lineOf.text == "Running 2 tests on 1 platform"
+      check source.sendEvent(testFinishedEvent("run-9", LinuxX86, relayTests()[0].id, "passed", 9)) ==
+        @[pdApplied]
+      check vm.lineOf.text == "Running 2 tests on 1 platform: 1 passed"
+      # Twice in one batch: still one subscription (the source kept the
+      # passed test, so the reloaded run shows it).
+      batch proc() =
+        vm.restart()
+        vm.restart()
+      check vm.agentLine.linkKinds == kinds
+      check vm.lineOf.text == "Running 2 tests on 1 platform: 1 passed"
+      check source.sendEvent(runFinishedEvent("run-9", LinuxX86)) == @[pdApplied]
+      check vm.lineOf.text == "Ran 2 tests on 1 platform: 1 passed"
+      vm.dispose()
+      disposeRoot()
+
+# ---------------------------------------------------------------------------
+# A reload and the answers still out for the previous one
+# ---------------------------------------------------------------------------
+
+type HeldAnswers = ref object of AgentHarborDataSource
+  ## A `TraceLinkSource` whose history, link-span and test-run loads are
+  ## held while their flag is set (see the module documentation).
+  inner: TraceLinkSource
+  holdHistory, holdLinks, holdRuns: bool
+  histories: seq[EventsCallback]
+  linkLoads: seq[LinkSpansCallback]
+  runLoads: seq[SessionTestRunsCallback]
+
+method loadSessionEvents(source: HeldAnswers; sessionId: string; done: EventsCallback) =
+  if source.holdHistory: source.histories.add done
+  else: source.inner.loadSessionEvents(sessionId, done)
+
+method loadLinkSpans(source: HeldAnswers; sessionId: string; done: LinkSpansCallback) =
+  if source.holdLinks: source.linkLoads.add done
+  else: source.inner.loadLinkSpans(sessionId, done)
+
+method loadSessionTestRuns(source: HeldAnswers; sessionId: string;
+                           done: SessionTestRunsCallback) =
+  if source.holdRuns: source.runLoads.add done
+  else: source.inner.loadSessionTestRuns(sessionId, done)
+
+method subscribeTestRun(source: HeldAnswers; id: string;
+                        callback: FeedCallback[TestRunUpdate]): Subscription[TestRunUpdate] =
+  source.inner.subscribeTestRun(id, callback)
+
+proc heldAnswers(holdLinks, holdRuns: bool): HeldAnswers =
+  ## The `file-links` story, with the run `run-9` still active.
+  let inner = traceLinkFixture("file-links")
+  var run = newTestRunState("run-9", @[LinuxX86], @["reprobuild"], relayTests()[0 .. 1])
+  run.startedMs = 8_000
+  run.foldEvents([runStartedEvent("run-9", LinuxX86, "reprobuild", "pytest")])
+  inner.runs.add run
+  HeldAnswers(inner: inner, label: "held answers", holdLinks: holdLinks,
+              holdRuns: holdRuns)
+
+proc answerLinks(source: HeldAnswers; i: int) =
+  ## The inner source's answer to the `i`th link-span load held.
+  source.inner.loadLinkSpans(TestRunsSessionId, source.linkLoads[i])
+
+proc answerRuns(source: HeldAnswers; i: int) =
+  source.inner.loadSessionTestRuns(TestRunsSessionId, source.runLoads[i])
+
+proc runLine(vm: SessionTimelineVM): TimelineLine =
+  for line in vm.lines:
+    if line.id == "test-run:run-9": return line
+
+proc hasFileLinks(vm: SessionTimelineVM): bool =
+  "file" in vm.agentLine.linkKinds
+
+proc followers(source: HeldAnswers; test = 0): seq[ProgressDelivery] =
+  ## What each subscription to `run-9` did with the `test`th test passing.
+  ## The source keeps the event, so a later load of the runs shows it.
+  source.inner.sendEvent(testFinishedEvent("run-9", LinuxX86, relayTests()[test].id, "passed", 9))
+
+suite "a reload and the answers still out":
+  test "an older test-runs answer delivered in the batch of a reload is not folded":
+    # The history answers while it is asked, so the reload is answered
+    # inside the batch; the runs answer of the first load, delivered there
+    # too, is for an answer the history no longer shows.
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldAnswers(holdLinks = false, holdRuns = true)
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      check source.runLoads.len == 1
+      batch proc() =
+        vm.load()
+        source.answerRuns(0)
+      check vm.state.val == asReady
+      check source.runLoads.len == 2
+      check vm.runLine.id.len == 0
+      check source.followers == newSeq[ProgressDelivery]()
+      source.answerRuns(1)
+      check vm.runLine.text == "Running 2 tests on 1 platform: 1 passed"
+      # One subscription: the run is followed once.
+      check source.followers(1) == @[pdApplied]
+      vm.dispose()
+      disposeRoot()
+
+  test "an older link-spans answer delivered in the batch of a reload writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldAnswers(holdLinks = true, holdRuns = false)
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      check source.linkLoads.len == 1
+      check not vm.hasFileLinks
+      batch proc() =
+        vm.load()
+        source.answerLinks(0)
+      check vm.state.val == asReady
+      check source.linkLoads.len == 2
+      check not vm.hasFileLinks
+      source.answerLinks(1)
+      check vm.hasFileLinks
+      vm.dispose()
+      disposeRoot()
+
+  test "a reload still loading drops the link spans and test runs still out":
+    # The reload's history is held: while it loads, the answers of the
+    # first load's link spans and runs fold nothing and open no
+    # subscription, whether they come in the batch of the reload or after
+    # it; the reload's own answers fold once it answers.
+    for inBatch in [true, false]:
+      createRoot proc(disposeRoot: proc()) =
+        let source = heldAnswers(holdLinks = true, holdRuns = true)
+        let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+        vm.load()
+        check vm.state.val == asReady
+        source.holdHistory = true
+        if inBatch:
+          batch proc() =
+            vm.load()
+            source.answerRuns(0)
+            source.answerLinks(0)
+        else:
+          vm.load()
+          source.answerRuns(0)
+          source.answerLinks(0)
+        check vm.state.val == asLoading
+        check vm.runLine.id.len == 0
+        check not vm.hasFileLinks
+        check source.followers == newSeq[ProgressDelivery]()
+        check source.histories.len == 1
+        source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+        check vm.state.val == asReady
+        check source.runLoads.len == 2 and source.linkLoads.len == 2
+        source.answerRuns(1)
+        source.answerLinks(1)
+        check vm.runLine.text == "Running 2 tests on 1 platform: 1 passed"
+        check vm.hasFileLinks
+        check source.followers(1) == @[pdApplied]
+        vm.dispose()
+        disposeRoot()
+
+  test "a failed or missing reload leaves no link spans or test runs from the loads still out":
+    for missing in [false, true]:
+      for inBatch in [true, false]:
+        createRoot proc(disposeRoot: proc()) =
+          let source = heldAnswers(holdLinks = true, holdRuns = true)
+          let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+          vm.load()
+          source.holdHistory = true
+          if inBatch:
+            batch proc() =
+              vm.load()
+              source.answerRuns(0)
+              source.answerLinks(0)
+          else:
+            vm.load()
+          let answer =
+            if missing: missingResult[SessionEventHistory]("gone")
+            else: failure[SessionEventHistory]("the server is down")
+          source.histories[0](answer)
+          if not inBatch:
+            # After the failure, the first load's answers arrive.
+            source.answerRuns(0)
+            source.answerLinks(0)
+          check vm.state.val == asError
+          if missing: check vm.unresolvable.val == "gone"
+          else: check vm.error.val == "the server is down"
+          check vm.runLine.id.len == 0
+          check not vm.hasFileLinks
+          check source.followers == newSeq[ProgressDelivery]()
+          # Nothing more was asked: the failed history has no answer to
+          # chain on.
+          check source.runLoads.len == 1 and source.linkLoads.len == 1
+          vm.dispose()
+          disposeRoot()
+
+  test "an answer still out when the timeline is disposed writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldAnswers(holdLinks = true, holdRuns = true)
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      let revision = vm.revision.val
+      vm.dispose()
+      source.answerRuns(0)
+      source.answerLinks(0)
+      check vm.revision.val == revision
+      check source.followers == newSeq[ProgressDelivery]()
+      disposeRoot()
+
+  test "a reload inside a batch drops the history still out for the load it replaced":
+    # The same session is asked again (an equal question): the history
+    # still out for the first load, delivered in the batch of the reload,
+    # folds nothing; the reload's own answer folds once.
+    for inBatch in [true, false]:
+      createRoot proc(disposeRoot: proc()) =
+        let source = heldAnswers(holdLinks = false, holdRuns = false)
+        source.holdHistory = true
+        let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+        vm.load()
+        check source.histories.len == 1
+        let revision = vm.revision.val
+        if inBatch:
+          batch proc() =
+            vm.load()
+            source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+        else:
+          vm.load()
+          source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+        check vm.state.val == asLoading
+        check vm.revision.val == revision
+        check source.histories.len == 2
+        check vm.runLine.id.len == 0
+        source.inner.loadSessionEvents(TestRunsSessionId, source.histories[1])
+        check vm.state.val == asReady
+        check vm.revision.val > revision
+        check vm.hasFileLinks
+        check vm.runLine.text == "Running 2 tests on 1 platform"
+        check source.followers == @[pdApplied]
+        vm.dispose()
+        disposeRoot()
