@@ -2,7 +2,8 @@
 ## Agent Harbor server for it (manager decision D92: in a desktop app the
 ## main process follows the server and forwards what it reads to each window
 ## over IPC). The window's source asks the host for the fleet and is handed
-## the host's messages; the session strip reads it as it reads any source.
+## the host's messages; the session strip and the fleet list read it as
+## they read any source.
 ##
 ## No mocks: the host's half here is this test, posting the messages a host
 ## posts (`host_messages.nim`) with the repository's synthetic fleet
@@ -696,3 +697,76 @@ suite "a window's session activity, fed by its host":
     check loaded.answers.len == 1
     check not loaded.answers[0].ok
     check not source.following(sessionA)
+
+suite "a fleet list and its selection, fed by its host":
+  test "a fleet list's answers for a replaced load, a session no longer selected or a disposed list move nothing":
+    # The host answers each load when the test says, as a slow host would:
+    # the listing of a load the list replaced, the history of a session the
+    # reader selected away from, and both answers still out when the list
+    # was disposed are delivered and change nothing.
+    const sessionC = "5e551011-0000-4000-8000-0000000000c3"
+    let asked = Asked()
+    let sessions = SessionsAsked()
+    let firstOnly = block:
+      let node = parseJson(sessionsJson)
+      $(%*{"items": [node["items"][0]]})
+    var states: seq[AsyncState]
+    var listed, revisions: seq[int]
+    var eventStates: seq[AsyncState]
+    var eventIds: seq[string]
+    var eventNotes: seq[seq[string]]
+    proc saw(vm: FleetSnapshotVM) =
+      states.add vm.state.val
+      listed.add vm.counts.listed
+      revisions.add vm.revision.val
+      eventStates.add vm.eventsState.val
+      eventIds.add vm.selectedEvents.val.sessionId
+      eventNotes.add vm.selectedEvents.val.notes
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(asked), sessions = sessionAsker(sessions))
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.load()
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[0].loadId, firstOnly)))
+      vm.saw()                                                    # 0
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[1].loadId)))
+      vm.saw()                                                    # 1
+      vm.select(sessionA)
+      vm.select(sessionB)
+      let followA = sessions.follows[0].follow
+      let followB = sessions.follows[1].follow
+      discard source.deliver(viaIpc(count(sessionA, followA, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionA, followA, 1)))
+      vm.saw()                                                    # 2
+      discard source.deliver(viaIpc(count(sessionB, followB, 2)))
+      discard source.deliver(viaIpc(sessionFrame(sessionB, followB, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionB, followB, 2)))
+      vm.saw()                                                    # 3
+      vm.load()
+      vm.select(sessionC)
+      let followC = sessions.follows[2].follow
+      vm.saw()                                                    # 4
+      vm.dispose()
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[2].loadId, firstOnly)))
+      discard source.deliver(viaIpc(count(sessionC, followC, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionC, followC, 1)))
+      vm.saw()                                                    # 5
+      disposeRoot()
+    check asked.loads.len == 3
+    check sessions.follows.len == 3
+    check states[0] == asLoading and listed[0] == 0 and revisions[0] == 0
+    check states[1] == asReady and listed[1] == 48
+    check eventStates[1] == asIdle and eventIds[1] == ""
+    # A's history came after B was selected: B is still loading, empty.
+    check eventStates[2] == asLoading
+    check eventIds[2] == sessionB and eventNotes[2].len == 0
+    check eventStates[3] == asReady
+    check eventIds[3] == sessionB and eventNotes[3] == @["event 1", "event 2"]
+    # A reload shows the wait and keeps the list; a new selection waits.
+    check states[4] == asLoading and listed[4] == 48
+    check eventStates[4] == asLoading and eventIds[4] == sessionC
+    check eventNotes[4].len == 0
+    # Disposed: neither answer moved it.
+    check revisions[5] == revisions[4]
+    check listed[5] == 48
+    check eventStates[5] == asLoading and eventNotes[5].len == 0
