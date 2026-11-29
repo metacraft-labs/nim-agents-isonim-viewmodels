@@ -17,7 +17,7 @@
 ## hand. The data is invented (an upload client's retry work).
 
 import std/[strutils, tables, unittest]
-import isonim/core/[owner, signals]
+import isonim/core/[batch, owner, signals]
 import nim_agents_isonim_viewmodels
 
 const Dot = " \xC2\xB7 "
@@ -191,6 +191,223 @@ suite "one step":
     check vm.text == "Also retry on a 503"
     check vm.route == rsDecided
     check vm.phase == cpComposing
+    vm.dispose()
+
+suite "the router's answers, in every order":
+  # Each request is one question of the composer's async value; these are
+  # the orders in which requests, answers, failures, batches and disposal
+  # can come. `ScriptedRouter` holds its answers until released.
+  test "edits inside one batch ask the router once, for the last text":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    batch proc() =
+      vm.setText("Also")
+      vm.setText("Also retry on a 503")
+    check router.routed.len == 1
+    check router.routed[0].text == "Also retry on a 503"
+    check vm.route == rsRouting
+    router.release()
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkSession
+    vm.dispose()
+
+  test "a text edited away and back inside one batch asks again, and the first answer is dropped":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")
+    batch proc() =
+      vm.setText("Show the client beside the test")
+      vm.setText("Also retry on a 503")
+    check router.routed.len == 2               # the first request, and the last
+    check router.routed[1].text == "Also retry on a 503"
+    router.releaseOne()                        # the first request's answer
+    check vm.route == rsRouting
+    router.releaseOne()
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkSession
+    vm.dispose()
+
+  test "an older answer delivered inside the batch that asks a newer one writes nothing":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")
+    batch proc() =
+      vm.setText("Show the client beside the test")
+      router.releaseOne()                      # the replaced request's answer
+      check vm.route == rsRouting
+    check vm.route == rsRouting
+    check router.pendingAnswers == 1
+    router.releaseOne()
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkUiAction
+    vm.dispose()
+
+  test "a text edited to nothing drops the answer out":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")
+    vm.setText("   ")
+    router.release()
+    check vm.route == rsNone
+    check router.routed.len == 1
+    check vm.rows[0].mark == rmNone
+    vm.dispose()
+
+  test "a failed route, asked again, shows the new decision":
+    let router = scripted()
+    router.routeFailure = "the routing agent is restarting"
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")
+    check vm.route == rsFailed
+    check vm.headerLine == "Could not route: the routing agent is restarting"
+    router.routeFailure = ""
+    vm.reroute()
+    check router.routed.len == 2
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkSession
+    vm.dispose()
+
+  test "a replaced request's late failure writes nothing, and its retry's answer shows":
+    let router = scripted()
+    router.hold = true
+    router.routeFailure = "the routing agent is restarting"
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")          # held: fails
+    router.routeFailure = ""
+    vm.reroute()                               # held: decides
+    router.releaseOne()                        # the first request's failure
+    check vm.route == rsRouting
+    check vm.headerLine.startsWith("Routing")
+    router.releaseOne()
+    check vm.route == rsDecided
+    vm.dispose()
+
+  test "an edit and Enter inside one batch send once routed":
+    let router = scripted()
+    let vm = composer(router)
+    batch proc() =
+      vm.setText("Also retry on a 503")
+      vm.submit()
+    check router.routed.len == 1
+    check sent().len == 1
+    check sent()[0].startsWith("send-instruction session=sess-upload-retry")
+    check vm.phase == cpSent
+    vm.dispose()
+
+  test "disposed inside a batch with a request out, then answered: nothing moves":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    vm.setText("Show the client beside the test")
+    vm.submit()                                # Enter waits for the decision
+    let revision = vm.revision.val
+    batch proc() =
+      vm.dispose()
+      router.release()
+    router.release()
+    check vm.revision.val == revision
+    check vm.phase == cpSending
+    check router.performed.len == 0
+    check sent().len == 0
+
+suite "review: the router's answers against Enter, edits and choices":
+  # Review cases for the routing value: an Enter between two edits of one
+  # batch, a batch that ends on an empty text, an operator's choice that
+  # sends before the decision, a late failure of a replaced request after
+  # the newer decision is shown, and a decision that comes after Stop.
+  test "review: A, Enter, B inside one batch sends A once, and B, typed while sending, is ignored":
+    let router = scripted()
+    let vm = composer(router)
+    batch proc() =
+      vm.setText("Also retry on a 503")
+      vm.submit()
+      vm.setText("Show the client beside the test")   # ignored while sending
+    check router.routed.len == 1
+    check router.routed[0].text == "Also retry on a 503"
+    check sent().len == 1
+    check sent()[0].startsWith("send-instruction session=sess-upload-retry")
+    check vm.phase == cpSent
+    check vm.draft.sentText == "Also retry on a 503"
+    check router.performed.len == 0
+    vm.dispose()
+
+  test "review: A, Enter, B inside one batch with a held router sends A once released":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    batch proc() =
+      vm.setText("Also retry on a 503")
+      vm.submit()
+      vm.setText("Show the client beside the test")
+    check router.routed.len == 1
+    check router.routed[0].text == "Also retry on a 503"
+    check vm.phase == cpSending
+    check sent().len == 0
+    router.release()
+    check sent().len == 1
+    check sent()[0].startsWith("send-instruction session=sess-upload-retry")
+    check vm.phase == cpSent
+    check router.performed.len == 0
+    vm.dispose()
+
+  test "review: a batch that ends on an empty text shows no decision":
+    let router = scripted()
+    let vm = composer(router)
+    batch proc() =
+      vm.setText("Also retry on a 503")
+      vm.setText("   ")
+    check vm.route == rsNone
+    check vm.marks == @[rmNone, rmNone, rmNone]
+    check not vm.draft.decided
+    vm.dispose()
+
+  test "review: an operator's choice sends at once, and the late decision sends nothing more":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")
+    vm.choose(tkManager)
+    vm.submit()
+    check sent().len == 1
+    check sent()[0].startsWith("instruct-manager session=mgr-reliability")
+    router.release()
+    check vm.route == rsDecided
+    check sent().len == 1
+    check vm.draft.chosen == tkManager
+    vm.dispose()
+
+  test "review: a replaced request's failure after the newer decision is shown writes nothing":
+    let router = scripted()
+    router.hold = true
+    router.routeFailure = "the routing agent is restarting"
+    let vm = composer(router)
+    vm.setText("Also retry on a 503")          # held: fails
+    router.hold = false
+    router.routeFailure = ""
+    vm.setText("Show the client beside the test")
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkUiAction
+    let revision = vm.revision.val
+    router.release()                            # the first request's failure
+    check vm.route == rsDecided
+    check vm.draft.routeError == ""
+    check not vm.headerLine.startsWith("Could not route")
+    check vm.revision.val == revision
+    vm.dispose()
+
+  test "review: a decision that comes after Stop is shown":
+    let router = scripted()
+    router.hold = true
+    let vm = composer(router, running = true)
+    vm.setText("Also retry on a 503")
+    vm.stop()
+    router.release()
+    check vm.route == rsDecided
+    check vm.draft.decision.target == tkSession
     vm.dispose()
 
 suite "where it goes":

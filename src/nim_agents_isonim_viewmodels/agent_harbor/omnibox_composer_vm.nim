@@ -32,7 +32,13 @@
 ##
 ## **Answers** from the router are applied only while the draft is still in
 ## the step they answer: a route answer that arrives after the instruction
-## was edited, or any answer after `dispose`, changes nothing.
+## was edited, or any answer after `dispose`, changes nothing. Each request
+## to the router is one question of an IsoNim async value
+## (`source_loads.createChainedLoad`, a new question per request), which
+## drops the answer to a request a newer one replaced, and every answer
+## once the composer is disposed; the draft keeps the routing step itself
+## (`RouteStatus`). Edits made inside one `batch` ask the router once, when
+## the batch ends, for the text as it is then.
 ##
 ## **Units.** The sheet's width rule takes the renderer's unit (pixels on
 ## the web and GPUI, cells in a terminal): `maxSheetWidth`, `sheetInset` and
@@ -43,6 +49,7 @@ import isonim/core/[signals, computation, owner]
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
 import ./instruction_router
+import ./source_loads
 
 export instruction_router, operator_actions, viewmodel, signals, computation
 
@@ -66,7 +73,13 @@ type
     router: InstructionRouter
     source: AgentHarborDataSource
     draft: ComposerDraft
-    routeToken: int
+    routing: Signal[SourceAnswer[RouteRequest]]
+      ## The request the router was last asked, a new one per request (nil
+      ## before the first). An answer to it that arrives once the draft has
+      ## left the routing step (the text was edited to nothing, or sent)
+      ## is refused by the draft itself (`applyDecision`).
+    routes: AsyncValue[RoutingDecision]
+      ## The router's answer to `routing`.
     revision*: Signal[int]
       ## Moves whenever the draft changes.
     isOpen*: Signal[bool]
@@ -92,6 +105,8 @@ const
                       "Editor selection", "Recording / trace"]
     ## The Agent Activity prompt's "add context" items, in its order.
 
+proc applyRoute(vm: OmniboxComposerVM; answer: DataResult[RoutingDecision])
+
 proc newOmniboxComposerVM*(router: InstructionRouter;
                            source: AgentHarborDataSource;
                            targets: openArray[RouteTarget];
@@ -107,7 +122,21 @@ proc newOmniboxComposerVM*(router: InstructionRouter;
       optionsOpen: createSignal(false), scheduleOpen: createSignal(false),
       addContextOpen: createSignal(false), gaze: createSignal(gsOff),
       stopState: createSignal(ssNone), stopMessage: createSignal(""),
-      planDate: planDate, maxSheetWidth: 640, sheetInset: 8, narrowBelow: 480)
+      planDate: planDate, maxSheetWidth: 640, sheetInset: 8, narrowBelow: 480,
+      routing: createSignal[SourceAnswer[RouteRequest]](nil))
+    let target = vm
+    # Each request is a new `SourceAnswer`, never yielded again, so an
+    # answer to an older request is dropped when it is delivered, inside the
+    # batch that asked a newer one too (`createChainedLoad`'s precondition).
+    vm.routes = createChainedLoad[RouteRequest, RoutingDecision](
+      proc(): SourceAnswer[RouteRequest] = target.routing.val,
+      proc(request: RouteRequest;
+           done: proc(answer: DataResult[RoutingDecision]) {.closure.}) =
+        target.router.route(request, done),
+      proc(request: RouteRequest; decision: RoutingDecision) =
+        target.applyRoute(success(decision)),
+      onFailed = proc(request: RouteRequest; error: string) =
+        target.applyRoute(failure[RoutingDecision](error)))
     vm
 
 proc routerLabel*(vm: OmniboxComposerVM): string =
@@ -267,7 +296,6 @@ proc setText*(vm: OmniboxComposerVM; text: string) =
   let before = vm.draft
   vm.draft.setText(text)
   if vm.draft != before:
-    inc vm.routeToken
     vm.bump()
     vm.startRouting()
 
@@ -393,22 +421,26 @@ proc deliverTo(vm: OmniboxComposerVM; kind: TargetKind) =
       if answer.ok: settle(success(Receipt(notice: answer.value.message)))
       else: settle(failure[Receipt](answer.error)))
 
-proc startRouting(vm: OmniboxComposerVM) =
-  if not vm.draft.beginRouting(): return
-  inc vm.routeToken
-  let token = vm.routeToken
+proc applyRoute(vm: OmniboxComposerVM; answer: DataResult[RoutingDecision]) =
+  ## The router's answer to the request out (`routes` calls it for the
+  ## current request only): the decision or the failure shown, the form
+  ## opened for a launch or an initiative, and the delivery an `Enter`
+  ## waited for started.
+  let changed = if answer.ok: vm.draft.applyDecision(answer.value)
+                else: vm.draft.applyRouteFailure(answer.error)
+  if not changed: return
+  if vm.draft.intentOf != riInstruct:
+    vm.optionsOpen.val = true
+  let send = vm.draft.deliveryReady
   vm.bump()
-  let target = vm
-  vm.router.route(vm.routeRequest, proc(answer: DataResult[RoutingDecision]) =
-    if target.isDisposed or token != target.routeToken: return
-    let changed = if answer.ok: target.draft.applyDecision(answer.value)
-                  else: target.draft.applyRouteFailure(answer.error)
-    if not changed: return
-    if target.draft.intentOf != riInstruct:
-      target.optionsOpen.val = true
-    let send = target.draft.deliveryReady
-    target.bump()
-    if send: target.deliverTo(target.draft.chosen))
+  if send: vm.deliverTo(vm.draft.chosen)
+
+proc startRouting(vm: OmniboxComposerVM) =
+  ## Asks the router for the text as it is: a new request, which replaces
+  ## the one out.
+  if not vm.draft.beginRouting(): return
+  vm.bump()
+  vm.routing.val = answerOf(vm.routeRequest)
 
 proc submit*(vm: OmniboxComposerVM) =
   ## `Enter`: send at once to the destination shown (when the router has
@@ -464,7 +496,6 @@ proc retry*(vm: OmniboxComposerVM) =
 proc recall*(vm: OmniboxComposerVM; index: int) =
   ## A `Recent` instruction back in the field; the router is asked again.
   if vm.draft.recall(index):
-    inc vm.routeToken
     vm.bump()
     vm.startRouting()
 
