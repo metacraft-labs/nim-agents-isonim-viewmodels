@@ -18,14 +18,21 @@
 ##   kept on `restart` where it still exists.
 ##
 ## **Loading.** `load` asks for the record (`loadReviewRecord`) and the
-## diff's file list (`loadChangeDiff`) together, then the hunks of the
-## changed spec and governance files (`loadFileDiff`), which tiers 1 and 2
-## are read from; it is ready when all have answered. A failed record read is the
-## panel's error; a failed diff read leaves the record readable and the Code
-## tab saying `No diff data`. A task with no plan (`TaskReview.hasPlan`
-## false, or a record the source does not hold) shows only Spec Changes,
-## read from the diff, and Code. A file's hunks load when the reader opens
-## it (`loadFile`), each file with its own state.
+## diff's file list (`loadChangeDiff`) together, then, for each answer of
+## the diff, the hunks of the changed spec and governance files
+## (`loadFileDiff`, a fan-out), which tiers 1 and 2 are read from; it is
+## ready when all have answered. Each read is an IsoNim async value over the
+## seam (`source_loads.nim`), so an answer for a replaced load, or one that
+## comes after the panel was disposed, moves nothing, and `state` and
+## `error` are derived from them. A failed record read is the panel's
+## error; a failed diff read leaves the record readable and the Code tab
+## saying `No diff data`. A task with no plan (`TaskReview.hasPlan` false,
+## or a record the source does not hold) shows only Spec Changes, read from
+## the diff, and Code. A file's hunks load when the reader opens it
+## (`loadFile`), each file with its own state (`FileDiffState`): those
+## loads are a cache by path that the reader fills in any order and that
+## outlives the selection, which no one async value's question models, so
+## they stay per-file states, each load asked for the diff's answer shown.
 ##
 ## **Actions.** The reader's (`selectTab`, `selectMilestone`, `toggleCard`,
 ## `toggleDiff`, `setFilter`, `setQuery`, `selectBase`, `selectFile`,
@@ -47,11 +54,13 @@
 ## shortens them alike; widths stay in the hosts.
 
 import std/[sets, strutils]
-import isonim/core/[signals, owner]
+import isonim/core/[signals, owner, computation]
+from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
 import ./data_source
 import ./action_tracker
+import ./source_loads
 
 export data_source, action_tracker, viewmodel, signals
 
@@ -124,12 +133,23 @@ type
     source: AgentHarborDataSource
     tracker: ActionTracker
     scope*: ReviewScope
-    loadToken: int
-      ## The current load of the diff and its files.
-    recordToken: int
-      ## The current read of the record: a load's, or the reread after a
-      ## confirmed write, which leaves the diff's file loads in flight.
-    pending: int
+    loaded: Signal[bool]
+      ## `load` was called: the question of the record and the diff (each
+      ## `load` after the first asks them again).
+    recordLoad: AsyncValue[TaskReview]
+      ## The record: a load's read, or the reread after a confirmed write,
+      ## which leaves the diff's file loads in flight.
+    diffLoad: AsyncValue[DataResult[SessionDiff]]
+      ## The diff's file list; a failed read is an answer here (the panel
+      ## shows the record and `No diff data`), not the panel's failure.
+    diffAnswer: Signal[SourceAnswer[seq[ChangedFile]]]
+      ## The diff's answer shown, with the spec and governance files whose
+      ## hunks are read for it (nil while a load is out or after a failed
+      ## read): the question of `specFileLoad` and of the reader's file
+      ## loads.
+    specFileLoad: AsyncValue[seq[FanOutChunk[ChangedFile]]]
+      ## The hunks of the spec and governance files, read for each answer
+      ## of the diff (tiers 1 and 2 are read from them).
     review: TaskReview
     recordLoaded: bool
     diff: SessionDiff
@@ -143,8 +163,11 @@ type
       ## Moves whenever the data changes the panel.
     readerRevision*: Signal[int]
       ## Moves whenever the reader opens or closes something.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## `asLoading` until the record, the diff and the spec and governance
+      ## files' hunks have answered; `asError` when the record cannot be
+      ## read (derived from the loads).
+    error*: Memo[string]
     activeTab*: Signal[ReviewTab]
     milestone*: Signal[string]
       ## The milestone in scope; "" for all milestones.
@@ -166,16 +189,22 @@ type
       ## Spec Changes, a file's path in Code ("" for none). The reader's,
       ## kept on `restart`; changing the tab clears it.
 
+proc foldRecord(vm: ChangesVM; review: TaskReview)
+proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff])
+proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile])
+proc settleLoad(vm: ChangesVM)
+
 proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
                    tracker: ActionTracker = nil): ChangesVM =
   ## The change of `scope` (a task's plan and a session's diff) over
   ## `source`; nothing loads until `load`.
   withViewModel proc(dispose: proc()): ChangesVM =
-    ChangesVM(source: source, scope: scope,
+    let vm = ChangesVM(source: source, scope: scope,
               tracker: (if tracker.isNil: newActionTracker() else: tracker),
+              loaded: createSignal(false),
+              diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
               revision: createSignal(0), readerRevision: createSignal(0),
-              state: createSignal(asIdle), error: createSignal(""),
               activeTab: createSignal(rtSpecChanges), milestone: createSignal(""),
               filter: createSignal(sfAll), query: createSignal(""),
               base: createSignal(MergeBase), selectedFile: createSignal(""),
@@ -183,6 +212,46 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               revertCard: createSignal(""),
               editorRequest: createSignal(""), editorRequests: createSignal(0),
               focus: createSignal(""))
+    let loaded = vm.loaded
+    proc asked(): Option[bool] =
+      if loaded.val: some(true) else: none(bool)
+    vm.recordLoad = createSourceLoad[bool, TaskReview](asked,
+      proc(_: bool; done: ReviewCallback) =
+        vm.source.loadReviewRecord(vm.scope, proc(answer: DataResult[TaskReview]) =
+          # A record the source does not hold is a task with no plan: an
+          # answer (only the diff is shown), not the panel's failure.
+          if answer.missing: done(success(TaskReview(hasPlan: false)))
+          else: done(answer)),
+      proc(_: bool; review: TaskReview) = vm.foldRecord(review))
+    vm.diffLoad = createSourceLoad[bool, DataResult[SessionDiff]](asked,
+      proc(_: bool; done: proc(answer: DataResult[DataResult[SessionDiff]]) {.closure.}) =
+        # The base shown when the load is asked (`selectBase` loads again).
+        vm.source.loadChangeDiff(vm.scope.sessionId, vm.base.val,
+          proc(answer: DataResult[SessionDiff]) = done(success(answer))),
+      proc(_: bool; answer: DataResult[SessionDiff]) = vm.foldDiff(answer))
+    let diffAnswer = vm.diffAnswer
+    vm.specFileLoad = createChainedFanOut[seq[ChangedFile], ChangedFile, ChangedFile](
+      proc(): SourceAnswer[seq[ChangedFile]] = diffAnswer.val,
+      proc(files: seq[ChangedFile]): seq[ChangedFile] = files,
+      proc(_: seq[ChangedFile]; f: ChangedFile; done: FileDiffCallback) =
+        vm.source.loadFileDiff(vm.scope.sessionId, vm.base.val, f.path, done),
+      proc(files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile]) =
+        vm.foldFile(files, chunk),
+      proc(_: seq[ChangedFile]) = vm.settleLoad())
+    let recordLoad = vm.recordLoad
+    let diffLoad = vm.diffLoad
+    let specFileLoad = vm.specFileLoad
+    vm.state = createMemo(proc(): AsyncState =
+      let record = asyncStateOf(recordLoad.status)
+      let diff = asyncStateOf(diffLoad.status)
+      if record == asError: asError
+      elif record == asIdle: asIdle
+      elif record != asReady or diff != asReady: asLoading
+      elif diffAnswer.val.isNil: asReady   # the diff could not be read
+      elif specFileLoad.done: asReady
+      else: asLoading)
+    vm.error = createMemo(proc(): string = recordLoad.error)
+    vm
 
 proc tracker*(vm: ChangesVM): ActionTracker = vm.tracker
 
@@ -239,10 +308,10 @@ proc countOf(vm: ChangesVM; tab: ReviewTab): int =
 # ---------------------------------------------------------------------------
 
 proc settleLoad(vm: ChangesVM) =
-  ## Both reads answered: the panel is ready, and on its first load opens on
-  ## the first tab with content.
-  if vm.pending > 0 or vm.state.val == asError: return
-  vm.state.val = asReady
+  ## Called as each read answers: once all have (`state` reads `asReady`,
+  ## derived from the loads), on its first load the panel opens on the
+  ## first tab with content.
+  if vm.state.val != asReady: return
   let tabs = vm.tabList
   if not vm.tabChosen:
     var counts: seq[int]
@@ -262,81 +331,89 @@ proc setFileState(vm: ChangesVM; path: string; view: FileDiffView) =
   vm.fileStates.add (path, view)
   vm.bump()
 
-proc fetchFile(vm: ChangesVM; path: string; token: int;
-               done: proc() {.closure.} = nil) =
-  ## Loads one file's hunks for the load `token`; `done` once it answers.
+proc fileView(f: ChangedFile; answer: DataResult[ChangedFile]): FileDiffView =
+  if answer.ok: FileDiffView(state: fdLoaded, file: answer.value)
+  else: FileDiffView(state: fdFailed, file: f, error: answer.error)
+
+proc fetchFile(vm: ChangesVM; path: string) =
+  ## Loads one file the reader opened, for the diff's answer shown. While
+  ## the diff loads again (no answer shown) the file waits, loading, and is
+  ## asked once the diff answers (`foldDiff`). An answer that comes after a
+  ## newer load of the diff (a reload, a base change, a restart) or after
+  ## the panel's disposal moves nothing (`whileAnswered`).
   let at = vm.diff.diff.fileIndex(path)
   if at < 0: return
   let f = vm.diff.diff.files[at]
   if f.binary:
     vm.setFileState(path, FileDiffView(state: fdBinary, file: f))
-    if not done.isNil: done()
     return
   vm.setFileState(path, FileDiffView(state: fdLoading, file: f))
+  let asked = untrack(proc(): SourceAnswer[seq[ChangedFile]] = vm.diffAnswer.val)
+  if asked.isNil: return
   let target = vm
+  let diffAnswer = vm.diffAnswer
   vm.source.loadFileDiff(vm.scope.sessionId, vm.base.val, path,
-    proc(answer: DataResult[ChangedFile]) =
-      if token != target.loadToken: return
-      if answer.ok:
-        target.setFileState(path, FileDiffView(state: fdLoaded, file: answer.value))
-      else:
-        target.setFileState(path, FileDiffView(state: fdFailed, file: f,
-                                               error: answer.error))
-      if not done.isNil: done())
+    whileAnswered(proc(): SourceAnswer[seq[ChangedFile]] = diffAnswer.val, asked,
+      proc(answer: DataResult[ChangedFile]) =
+        if target.isDisposed: return
+        target.setFileState(path, fileView(f, answer))))
 
-proc loadRecord(vm: ChangesVM) =
-  inc vm.recordToken
-  let token = vm.recordToken
-  let target = vm
-  vm.source.loadReviewRecord(vm.scope, proc(answer: DataResult[TaskReview]) =
-    if token != target.recordToken: return
-    dec target.pending
-    if answer.ok:
-      target.review = answer.value
-      target.recordLoaded = true
-    elif answer.missing:
-      # A task with no plan: only the diff.
-      target.review = TaskReview(hasPlan: false)
-      target.recordLoaded = true
-    else:
-      target.error.val = answer.error
-      target.state.val = asError
-      target.bump()
-      return
-    target.settleLoad())
+proc foldRecord(vm: ChangesVM; review: TaskReview) =
+  vm.review = review
+  vm.recordLoaded = true
+  vm.settleLoad()
+
+proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
+  ## The diff's file list; its spec and governance files without hunks are
+  ## read next (`specFileLoad`), for this answer.
+  if answer.ok:
+    vm.diff = answer.value
+    vm.diffOk = true
+    vm.diffError = ""
+    var specFiles: seq[ChangedFile]
+    for f in answer.value.diff.files:
+      if f.hasHunks or f.binary: continue
+      if f.path.isSpecFile or f.oldPath.isSpecFile or f.path.isGovernanceFile or
+          f.oldPath.isGovernanceFile:
+        specFiles.add f
+    vm.diffAnswer.val = answerOf(specFiles)
+  else:
+    vm.diff = SessionDiff()
+    vm.diffOk = false
+    vm.diffError = answer.error
+  # The files the reader opened whose load a reload withdrew, or that were
+  # opened while the diff loaded again: asked for this answer, unless the
+  # change no longer touches them (or its diff cannot be read).
+  var waiting: seq[string]
+  var kept: seq[(string, FileDiffView)]
+  for entry in vm.fileStates:
+    if entry[1].state == fdLoading: waiting.add entry[0] else: kept.add entry
+  vm.fileStates = kept
+  for path in waiting: vm.fetchFile(path)
+  vm.settleLoad()
+
+proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile]) =
+  ## A spec or governance file's hunks, read with the diff.
+  let f = files[chunk.index]
+  let view =
+    if chunk.outcome.kind == OutcomeKind.answered:
+      FileDiffView(state: fdLoaded, file: chunk.outcome.value)
+    else: FileDiffView(state: fdFailed, file: f, error: chunk.outcome.error)
+  vm.setFileState(f.path, view)
 
 proc load*(vm: ChangesVM) =
   ## Loads the record and the diff's file list; `asLoading` until both
-  ## answer. An answer to an older `load` is ignored.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
-  vm.pending = 2
-  vm.loadRecord()
-  let target = vm
-  vm.source.loadChangeDiff(vm.scope.sessionId, vm.base.val,
-    proc(answer: DataResult[SessionDiff]) =
-      if token != target.loadToken: return
-      dec target.pending
-      if answer.ok:
-        target.diff = answer.value
-        target.diffOk = true
-        target.diffError = ""
-        # Tiers 1 and 2 are read from the spec and governance files' hunks.
-        for f in answer.value.diff.files:
-          if f.hasHunks or f.binary: continue
-          if f.path.isSpecFile or f.oldPath.isSpecFile or f.path.isGovernanceFile or
-              f.oldPath.isGovernanceFile:
-            inc target.pending
-            target.fetchFile(f.path, token, proc() =
-              dec target.pending
-              target.settleLoad())
-      else:
-        target.diff = SessionDiff()
-        target.diffOk = false
-        target.diffError = answer.error
-      target.settleLoad())
+  ## answer, with the spec and governance files' hunks. A load while one is
+  ## out replaces it: an answer for the earlier one moves nothing.
+  # The diff's answer is withdrawn until this load's: the spec files and the
+  # files the reader opened still out for it now write nothing (a file
+  # still loading is asked again for the new answer, `foldDiff`).
+  vm.diffAnswer.val = nil
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.recordLoad.refresh(pending = true)
+    vm.diffLoad.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc restart*(vm: ChangesVM) =
   ## Starts over: what the data put in is dropped and loads again; what the
@@ -352,11 +429,10 @@ proc restart*(vm: ChangesVM) =
   vm.load()
 
 proc reloadRecord(vm: ChangesVM) =
-  ## The record again, after a confirmed write; the diff and the reader's
-  ## state stay.
+  ## The record again, after a confirmed write; the diff, its file loads
+  ## and the reader's state stay, and so does the state shown.
   if vm.state.val != asReady: return
-  vm.pending = 1
-  vm.loadRecord()
+  vm.recordLoad.refresh()
 
 # ---------------------------------------------------------------------------
 # Reading
@@ -528,6 +604,11 @@ proc fileDiff*(vm: ChangesVM; path: string): FileDiffView =
   let at = vm.diff.diff.fileIndex(path)
   if at >= 0:
     let f = vm.diff.diff.files[at]
+    let answer = vm.diffAnswer.val
+    if not answer.isNil and vm.specFileLoad.inFlight:
+      # A spec or governance file whose hunks are read with the diff.
+      for read in answer.question:
+        if read.path == path: return FileDiffView(state: fdLoading, file: f)
     FileDiffView(state: (if f.binary: fdBinary else: fdNotLoaded), file: f)
   else:
     FileDiffView(state: fdFailed, error: "the change does not touch " & path)
@@ -586,11 +667,13 @@ proc selectBase*(vm: ChangesVM; base: string) =
   if base == vm.base.val: return
   vm.base.val = base
   vm.fileStates = @[]
-  if vm.state.val == asReady or vm.state.val == asError: vm.load()
+  # Once loaded, whatever the state: a load still out was asked for the
+  # previous base, and inside a batch the state may not be settled yet.
+  if untrack(proc(): bool = vm.loaded.val): vm.load()
 
 proc loadFile*(vm: ChangesVM; path: string) =
   ## Loads one file's hunks (a binary file has none to load).
-  vm.fetchFile(path, vm.loadToken)
+  vm.fetchFile(path)
 
 proc selectFile*(vm: ChangesVM; path: string) =
   ## Selects a file and loads its diff when it is not loaded yet.

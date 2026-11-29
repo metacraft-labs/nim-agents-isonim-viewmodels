@@ -16,14 +16,20 @@
 ##   one as sent.
 ## - `HeldFiles` is the same scripted source with its file reads held until
 ##   the test releases them: a server whose per-file read answers late,
-##   which the scripted source (answering at once) cannot show.
+##   which the scripted source (answering at once) cannot show. It also
+##   holds the record and diff reads while their flags are set, and fails
+##   them with a set reason, each held read answered when the test says
+##   with the scripted source's answer at that time: the only way to deliver
+##   an answer for a replaced load, one inside the batch of a reload, or one
+##   after the panel was disposed (no seam source holds a change's reads:
+##   `PendingDataSource` never answers them).
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
 ##
 ## Expected values are written out by hand from the invented plan and diffs
 ## (`synthetic_changes.nim`), never computed through the parsers.
 
 import std/[strutils, unittest]
-import isonim/core/[owner, signals]
+import isonim/core/[batch, owner, signals]
 import nim_agents_isonim_viewmodels
 
 const Minus = "\xE2\x88\x92"
@@ -42,6 +48,25 @@ method loadChangeDiff(source: ReadOnlyChanges; sessionId, base: string;
 type HeldFiles = ref object of ScriptedActionSource
   hold: bool
   held: seq[proc()]
+  holdRecord, holdDiff: bool
+  heldRecords, heldDiffs: seq[proc()]
+  recordError, diffError: string
+    ## When set, the record (the diff) read fails with it.
+
+method loadReviewRecord(source: HeldFiles; scope: ReviewScope; done: ReviewCallback) =
+  let answer = proc() =
+    if source.recordError.len > 0: done(failure[TaskReview](source.recordError))
+    else: procCall ScriptedActionSource(source).loadReviewRecord(scope, done)
+  if source.holdRecord: source.heldRecords.add answer
+  else: answer()
+
+method loadChangeDiff(source: HeldFiles; sessionId, base: string;
+                      done: SessionDiffCallback) =
+  let answer = proc() =
+    if source.diffError.len > 0: done(failure[SessionDiff](source.diffError))
+    else: procCall ScriptedActionSource(source).loadChangeDiff(sessionId, base, done)
+  if source.holdDiff: source.heldDiffs.add answer
+  else: answer()
 
 method loadFileDiff(source: HeldFiles; sessionId, base, path: string;
                     done: FileDiffCallback) =
@@ -50,6 +75,17 @@ method loadFileDiff(source: HeldFiles; sessionId, base, path: string;
     return
   source.held.add proc() =
     procCall ScriptedActionSource(source).loadFileDiff(sessionId, base, path, done)
+
+proc heldChanges(): HeldFiles =
+  ## The `populated` change over `HeldFiles`, nothing held yet.
+  let scripted = ScriptedActionSource(changesFixture("populated"))
+  HeldFiles(label: scripted.label, reviews: scripted.reviews, diffs: scripted.diffs,
+            script: scripted.script, effects: true)
+
+proc release(reads: seq[proc()]; first = 0; last = -1) =
+  ## The held reads `first .. last` (`-1`: to the end), in order.
+  let upTo = if last < 0: reads.high else: last
+  for i in first .. upTo: reads[i]()
 
 proc changesOver(fixture: string): ChangesVM =
   result = newChangesVM(changesFixture(fixture), relayScope())
@@ -614,6 +650,256 @@ suite "the keyboard":
       for c in vm.specCards:
         if c.focused: focused = c.key
       check focused == key
+      vm.dispose()
+      disposeRoot()
+
+suite "a reload and the answers still out":
+  # A changing question this panel does not have: the record and the diff
+  # are asked again by each `load`; the spec and governance files' hunks,
+  # and the files the reader opens, for each answer of the diff, a new
+  # answer every time, never one asked before.
+  const queue = "src/relay/queue.py"
+  const backpressure = "specs/Relay-Backpressure.md"
+
+  test "a read answered after the panel was disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holdRecord = true
+      source.holdDiff = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.state.val == asLoading
+      let revision = vm.revision.val
+      vm.dispose()
+      source.heldRecords.release()
+      source.heldDiffs.release()
+      check vm.revision.val == revision
+      check not vm.hasPlan
+      # A file the reader opened, answered after the panel was disposed.
+      let files = heldChanges()
+      let reader = newChangesVM(files, relayScope())
+      reader.load()
+      check reader.state.val == asReady
+      files.hold = true
+      reader.selectFile(queue)
+      check reader.fileDiff(queue).state == fdLoading
+      let shown = reader.revision.val
+      reader.dispose()
+      files.held.release()
+      check reader.revision.val == shown
+      disposeRoot()
+
+  test "a spec file's hunks asked for a replaced load write nothing, inside the reload's batch or after it":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.hold = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      let first = source.held.len
+      check first > 0
+      check vm.state.val == asLoading
+      check vm.fileDiff(backpressure).state == fdLoading
+      batch proc() =
+        vm.load()
+        source.held[0]()              # the first load's, in the reload's batch
+      check source.held.len == 2 * first
+      check vm.state.val == asLoading
+      check vm.fileDiff(backpressure).state == fdLoading
+      for row in vm.files: check vm.fileDiff(row.file.path).state != fdLoaded
+      let revision = vm.revision.val
+      source.held.release(1, first - 1)   # the first load's, after it
+      check vm.revision.val == revision
+      check vm.fileDiff(backpressure).state == fdLoading
+      source.held.release(first)      # the reload's own
+      check vm.state.val == asReady
+      check vm.fileDiff(backpressure).state == fdLoaded
+      vm.dispose()
+      disposeRoot()
+
+  test "a reload while a file the reader opened loads asks it again for the new diff":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.hold = true
+      vm.selectFile(queue)
+      check source.held.len == 1
+      vm.load()
+      check vm.fileDiff(queue).state == fdLoading
+      source.held[0]()                # asked for the diff the reload replaced
+      check vm.fileDiff(queue).state == fdLoading
+      source.held.release(1)
+      check vm.state.val == asReady
+      check vm.fileDiff(queue).state == fdLoaded
+      check vm.fileDiff(queue).file.hunks.len == 2
+      # The same inside the reload's batch.
+      vm.selectFile("tests/test_queue.py")
+      check vm.fileDiff("tests/test_queue.py").state == fdLoading
+      let before = source.held.len
+      batch proc() =
+        vm.load()
+        source.held[before - 1]()
+      check vm.fileDiff("tests/test_queue.py").state == fdLoading
+      source.held.release(before)
+      check vm.fileDiff("tests/test_queue.py").state == fdLoaded
+      vm.dispose()
+      disposeRoot()
+
+  test "a base selected while a load is out, or moved away and back in one batch, shows its own diff":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holdDiff = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      vm.selectBase("session")
+      source.heldDiffs.release()
+      check vm.state.val == asReady
+      check vm.baseLabel == "Session changes"
+      check vm.paths == @["src/relay/queue.py", "tests/test_queue.py"]
+      let shown = changesOver("populated")
+      shown.selectTab(rtCode)
+      let paths = shown.paths
+      batch proc() =
+        shown.selectBase("session")
+        shown.selectBase(MergeBase)
+      check shown.state.val == asReady
+      check shown.baseLabel == "Since main"
+      check shown.paths == paths
+      vm.dispose()
+      shown.dispose()
+      disposeRoot()
+
+  test "a reload or a restart inside a batch over a source that answers at once":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = changesOver("populated")
+      let tabs = vm.tabLine
+      batch proc() = vm.load()
+      check vm.state.val == asReady
+      check vm.tabLine == tabs
+      check vm.fileDiff(backpressure).state == fdLoaded
+      batch proc() =
+        vm.load()
+        vm.restart()
+      check vm.state.val == asReady
+      check vm.tabLine == tabs
+      check vm.fileDiff(backpressure).state == fdLoaded
+      vm.dispose()
+      disposeRoot()
+
+  test "a failed or a missing reload, then an older answer, writes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.hold = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      let first = source.held.len
+      source.recordError = "the plan cannot be read"
+      vm.load()
+      check vm.state.val == asError
+      check vm.error.val == "the plan cannot be read"
+      let revision = vm.revision.val
+      source.held.release(0, first - 1)   # the first load's spec files
+      check vm.revision.val == revision
+      check vm.state.val == asError
+      # A record the source does not hold: a task with no plan, an answer.
+      source.recordError = ""
+      source.reviews = @[]
+      vm.load()
+      check vm.state.val == asLoading     # its spec files are held
+      check not vm.hasPlan
+      let missing = vm.revision.val
+      source.held.release(first, 2 * first - 1)   # the failed load's
+      check vm.revision.val == missing
+      source.held.release(2 * first)
+      check vm.state.val == asReady
+      check vm.tabLine.len == 2
+      vm.dispose()
+      disposeRoot()
+
+suite "answers out at a disposal, a base moved away and back, a reload's hunks":
+  # Each case delivers what the suite above does not: spec files' hunks
+  # still out when the panel is disposed, a base moved away and back in one
+  # batch with the record and the diff held (one answer delivered inside the
+  # batch, the replaced ones after the current ones), and what a reload
+  # shows of the hunks already read.
+  const backpressure = "specs/Relay-Backpressure.md"
+
+  test "a spec file's hunks answered after the panel was disposed write nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.hold = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.state.val == asLoading
+      check source.held.len > 0
+      let revision = vm.revision.val
+      vm.dispose()
+      source.held.release()
+      check vm.revision.val == revision
+      disposeRoot()
+
+  test "a base moved away and back in one batch, with the record and the diff held, shows its own diff":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holdRecord = true
+      source.holdDiff = true
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldRecords.release()
+      source.heldDiffs.release()
+      check vm.state.val == asReady
+      vm.selectTab(rtCode)
+      let paths = vm.paths
+      check vm.baseLabel == "Since main"
+      # The other base's answers delivered inside the batch that moves away
+      # and back.
+      batch proc() =
+        vm.selectBase("session")
+        source.heldDiffs[^1]()
+        source.heldRecords[^1]()
+        vm.selectBase(MergeBase)
+      check vm.state.val == asLoading
+      source.heldRecords[^1]()
+      source.heldDiffs[^1]()
+      check vm.state.val == asReady
+      check vm.baseLabel == "Since main"
+      check vm.paths == paths
+      # Moved away and back again, the replaced answers delivered after the
+      # current ones.
+      let asked = source.heldDiffs.len
+      batch proc() =
+        vm.selectBase("session")
+        vm.selectBase(MergeBase)
+      check vm.state.val == asLoading
+      let current = source.heldDiffs.len - 1
+      source.heldRecords[^1]()
+      source.heldDiffs[current]()
+      check vm.state.val == asReady
+      let revision = vm.revision.val
+      for i in asked ..< current: source.heldDiffs[i]()
+      check vm.revision.val == revision
+      check vm.baseLabel == "Since main"
+      check vm.paths == paths
+      vm.dispose()
+      disposeRoot()
+
+  test "a reload keeps a spec file's hunks shown until the new ones answer":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.fileDiff(backpressure).state == fdLoaded
+      let hunks = vm.fileDiff(backpressure).file.hunks.len
+      check hunks > 0
+      source.hold = true
+      vm.load()
+      check vm.state.val == asLoading
+      check vm.fileDiff(backpressure).state == fdLoaded
+      check vm.fileDiff(backpressure).file.hunks.len == hunks
+      source.held.release()
+      check vm.state.val == asReady
+      check vm.fileDiff(backpressure).state == fdLoaded
+      check vm.fileDiff(backpressure).file.hunks.len == hunks
       vm.dispose()
       disposeRoot()
 
