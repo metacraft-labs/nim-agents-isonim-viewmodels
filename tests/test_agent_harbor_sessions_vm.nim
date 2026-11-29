@@ -1781,3 +1781,140 @@ suite "the initiative tab bar's two loads":
       disposeRoot()
     check marks == @[25'i64, 25, 75, 75, 15, 7, 7]
     check seen == @[false, false, false, false, false, false, false, false]
+
+suite "the initiative tab bar's two loads, more orders":
+  # Further orders of answers, failures, reloads and disposal; each
+  # holds both loads (`HeldLoadsSource`) unless it says otherwise.
+  test "the listing answers first, outside a batch: ready on the first initiative":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      bar.load()
+      held.heldFleet[0](success(barListing("loose-1")))
+      check bar.state.val == asLoading
+      check bar.activeTab.val == ""
+      check bar.tabIds == @["loose-1"]
+      held.held[0](success(handPlans()))
+      check bar.state.val == asReady
+      check bar.activeTab.val == initiativeKey("plan-a")
+      bar.dispose()
+      disposeRoot()
+
+  test "both failed, then a reload whose loads answer one at a time":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      bar.load()
+      held.held[0](failure[seq[Initiative]]("plans down"))
+      held.heldFleet[0](failure[FleetSnapshot]("listing down"))
+      check bar.state.val == asError
+      bar.load()
+      held.held[1](success(handPlans()))
+      check bar.state.val == asLoading and bar.error.val == ""
+      check bar.tabIds == @["plan-a", "plan-b"]
+      check bar.activeTab.val == ""
+      held.heldFleet[1](success(barListing("s1")))
+      check bar.state.val == asReady and bar.error.val == ""
+      check bar.tabIds == @["plan-a", "plan-b", "s1"]
+      check bar.activeTab.val == initiativeKey("plan-a")
+      # A failed reload where only the listing fails: the earlier copy stays,
+      # the active tab stays, as the old code kept them.
+      bar.load()
+      held.heldFleet[2](failure[FleetSnapshot]("listing down"))
+      check bar.state.val == asLoading
+      held.held[2](success(handPlans()))
+      check bar.state.val == asError and bar.error.val == "listing down"
+      check bar.tabIds == @["plan-a", "plan-b", "s1"]
+      check bar.activeTab.val == initiativeKey("plan-a")
+      bar.dispose()
+      disposeRoot()
+
+  test "disposed inside a batch between the two answers: the later one moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      bar.load()
+      held.held[0](success(handPlans()))
+      let before = bar.revision.val
+      batch proc() =
+        bar.dispose()
+        held.heldFleet[0](success(barListing("late-1")))
+      check bar.revision.val == before
+      check bar.tabIds == @["plan-a", "plan-b"]
+      check bar.activeTab.val == ""
+      disposeRoot()
+
+  test "a load and a dispose inside one batch: no answer moves the bar":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      let before = bar.revision.val
+      batch proc() =
+        bar.load()
+        bar.dispose()
+      for d in held.held: d(success(handPlans()))
+      for d in held.heldFleet: d(success(barListing("late-1")))
+      check bar.revision.val == before
+      check bar.tabs.len == 0
+      check bar.activeTab.val == ""
+      disposeRoot()
+
+  test "two loads inside one batch: the later question is the one answered":
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      batch proc() =
+        bar.load()
+        bar.load()
+      check bar.state.val == asLoading
+      check held.held.len == 2 and held.heldFleet.len == 2
+      let before = bar.revision.val
+      held.held[0](success(handPlans()))
+      held.heldFleet[0](success(barListing("stale-1")))
+      check bar.revision.val == before
+      check bar.tabs.len == 0
+      held.held[1](success(handPlans()))
+      held.heldFleet[1](success(barListing("s1")))
+      check bar.state.val == asReady
+      check bar.tabIds == @["plan-a", "plan-b", "s1"]
+      check bar.activeTab.val == initiativeKey("plan-a")
+      bar.dispose()
+      disposeRoot()
+
+  test "readiness marks: a reload after a failure marks only what answered":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    createRoot proc(disposeRoot: proc()) =
+      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let bar = newInitiativeTabStripVM(held)
+      bar.load()
+      held.held[0](failure[seq[Initiative]]("plans down"))
+      held.heldFleet[0](success(barListing("s1")))
+      check not bar.readiness.has("initiative-tabs")
+      check bar.readiness.has("initiative-tab-sessions")
+      clock.advance(3)
+      bar.load()
+      check not bar.readiness.has("initiative-tab-sessions")
+      clock.advance(4)
+      held.held[1](success(handPlans()))
+      check bar.readiness.completeAt("initiative-tabs") == 4
+      check not bar.readiness.has("initiative-tab-sessions")
+      bar.dispose()
+      disposeRoot()
+
+  test "readiness marks: a first load inside a batch over a source that answers at once":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let (snapshot, initiatives) = syntheticWorkingSet(6, 2, Now)
+    createRoot proc(disposeRoot: proc()) =
+      let bar = newInitiativeTabStripVM(newSnapshotDataSource(snapshot, "x", initiatives))
+      batch proc() =
+        bar.load()
+      check bar.state.val == asReady
+      check bar.readiness.has("initiative-tabs")
+      check bar.readiness.completeAt("initiative-tabs") == 0
+      check bar.readiness.completeAt("initiative-tab-sessions") == 0
+      bar.dispose()
+      disposeRoot()
