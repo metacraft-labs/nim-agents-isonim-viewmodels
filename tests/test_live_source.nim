@@ -20,6 +20,7 @@ import nim_agent_harbor
 import nim_agent_harbor/testing/real_server
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/live_source
+import ./support/session_end
 
 const apiKey = "viewmodels-live-source-key"
 
@@ -188,10 +189,17 @@ suite "LiveDataSource":
     needsServer:
       let server = startServer(binary, apiKey)
       defer: server.stop()
+      # The server lists sessions newest first by `startedAt`, which it sets
+      # again when it launches a session, and sessions created together
+      # launch in no fixed order: so each session ends before the next is
+      # created, and the order they were created in is the order they
+      # started in.
+      let reader = newHarborClient(server.baseUrl, nativeTransport(),
+        apiKeyAuth(apiKey))
       var ids: seq[string]
       for i in 0 ..< 3:
         ids.add server.createSession()
-        sleep(50)
+        require reader.waitForEnd(ids[^1])
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
         fleetPageSize = 2)
       defer: source.close()

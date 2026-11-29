@@ -8,15 +8,21 @@
 ##
 ## No test doubles beyond the seams' own implementations: a
 ## `TimelineDataSource` (a snapshot source whose fleet-frame stream sends what
-## the test sends), the pending and failing sources, a `ScriptedRouter` and a
+## the test sends), the pending and failing sources, a `HostFedDataSource`
+## (a window's source, which answers a listing only when its host delivers
+## one, so a test can answer a load late; fed the repository's synthetic
+## fleet, `fixtures/agent-harbor/fleet/`), a `ScriptedRouter` and a
 ## `ScriptedActionSource`, which records every action as `$action` writes it
 ## and answers from its script -- what the prototype's stories use, because
 ## the prototypes never write to a server. Every expectation is written out
 ## by hand. The data is invented (an upload service's reliability work).
 
-import std/[strutils, unittest]
+import std/[json, strutils, unittest]
 import isonim/core/[owner, signals, computation]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
+import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
 
 const
   Dot = " \xC2\xB7 "
@@ -314,6 +320,61 @@ suite "the waiting sessions follow the source":
       session: session("s-late", "Late", "reliability", waits = "x:native-question:1")))
     check vm.revision.val == r
     check vm.feeds.lateEvents == 0 or vm.feeds.frames.closed
+
+  test "a listing for a replaced load or a disposed control center moves nothing":
+    # Each load is answered when the test says, as a slow host would. Every
+    # `load` asks for the listing twice (the Initiatives panel's and the
+    # waiting list's); each round's answer goes to both.
+    const sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
+    const asksFirst = "c43bad2a-276d-40d4-a1e5-19fa40e9e482"
+      ## The fixture's first session, which waits on a question.
+    let all = parseJson(sessionsJson)["items"]
+    let firstOnly = %*[all[0]]
+    var asked: seq[int]
+    let source = newHostFedDataSource(proc(loadId, pageSize: int) = asked.add loadId)
+    proc answer(round: openArray[int]; items: JsonNode): bool =
+      result = true
+      for loadId in round:
+        if not source.deliver(HostMessage(kind: hmFleet, loadId: loadId, ok: true,
+            text: $(%*{"items": items, "total": items.len}))): result = false
+    let vm = center(source)
+    vm.load()
+    check asked.len == 4
+    # The first load was replaced: its listing is void.
+    check answer(asked[0 .. 1], firstOnly)
+    check vm.waitingIds.len == 0
+    check vm.revision.val == 0
+    check answer(asked[2 .. 3], all)
+    let waiting = vm.waitingIds
+    check asksFirst in waiting
+    check waiting.len >= 5
+    # Disposed with a load out: its listing, when it comes, moves nothing.
+    vm.load()
+    check asked.len == 6
+    let r = vm.revision.val
+    vm.dispose()
+    check answer(asked[4 .. 5], firstOnly)
+    check vm.revision.val == r
+    check vm.waitingIds == waiting
+
+  test "the waiting list's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    const sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
+    let all = parseJson(sessionsJson)["items"]
+    var asked: seq[int]
+    let source = newHostFedDataSource(proc(loadId, pageSize: int) = asked.add loadId)
+    let vm = center(source)
+    clock.advance(50)
+    check vm.readiness.completeAt("waiting") == -1
+    for loadId in asked:
+      discard source.deliver(HostMessage(kind: hmFleet, loadId: loadId, ok: true,
+        text: $(%*{"items": all, "total": all.len})))
+    check vm.readiness.firstAt("waiting") == 50
+    check vm.readiness.completeAt("waiting") == 50
+    check vm.initiatives.readiness.completeAt("initiative-sessions") == 50
+    vm.dispose()
 
 suite "the gaze mark":
   test "off draws nothing; tracking and paused, with the key":

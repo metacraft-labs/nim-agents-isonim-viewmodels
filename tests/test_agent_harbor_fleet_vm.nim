@@ -11,7 +11,8 @@
 ## production implementations of the seam for the states no capture shows.
 ## `OutOfOrderSource` below is the one test double: it holds answers back so
 ## the test can deliver them in an order a live server may produce, which no
-## real source does on demand. The frames a list follows after its first
+## real source does on demand (the session list's, and each session's event
+## history). The frames a list follows after its first
 ## snapshot (the last suite) are an invented run's, built in this file, and
 ## the two synthetic playback scenarios' (`playback_scenarios.nim`); the list
 ## under test folds them through its production reducer, and the oracle it is
@@ -30,9 +31,14 @@ import nim_agents_isonim_viewmodels
 type
   OutOfOrderSource = ref object of AgentHarborDataSource
     held: seq[FleetCallback]
+    heldEvents: seq[EventsCallback]
 
 method loadFleet(source: OutOfOrderSource; done: FleetCallback) =
   source.held.add(done)
+
+method loadSessionEvents(source: OutOfOrderSource; sessionId: string;
+                         done: EventsCallback) =
+  source.heldEvents.add(done)
 
 proc fleetJson(source: FixtureDataSource): JsonNode =
   parseJson(source.fixtureText(source.manifest{"fleet", "sessions"}.getStr))
@@ -547,6 +553,42 @@ suite "FleetSnapshotVM":
       vm.select("no-such-session")
       check vm.eventsState.val == asError
       check vm.eventsError.val.len > 0
+      vm.dispose()
+      disposeRoot()
+
+  test "selecting none after a failed selection leaves no error behind":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newFleetSnapshotVM(newFixtureDataSource())
+      vm.load()
+      vm.select("no-such-session")
+      check vm.eventsState.val == asError
+      vm.select("")
+      check vm.eventsState.val == asIdle
+      check vm.eventsError.val == ""
+      check vm.selectedEvents.val.sessionId == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "a session selected again waits for its latest load, not an earlier one":
+    createRoot proc(disposeRoot: proc()) =
+      let source = OutOfOrderSource(label: "out of order")
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.select("session-a")
+      vm.select("session-b")
+      vm.select("session-a")
+      check source.heldEvents.len == 3
+      proc history(id: string; total: int): DataResult[SessionEventHistory] =
+        success(SessionEventHistory(sessionId: id, totalCount: total))
+      source.heldEvents[0](history("session-a", 1))   # asked before B
+      check vm.eventsState.val == asLoading
+      check vm.selectedEvents.val.totalCount == 0
+      source.heldEvents[2](history("session-a", 2))
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.totalCount == 2
+      source.heldEvents[1](history("session-b", 3))   # B is no longer selected
+      check vm.selectedEvents.val.sessionId == "session-a"
+      check vm.selectedEvents.val.totalCount == 2
       vm.dispose()
       disposeRoot()
 

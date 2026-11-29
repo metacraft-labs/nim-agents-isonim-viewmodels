@@ -25,42 +25,13 @@ import nim_agent_harbor
 import nim_agent_harbor/testing/real_server
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
+import ./support/node_probe
 
 const
   apiKey = "viewmodels-node-follower-key"
-  SelfSource = currentSourcePath()
-  CompilerAtBuild = getCurrentCompilerExe()
-  ProbeRel = "tests/probes/node_follower_probe.nim"
-  SiblingSources = ["nim-agents", "nim-agent-harbor", "nim-acp",
-                    "nim-everywhere", "isonim"]
-    ## The `--path:` siblings the Justfile passes.
 
-let
-  root = SelfSource.parentDir.parentDir
-  nimExe = if fileExists(CompilerAtBuild): CompilerAtBuild else: findExe("nim")
-  nodeExe = findExe("node")
-  binary = serverBinary()
-  workDir = getTempDir() / ("vm-node-follower-" & $getCurrentProcessId())
-
-proc compileProbe(): string =
-  ## The probe compiled for Node, or "" with the compiler's output printed.
-  createDir(workDir)
-  result = workDir / "node_follower_probe.js"
-  var args = @["js", "-d:nodejs", "--hints:off", "--warnings:off",
-               "--path:src"]
-  for sibling in SiblingSources: args.add("--path:../" & sibling & "/src")
-  args.add("--nimcache:" & (workDir / "nimcache"))
-  args.add("-o:" & result)
-  args.add(ProbeRel)
-  let p = startProcess(nimExe, workingDir = root, args = args,
-                       options = {poStdErrToStdOut})
-  let output = p.outputStream.readAll()
-  if p.waitForExit() != 0 or not fileExists(result):
-    echo output
-    result = ""
-  p.close()
-
-let probeJs = if binary.len > 0 and nodeExe.len > 0: compileProbe() else: ""
+let binary = serverBinary()
+probeJs = if binary.len > 0 and nodeExe.len > 0: compileProbe() else: ""
 
 template needsServer(body: untyped) =
   if binary.len == 0:
@@ -74,49 +45,6 @@ template needsServer(body: untyped) =
     check probeJs.len > 0   # the probe compiled
     if probeJs.len > 0:
       body
-
-type Probe = object
-  process: Process
-  outFile: string
-
-proc startProbePiped(baseUrl, key: string; after = "";
-                     readTimeoutMs = 30_000): Probe =
-  result.outFile = workDir / ("out-" & $getMonoTime().ticks & ".jsonl")
-  writeFile(result.outFile, "")
-  result.process = startProcess(nodeExe, args = [probeJs, baseUrl,
-    (if key.len > 0: key else: "-"), result.outFile, after, $readTimeoutMs],
-    options = {poStdErrToStdOut})
-
-proc command(probe: Probe; line: string) =
-  probe.process.inputStream.write(line & "\n")
-  probe.process.inputStream.flush()
-
-proc stop(probe: Probe) =
-  try:
-    probe.command("exit")
-  except CatchableError:
-    discard
-  discard probe.process.waitForExit(5_000)
-  probe.process.close()
-
-proc lines(probe: Probe): seq[JsonNode] =
-  ## Every line the probe wrote so far, parsed.
-  for line in readFile(probe.outFile).splitLines:
-    if line.len > 0: result.add parseJson(line)
-
-proc messages(probe: Probe): seq[HostMessage] =
-  ## The follower's messages so far, decoded as a window decodes them.
-  for line in readFile(probe.outFile).splitLines:
-    if line.len > 0 and not line.contains("\"probe\""):
-      result.add decodeHostMessage(line)
-
-proc waitFor(probe: Probe; done: proc(messages: seq[HostMessage]): bool;
-             seconds = 30): bool =
-  let deadline = getMonoTime() + initDuration(seconds = seconds)
-  while getMonoTime() < deadline:
-    if done(probe.messages): return true
-    sleep(50)
-  false
 
 proc gitRepo(dir: string) =
   createDir(dir)

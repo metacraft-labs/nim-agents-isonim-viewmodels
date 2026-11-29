@@ -514,6 +514,17 @@ method subscribeRecordings*(source: AgentHarborDataSource;
   ## source does not provide them.
   endedSubscription[RecordingEvent](callback, source.unsupported("recording states"))
 
+method subscribeSessionResets*(source: AgentHarborDataSource; sessionId: string;
+    callback: FeedCallback[StreamReset]): Subscription[StreamReset] {.base.} =
+  ## Told when the source reads session `sessionId`'s events again from the
+  ## session's start: what the subscriber folded of that session is void and
+  ## it loads the session again. Scoped to the one session: no other view of
+  ## the source starts over. The base never sends one (a source that does
+  ## not follow sessions' events never reads one again); the subscription
+  ## stays active, so a subscriber sees nothing, not an error.
+  var none: Subscribers[StreamReset]
+  none.subscribe(callback)
+
 method subscribeResets*(source: AgentHarborDataSource;
                         callback: FeedCallback[StreamReset]): Subscription[StreamReset] {.base.} =
   ## Told when the source starts over (a playback source seeking backwards):
@@ -561,6 +572,27 @@ method subscribeInbox*(source: AgentHarborDataSource;
   ## order after it. The base answers once that the source does not provide
   ## them.
   endedSubscription[InboxEvent](callback, source.unsupported("inbox events"))
+
+proc inboxReadResult*(ok: bool; text: string): DataResult[InboxRead] =
+  ## A read's answer as a source's worker or host carries it: `ok`, then the
+  ## JSON body or the error. An unreadable body is an error, never an empty
+  ## inbox.
+  if not ok: return failure[InboxRead](text)
+  try:
+    success(inboxReadFromJson(parseJson(text)))
+  except:
+    # A bare `except`: on the JavaScript backend `parseJson` throws the
+    # engine's own `SyntaxError`, which no Nim exception type catches.
+    failure[InboxRead]("unreadable inbox: " & getCurrentExceptionMsg())
+
+proc cursorAnswerResult*(ok: bool; text: string): DataResult[CursorAnswer] =
+  ## A cursor post's answer as a source's worker or host carries it, as
+  ## `inboxReadResult`.
+  if not ok: return failure[CursorAnswer](text)
+  try:
+    success(cursorAnswerFromJson(parseJson(text)))
+  except:
+    failure[CursorAnswer]("unreadable cursor answer: " & getCurrentExceptionMsg())
 
 method loadInboxRead*(source: AgentHarborDataSource; cursorName: string;
                       done: InboxReadCallback) {.base.} =
@@ -665,6 +697,7 @@ type
     pendingActions*: seq[ActionCallback]
     pendingTestPlatforms*: seq[TestPlatformsCallback]
     pendingSessionTestRuns*: seq[SessionTestRunsCallback]
+    pendingItemDetails*: seq[ItemDetailCallback]
     inboxSubscribers*: Subscribers[InboxEvent]
     progressSubscribers*: ProgressSubscribers
       ## Accepted and never sent to: a server whose event stream is open and
@@ -737,7 +770,7 @@ method postInboxCursor*(source: PendingDataSource; name: string;
 
 method loadInboxItemDetail*(source: PendingDataSource; item: InboxItemRef;
                             done: ItemDetailCallback) =
-  discard
+  source.pendingItemDetails.add done
 
 method loadFileDiff*(source: PendingDataSource; sessionId, base, path: string;
                      done: FileDiffCallback) =

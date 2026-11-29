@@ -35,7 +35,11 @@
 ## listing on `load`, then its fleet frames, resumes and resets (`feeds`). A
 ## session launched from here joins its initiative's row, and the waiting
 ## list when it comes to wait, with the frame that introduces it; nothing is
-## reloaded.
+## reloaded. The listing's load is an async value (`source_loads.nim`): a
+## reload's answer replaces an older one still out, and an answer that comes
+## after the control center was disposed moves nothing. `readiness` records
+## when the waiting list's listing is shown (element `waiting`), per load;
+## the Initiatives panel records its own (`initiatives.readiness`).
 ##
 ## The keys walk the waiting list (`moveFocus`: the next or previous row,
 ## wrapping; the first or last when none is focused) and `openFocused` opens
@@ -49,11 +53,12 @@
 ## the pie's words; a front-end draws the words, and the pie where it draws
 ## pies.
 
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import nim_agents/control_center
 import ./data_source
 import ./source_feed
+import ./source_loads
 import ./session_items
 import ./initiatives_vm
 import ./omnibox_composer_vm
@@ -100,7 +105,13 @@ type
     nowMs: int64
     policy*: SessionPolicy
     feeds: SourceFeeds
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: the waiting list's listing is asked.
+    listing: AsyncValue[FleetSnapshot]
+      ## The listing the waiting sessions are taken from. It shows no state
+      ## of its own (the overview's is the Initiatives panel's).
+    readiness*: ReadinessMarks
+      ## Per load of the waiting list: `waiting` is shown.
     narrowBelow*: int
     revision*: Signal[int]
       ## Moves whenever the waiting sessions change.
@@ -137,6 +148,8 @@ proc launchTargets(title, manager: string): seq[RouteTarget] =
     RouteTarget(kind: tkUiAction, available: false,
                 unavailableReason: "The control center performs no UI actions")]
 
+proc bump(vm: ControlCenterVM)
+
 proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRouter;
                          actions: AgentHarborDataSource; planDate = "2026-01-01";
                          narrowBelow = ControlCenterNarrowBelow;
@@ -153,12 +166,24 @@ proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRoute
       revision: createSignal(0), launchFor: createSignal(""),
       focused: createSignal(""),
       requestedSession: createSignal(""), requests: createSignal(0),
-      lastNotice: createSignal((line: "", failed: false)))
+      lastNotice: createSignal((line: "", failed: false)),
+      loaded: createSignal(false),
+      readiness: newReadinessMarks("agent-harbor:"))
     vm.initiatives = newInitiativesVM(source)
     let answers = LaunchAnswers(label: actions.label, inner: actions)
     vm.composer = newOmniboxComposerVM(router, answers, launchTargets("", ""),
                                        planDate = planDate)
     let target = vm
+    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
+      proc(): Option[AgentHarborDataSource] =
+        if target.loaded.val: some(target.source) else: none(AgentHarborDataSource),
+      proc(source: AgentHarborDataSource; done: FleetCallback) =
+        source.loadFleet(done),
+      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
+        target.directory = initSessionDirectory(snapshot.sessions)
+        target.nowMs = snapshot.capturedAtMs
+        target.bump(),
+      vm.readiness, "waiting")
     answers.sent = proc() =
       # A launch on its way: its form stays open, locked, so the operator
       # sees what is being launched until Agent Harbor answers (the
@@ -224,8 +249,10 @@ proc feeds*(vm: ControlCenterVM): SourceFeeds =
 proc restartWaiting(vm: ControlCenterVM)
 
 proc loadWaiting(vm: ControlCenterVM) =
-  inc vm.loadToken
-  let token = vm.loadToken
+  ## Follows the source's frames, resumes and resets, then reads the listing
+  ## (again, replacing a read still out, after the first time), and starts
+  ## its readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.applyFleetFrame(frame))
@@ -234,11 +261,10 @@ proc loadWaiting(vm: ControlCenterVM) =
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restartWaiting()
     true)
-  vm.source.loadFleet proc(answer: DataResult[FleetSnapshot]) =
-    if token != target.loadToken or not answer.ok: return
-    target.directory = initSessionDirectory(answer.value.sessions)
-    target.nowMs = answer.value.capturedAtMs
-    target.bump()
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.listing.refresh()
+  else:
+    vm.loaded.val = true
 
 proc restartWaiting(vm: ControlCenterVM) =
   ## The source started over (a playback seeking back): the sessions go with

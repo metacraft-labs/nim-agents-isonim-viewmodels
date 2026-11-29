@@ -109,6 +109,13 @@ proc openResets*(feed: SourceFeed[StreamReset]; source: AgentHarborDataSource;
   feed.open(proc(cb: FeedCallback[StreamReset]): Subscription[StreamReset] =
     source.subscribeResets(cb), apply)
 
+proc openSessionResets*(feed: SourceFeed[StreamReset]; source: AgentHarborDataSource;
+                        sessionId: string; apply: proc(event: StreamReset): bool) =
+  ## Follows `source`'s resets of session `sessionId` alone.
+  if source.isNil: return
+  feed.open(proc(cb: FeedCallback[StreamReset]): Subscription[StreamReset] =
+    source.subscribeSessionResets(sessionId, cb), apply)
+
 proc openProgress*(feed: SourceFeed[ProgressEvent]; source: AgentHarborDataSource;
                    apply: proc(event: ProgressEvent): bool) =
   ## Follows `source`'s initiative progress events.
@@ -143,6 +150,8 @@ type
     recordings*: SourceFeed[RecordingEvent]
     progress*: SourceFeed[ProgressEvent]
     resets*: SourceFeed[StreamReset]
+    sessionResets*: SourceFeed[StreamReset]
+      ## One session's resets (`subscribeSessionResets`).
     inbox*: SourceFeed[InboxEvent]
     notices*: SourceFeed[InboxNotice]
 
@@ -152,6 +161,7 @@ proc newSourceFeeds*(): SourceFeeds =
               recordings: newSourceFeed[RecordingEvent](),
               progress: newSourceFeed[ProgressEvent](),
               resets: newSourceFeed[StreamReset](),
+              sessionResets: newSourceFeed[StreamReset](),
               inbox: newSourceFeed[InboxEvent](),
               notices: newSourceFeed[InboxNotice]())
 
@@ -163,6 +173,7 @@ proc close*(feeds: SourceFeeds) =
   feeds.recordings.close()
   feeds.progress.close()
   feeds.resets.close()
+  feeds.sessionResets.close()
   feeds.inbox.close()
   feeds.notices.close()
 
@@ -170,4 +181,5 @@ proc lateEvents*(feeds: SourceFeeds): int =
   ## Events of any kind that reached a closed or replaced subscription.
   feeds.frames.lateEvents + feeds.resumes.lateEvents +
     feeds.recordings.lateEvents + feeds.progress.lateEvents +
-    feeds.resets.lateEvents + feeds.inbox.lateEvents + feeds.notices.lateEvents
+    feeds.resets.lateEvents + feeds.sessionResets.lateEvents +
+    feeds.inbox.lateEvents + feeds.notices.lateEvents

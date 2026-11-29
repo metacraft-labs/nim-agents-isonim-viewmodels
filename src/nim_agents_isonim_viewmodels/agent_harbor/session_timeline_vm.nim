@@ -339,6 +339,10 @@ proc load*(vm: SessionTimelineVM) =
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
+  vm.feeds.sessionResets.openSessionResets(vm.source, vm.sessionId,
+    proc(reset: StreamReset): bool =
+      target.restart()
+      true)
   vm.source.loadSessionEvents(vm.sessionId,
     proc(answer: DataResult[SessionEventHistory]) =
       if token != target.loadToken: return

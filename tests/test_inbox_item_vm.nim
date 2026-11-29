@@ -15,6 +15,10 @@
 ##   never show one as sent).
 ## - IsoNim's `TestClock` drives the heartbeat; nothing reads wall time.
 ##
+## `PendingDataSource` (a production state source: a server that has not
+## answered yet) holds each load of an item's page, so a test can answer a
+## load the page replaced, or one still out when the page was disposed.
+##
 ## Expected texts and records are written out by hand from the invented
 ## pages (`synthetic_inbox.nim`).
 
@@ -193,6 +197,56 @@ suite "what each page shows":
       check refusedSource.record.len == 2
       refused.dispose()
       disposeRoot()
+
+suite "loading the page":
+  test "an answer for a replaced load or a disposed page moves nothing":
+    let f = itemFixture("question")
+    var detail: InboxItemDetail
+    f.source.loadInboxItemDetail(f.item, proc(answer: DataResult[InboxItemDetail]) =
+      detail = answer.value)
+    type Seen = tuple[state: AsyncState, error, unresolvable, notice: string,
+                      revision: int, sessionId, prompt: string]
+    var seen: seq[Seen]
+    var asked: int
+    createRoot proc(disposeRoot: proc()) =
+      let pending = newPendingDataSource()
+      let vm = newInboxItemVM(pending, f.item, "")
+      proc saw() =
+        seen.add (vm.state.val, vm.error.val, vm.unresolvable.val, vm.notice,
+                  vm.revision.val, vm.sessionId, vm.detail.prompt)
+      vm.load()
+      vm.load()
+      pending.pendingItemDetails[0](success(detail))           # replaced
+      saw()                                                    # 0
+      pending.pendingItemDetails[1](missingResult[InboxItemDetail]("gone"))
+      saw()                                                    # 1
+      vm.load()
+      saw()                                                    # 2
+      pending.pendingItemDetails[2](success(detail))
+      saw()                                                    # 3
+      vm.load()
+      pending.pendingItemDetails[3](failure[InboxItemDetail]("the hub is restarting"))
+      saw()                                                    # 4
+      vm.load()
+      vm.dispose()
+      pending.pendingItemDetails[4](missingResult[InboxItemDetail]("gone"))
+      saw()                                                    # 5
+      asked = pending.pendingItemDetails.len
+      disposeRoot()
+    check asked == 5
+    check seen[0].state == asLoading and seen[0].revision == 0
+    check seen[0].prompt == "" and seen[0].sessionId == ""
+    check seen[1].state == asError and seen[1].error == ""
+    check seen[1].unresolvable == "gone" and seen[1].notice == "gone"
+    check seen[2].state == asLoading and seen[2].unresolvable == ""
+    check seen[2].notice == ItemLoadingNotice
+    check seen[3].state == asReady and seen[3].revision == 1
+    check seen[3].sessionId == detail.sessionId and seen[3].prompt == detail.prompt
+    check seen[4].state == asError and seen[4].error == "the hub is restarting"
+    check seen[4].unresolvable == "" and seen[4].prompt == detail.prompt
+    # Disposed: the late answer moved nothing.
+    check seen[5].state == asLoading and seen[5].unresolvable == ""
+    check seen[5].revision == 1
 
 suite "the answer form":
   test "validation: an empty answer, no option chosen, a confirmation undecided; nothing is sent":

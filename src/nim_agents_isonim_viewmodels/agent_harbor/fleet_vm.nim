@@ -40,13 +40,21 @@
 ## restarts it (`restart`). Disposing the viewmodel unsubscribes it. `feeds`
 ## reports each subscription (an error when the source does not provide the
 ## kind; a source that only answers loads leaves the list as loaded).
+##
+## Both loads are async values (`source_loads.nim`): the listing's, and the
+## selected session's event history, whose question is `selectedId` (none
+## for ""). `state`, `error`, `selectedEvents`, `eventsState` and
+## `eventsError` are derived from them; a reload's answer replaces an older
+## one still out, an answer for a session no longer selected is dropped,
+## and an answer that comes after the viewmodel was disposed moves nothing.
 
 import std/[algorithm, strutils]
-import isonim/core/[signals, computation, owner]
+import isonim/core/[signals, computation, owner, batch]
 import isonim/viewmodel
 import nim_agents/agent_harbor/[session_directory, activity_digest, fleet_fold]
 import ./data_source
 import ./source_feed
+import ./source_loads
 import ./progress_pie
 
 export data_source, source_feed, viewmodel, signals, computation,
@@ -117,18 +125,25 @@ type
     revision*: Signal[int]
       ## Moves whenever the fleet changes (a load answers, or a folded frame
       ## changes it); tracked reads depend on it.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
+    state*: Memo[AsyncState]
+      ## The listing's load: `asIdle` before `load`, `asLoading` while it is
+      ## out (a reload too), `asReady`, `asError` with `error`.
+    error*: Memo[string]
     filter*: Signal[FleetFilter]
     selectedId*: Signal[string]
     expandedId*: Signal[string]
       ## The row that shows all its activity lines ("" for none).
-    selectedEvents*: Signal[SessionEventHistory]
-    eventsState*: Signal[AsyncState]
-    eventsError*: Signal[string]
-    loadToken: int
-      ## Guards against an answer to a superseded load (a live source may
-      ## answer a reload's first request after its second).
+    selectedEvents*: Memo[SessionEventHistory]
+      ## The selected session's history once it is loaded; until then (and
+      ## when its load failed) an empty history of the selected session.
+    eventsState*: Memo[AsyncState]
+      ## The selected session's load: `asIdle` with no selection.
+    eventsError*: Memo[string]
+    loaded: Signal[bool]
+      ## True from the first `load`: the listing is asked.
+    listing: AsyncValue[FleetSnapshot]
+    events: AsyncValue[SessionEventHistory]
+      ## The selected session's history; its question is `selectedId`.
     feeds: SourceFeeds
 
 proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
@@ -138,18 +153,40 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
     let feeds = newSourceFeeds()
     # Disposing the viewmodel's root unsubscribes it from its source.
     onCleanup proc() = feeds.close()
-    FleetSnapshotVM(
+    let vm = FleetSnapshotVM(
       source: source, feeds: feeds,
       fold: initFleetFold(),
       revision: createSignal(0),
-      state: createSignal(asIdle),
-      error: createSignal(""),
       filter: createSignal(ffAll),
       selectedId: createSignal(""),
       expandedId: createSignal(""),
-      selectedEvents: createSignal(SessionEventHistory()),
-      eventsState: createSignal(asIdle),
-      eventsError: createSignal(""))
+      loaded: createSignal(false))
+    let target = vm
+    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
+      proc(): Option[AgentHarborDataSource] =
+        if target.loaded.val: some(target.source) else: none(AgentHarborDataSource),
+      proc(source: AgentHarborDataSource; done: FleetCallback) =
+        source.loadFleet(done),
+      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
+        target.fold = initFleetFold(snapshot)
+        target.revision.val = target.revision.val + 1)
+    vm.events = createSourceLoad[string, SessionEventHistory](
+      proc(): Option[string] =
+        let id = target.selectedId.val
+        if id.len > 0: some(id) else: none(string),
+      proc(id: string; done: EventsCallback) =
+        target.source.loadSessionEvents(id, done),
+      proc(id: string; history: SessionEventHistory) = discard)
+    let listing = vm.listing
+    let events = vm.events
+    vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
+    vm.error = createMemo(proc(): string = listing.error)
+    vm.selectedEvents = createMemo(proc(): SessionEventHistory =
+      if events.ready: events.val
+      else: SessionEventHistory(sessionId: target.selectedId.val))
+    vm.eventsState = createMemo(proc(): AsyncState = asyncStateOf(events.status))
+    vm.eventsError = createMemo(proc(): string = events.error)
+    vm
 
 proc sourceLabel*(vm: FleetSnapshotVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -169,29 +206,20 @@ proc restart*(vm: FleetSnapshotVM)
 
 proc load*(vm: FleetSnapshotVM) =
   ## Asks the source for the session list. The state is `asLoading` until it
-  ## answers; an answer to an older `load` is ignored. Subscribes to the
+  ## answers; a load while one is out replaces it. Subscribes to the
   ## source's fleet frames and resets first, replacing earlier
   ## subscriptions, so no frame falls between the answer and the
   ## subscription.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.apply(frame) == foApplied)
   vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
     target.restart()
     true)
-  vm.source.loadFleet proc(answer: DataResult[FleetSnapshot]) =
-    if token != target.loadToken: return
-    if answer.ok:
-      target.fold = initFleetFold(answer.value)
-      target.revision.val = target.revision.val + 1
-      target.state.val = asReady
-    else:
-      target.error.val = answer.error
-      target.state.val = asError
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.listing.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 proc matches(filter: FleetFilter; category: FleetCategory): bool =
   case filter
@@ -360,10 +388,7 @@ proc apply*(vm: FleetSnapshotVM; frame: FleetFrame): FoldOutcome =
   result = vm.fold.apply(frame)
   if result != foApplied: return
   if vm.selectedId.val.len > 0 and vm.fold.find(vm.selectedId.val) < 0:
-    vm.selectedId.val = ""
-    vm.selectedEvents.val = SessionEventHistory()
-    vm.eventsState.val = asIdle
-    vm.eventsError.val = ""
+    vm.selectedId.val = ""   # its events go with it (`events` is idle)
   if vm.expandedId.val.len > 0 and vm.fold.find(vm.expandedId.val) < 0:
     vm.expandedId.val = ""
   vm.revision.val = vm.revision.val + 1
@@ -377,11 +402,8 @@ proc restart*(vm: FleetSnapshotVM) =
   ## the expanded row are dropped (they named sessions of a fleet that is
   ## void), the filter is kept (the reader's choice, not the data's), and
   ## the list loads again.
-  vm.selectedId.val = ""
+  vm.selectedId.val = ""   # its events go with it (`events` is idle)
   vm.expandedId.val = ""
-  vm.selectedEvents.val = SessionEventHistory()
-  vm.eventsState.val = asIdle
-  vm.eventsError.val = ""
   vm.load()
 
 proc setFilter*(vm: FleetSnapshotVM; filter: FleetFilter) =
@@ -392,24 +414,11 @@ proc toggleExpanded*(vm: FleetSnapshotVM; sessionId: string) =
   vm.expandedId.val = if vm.expandedId.val == sessionId: "" else: sessionId
 
 proc select*(vm: FleetSnapshotVM; sessionId: string) =
-  ## Selects a session and loads its event history; selecting the selected
-  ## session again keeps it (a row click is not a toggle).
-  if vm.selectedId.val == sessionId and vm.eventsState.val in {asLoading, asReady}:
+  ## Selects a session and loads its event history (`selectedId` is the
+  ## events' question; "" selects none); selecting the selected session
+  ## again keeps it (a row click is not a toggle), unless its load failed,
+  ## which it then asks again.
+  if untrack(proc(): string = vm.selectedId.val) == sessionId:
+    if vm.events.status == AsyncStatus.failed: vm.events.refresh(pending = true)
     return
   vm.selectedId.val = sessionId
-  vm.selectedEvents.val = SessionEventHistory(sessionId: sessionId)
-  if sessionId.len == 0:
-    vm.eventsState.val = asIdle
-    return
-  vm.eventsState.val = asLoading
-  vm.eventsError.val = ""
-  let target = vm
-  vm.source.loadSessionEvents(sessionId,
-    proc(answer: DataResult[SessionEventHistory]) =
-      if target.selectedId.val != sessionId: return
-      if answer.ok:
-        target.selectedEvents.val = answer.value
-        target.eventsState.val = asReady
-      else:
-        target.eventsError.val = answer.error
-        target.eventsState.val = asError)

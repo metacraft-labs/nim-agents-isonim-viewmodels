@@ -52,14 +52,22 @@
 ## `setPassword` and the answer to the action that carries it, and is never
 ## published through a signal (`passwordSet` says only whether one is
 ## typed).
+##
+## **Loading.** The page's load is an async value (`source_loads.nim`,
+## `createSourceLookup`): `state`, `error` and `unresolvable` are derived
+## from it, a load while one is out replaces it, and an answer that comes
+## after the page was disposed moves nothing. The source's answer that it
+## does not hold the item (`missing`) is an answer, not a failure, so the
+## page can say the item is unresolvable rather than that loading failed.
 
-import isonim/core/[signals, owner, clock]
+import isonim/core/[signals, computation, owner, clock, batch]
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
 import ./data_source
+import ./source_loads
 import ./action_tracker
 
-export data_source, action_tracker, viewmodel, signals, clock
+export data_source, action_tracker, viewmodel, signals, computation, clock
 
 const
   ItemLoadingNotice* = "Loading the item\xE2\x80\xA6"
@@ -87,7 +95,10 @@ type
     clock: ClockBase
     item*: InboxItemRef
     sessionId*: string
-    loadToken: int
+    loaded: Signal[bool]
+      ## True from the first `load`: the item's page is asked.
+    page: AsyncValue[DataResult[InboxItemDetail]]
+      ## The item's page as the source answered it: found, or `missing`.
     detail: InboxItemDetail
     password: string
     lastTarget: string
@@ -97,9 +108,12 @@ type
     heartbeats: int
     revision*: Signal[int]
       ## Moves whenever the data changes the page.
-    state*: Signal[AsyncState]
-    error*: Signal[string]
-    unresolvable*: Signal[string]
+    state*: Memo[AsyncState]
+      ## `asIdle` before `load`, `asLoading` while it is out (a reload too),
+      ## `asReady`, `asError` with `error` (the load failed) or
+      ## `unresolvable` (the source does not hold the item).
+    error*: Memo[string]
+    unresolvable*: Memo[string]
     text*: Signal[string]
     choices*: Signal[seq[string]]
     decision*: Signal[string]
@@ -121,13 +135,26 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
     let vm = InboxItemVM(source: source, item: item, sessionId: sessionId,
                          tracker: (if tracker.isNil: newActionTracker() else: tracker),
                          clock: clock,
-                         revision: createSignal(0), state: createSignal(asIdle),
-                         error: createSignal(""), unresolvable: createSignal(""),
+                         revision: createSignal(0), loaded: createSignal(false),
                          text: createSignal(""), choices: createSignal(newSeq[string]()),
                          decision: createSignal(""), passwordSet: createSignal(false),
                          validation: createSignal(""), focusInput: createSignal(0))
     # Disposing the page stops its heartbeat.
     onCleanup proc() = vm.stopHeartbeat()
+    let target = vm
+    vm.page = createSourceLookup[InboxItemRef, InboxItemDetail](
+      proc(): Option[InboxItemRef] =
+        if target.loaded.val: some(target.item) else: none(InboxItemRef),
+      proc(item: InboxItemRef; done: ItemDetailCallback) =
+        target.source.loadInboxItemDetail(item, done),
+      proc(item: InboxItemRef; detail: InboxItemDetail) =
+        target.detail = detail
+        if target.sessionId.len == 0: target.sessionId = detail.sessionId
+        target.revision.val = target.revision.val + 1)
+    let page = vm.page
+    vm.state = createMemo(proc(): AsyncState = lookupStateOf(page))
+    vm.error = createMemo(proc(): string = page.error)
+    vm.unresolvable = createMemo(proc(): string = missingReasonOf(page))
     vm
 
 proc tracker*(vm: InboxItemVM): ActionTracker = vm.tracker
@@ -136,24 +163,12 @@ proc bump(vm: InboxItemVM) =
   vm.revision.val = vm.revision.val + 1
 
 proc load*(vm: InboxItemVM) =
-  ## Loads the item's page; `asLoading` until the source answers.
-  inc vm.loadToken
-  let token = vm.loadToken
-  vm.state.val = asLoading
-  vm.error.val = ""
-  vm.unresolvable.val = ""
-  let target = vm
-  vm.source.loadInboxItemDetail(vm.item, proc(answer: DataResult[InboxItemDetail]) =
-    if token != target.loadToken: return
-    if not answer.ok:
-      if answer.missing: target.unresolvable.val = answer.error
-      else: target.error.val = answer.error
-      target.state.val = asError
-      return
-    target.detail = answer.value
-    if target.sessionId.len == 0: target.sessionId = answer.value.sessionId
-    target.state.val = asReady
-    target.bump())
+  ## Loads the item's page; `asLoading` until the source answers. A load
+  ## while one is out replaces it.
+  if untrack(proc(): bool = vm.loaded.val):
+    vm.page.refresh(pending = true)
+  else:
+    vm.loaded.val = true
 
 # ---------------------------------------------------------------------------
 # Reading

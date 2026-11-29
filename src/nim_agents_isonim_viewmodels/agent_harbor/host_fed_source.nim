@@ -17,21 +17,59 @@
 ##   server could not replay from the host's cursor, so what a subscriber
 ##   folded may be stale and it loads again.
 ##
+## And the operator's inbox and its cursor (CTF-M7), when the host gives the
+## source its `InboxRequests`:
+##
+## - `loadInboxRead` asks the host to read the inbox with the cursor, and
+##   answers when the host's `hmInboxRead` for that id is delivered.
+## - `postInboxCursor` asks the host to send the press, and answers on its
+##   `hmCursorAnswer`. The host sends the posts in the order it was asked.
+## - `subscribeInboxNotices` asks the host to follow the inbox stream (once,
+##   with the first subscriber) and delivers each of its frames as an
+##   `InboxNotice`; an `hmStreamGone` says the server does not serve it.
+## - `tick`, called on the window's own timer, delivers the notice that the
+##   next item's warmth changed when its time comes (`nextChangeAt`), as
+##   `LiveDataSource.pump` does.
+##
+## Without them the inbox answers what the base source answers.
+##
+## And one session's activity (CTF-M3, an opened Agent Harbor tab), when the
+## host gives the source its `SessionRequests`, delivered as the native
+## `LiveDataSource` delivers it (the bookkeeping is the same module,
+## `session_follows.nim`):
+##
+## - `loadSessionEvents` asks the host to follow the session (once, with
+##   the first load; each follow has its own id) and answers when the
+##   session's history has been delivered: the host's `hmSessionCount`, then
+##   that many events. Every later event is an `ffEvent` frame numbered by
+##   its place in the session.
+## - `unfollowSession` (and `close`) asks the host to stop that follow; what
+##   the follow had sent and the window has not taken yet is dropped by its
+##   id, so a session followed again never doubles an event.
+## - `hmSessionAgain` resets that session's views only
+##   (`subscribeSessionResets`); `hmSessionDone` marks a session read once
+##   in a final state, and a lifecycle frame that says it left that state
+##   asks the host to follow it live again, from the events held.
+##
+## Without them a session's events are the base source's.
+##
 ## The host hands each message it receives to `deliver`, on the window's
 ## thread (its IPC handler), so a callback is never called from anywhere
 ## else, and never inside the `loadFleet` call. The host's half on Node is
 ## `node_follower.nim`; the messages are `host_messages.nim`.
 ##
-## What `deliver` does with each message mirrors `LiveDataSource.pump`, kept
-## separate while `live_source.nim` is being extended with the inbox stream
-## (CTF-M7); the two are to share one delivery once that lands.
+## What `deliver` does with each message mirrors `LiveDataSource.pump`. A
+## session's delivery is shared with it (`session_follows.nim`); the fleet's
+## and the inbox's are still written twice, to share one delivery the same
+## way.
 ##
 ## Pure: native and JavaScript.
 
 import std/[json, tables, times]
-import nim_agents/agent_harbor/[fleet_records, fleet_fold]
+import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor]
 import ./data_source
 import ./host_messages
+import ./session_follows
 
 export host_messages
 
@@ -39,6 +77,30 @@ type
   FleetRequest* = proc(loadId, pageSize: int) {.closure.}
     ## Asks the host for the newest `pageSize` sessions; the host answers
     ## with an `hmFleet` message carrying `loadId`.
+
+  InboxRequests* = object
+    ## What the source asks of its host for the inbox; nil members leave the
+    ## inbox to the base source.
+    read*: proc(loadId: int; cursorName: string) {.closure.}
+      ## Read `GET /api/v1/inbox?cursor=<cursorName>`; answer with an
+      ## `hmInboxRead` carrying `loadId`.
+    post*: proc(postId: int; cursorName: string; post: CursorPost) {.closure.}
+      ## Send the press, after every press asked for before it; answer with
+      ## an `hmCursorAnswer` carrying `postId`.
+    follow*: proc() {.closure.}
+      ## Follow `GET /api/v1/inbox/events`, posting its frames on `hsInbox`.
+
+  SessionRequests* = object
+    ## What the source asks of its host for sessions' activity; nil members
+    ## leave a session's events to the base source.
+    follow*: proc(sessionId: string; follow, alreadyRead: int) {.closure.}
+      ## Follow the session, as the native source's session worker does,
+      ## posting on `hsSession` with `follow` in every message. `alreadyRead`
+      ## is 0 for a new follow; for a session read once in a final state
+      ## that left it, the events the window holds, which the host skips
+      ## while the session's count is unchanged.
+    unfollow*: proc(sessionId: string; follow: int) {.closure.}
+      ## Stop that follow of the session; nothing more of it is delivered.
 
   StreamState = object
     connected: bool
@@ -48,24 +110,45 @@ type
 
   HostFedDataSource* = ref object of AgentHarborDataSource
     request: FleetRequest
+    inbox: InboxRequests
+    following: bool
     states: array[HostStream, StreamState]
     pendingLoads: Table[int, FleetCallback]
     nextLoad: int
     pageSize: int
     frameSubscribers: Subscribers[FleetFrame]
     resetSubscribers: Subscribers[StreamReset]
+    noticeSubscribers: Subscribers[InboxNotice]
+    pendingReads: Table[int, InboxReadCallback]
+    pendingPosts: Table[int, CursorAnswerCallback]
+    nextInboxChangeMs: int64
+      ## When the next item's warmth changes (0 for none known).
+    sessions: SessionRequests
+    follows: SessionFollows
+      ## What each followed session has read, its loads and its resets.
+    followIds: Table[string, int]
+      ## Each followed session's current follow, by id.
+    nextFollow: int
     closed: bool
 
 proc nowMs(): int64 = int64(epochTime() * 1000)
 
 proc newHostFedDataSource*(request: FleetRequest; label = "host";
-                           fleetPageSize = 200): HostFedDataSource =
+                           fleetPageSize = 200;
+                           inbox = InboxRequests();
+                           sessions = SessionRequests()): HostFedDataSource =
   ## A source the host feeds through `deliver`. `label` names the server in
   ## a panel's chrome (the host knows it: "live: <server>"); `fleetPageSize`
   ## is how many of the newest sessions a load asks for (the server's
-  ## maximum page is 200).
-  HostFedDataSource(label: label, request: request,
+  ## maximum page is 200). `inbox` is what it asks of the host for the
+  ## inbox (CTF-M7); left empty, the inbox is the base source's.
+  ## `sessions` is what it asks for sessions' activity (CTF-M3); left empty,
+  ## a session's events are the base source's.
+  HostFedDataSource(label: label, request: request, inbox: inbox,
+    sessions: sessions,
     pendingLoads: initTable[int, FleetCallback](),
+    pendingReads: initTable[int, InboxReadCallback](),
+    pendingPosts: initTable[int, CursorAnswerCallback](),
     pageSize: clamp(fleetPageSize, 1, 200))
 
 proc connected*(source: HostFedDataSource; stream = hsLifecycle): bool =
@@ -95,6 +178,54 @@ proc deliverLifecycleFrame(source: HostFedDataSource; message: HostMessage) =
   if frame.event == "resync":
     discard source.resetSubscribers.broadcast(success(StreamReset(atMs: at,
       reason: "the server could not replay the feed (" & frame.reason & ")")))
+  # A session read once in a final state that leaves it is followed again,
+  # from the events held (as `LiveDataSource` does).
+  if source.closed: return
+  let id = frame.sessionId
+  if id.len > 0 and frame.status.len > 0 and not frame.status.isFinal and
+      source.follows.isRead(id) and source.followIds.hasKey(id):
+    source.follows.resumed(id)
+    source.sessions.follow(id, source.followIds[id], source.follows.held(id))
+
+proc deliverSession(source: HostFedDataSource; message: HostMessage): bool =
+  ## One message of a followed session's follow; false (nothing delivered)
+  ## for a session not followed, or a follow that is no longer its own.
+  let id = message.session
+  if not source.followIds.hasKey(id) or source.followIds[id] != message.follow:
+    return false
+  case message.kind
+  of hmConnecting: source.follows.connecting(id)
+  of hmConnected: source.follows.connected(id)
+  of hmDisconnected, hmStreamGone: source.follows.disconnected(id, message.text)
+  of hmSessionCount:
+    let outcome = source.follows.count(id, message.ok, message.missing,
+                                       message.text)
+    if outcome.dropped:
+      # The host's follow stops after a count it cannot read.
+      source.followIds.del(id)
+      for done in outcome.waiting:
+        if source.closed: return
+        done(outcome.answer)
+  of hmFrame:
+    var live: FleetFrame
+    if source.follows.frame(id, message.data, live):
+      discard source.frameSubscribers.broadcast(success(live))
+  of hmSessionAgain: source.follows.again(id, message.text)
+  of hmSessionDone: source.follows.done(id)
+  of hmFleet, hmInboxRead, hmCursorAnswer: return false
+  true
+
+proc answerSessionLoads(source: HostFedDataSource) =
+  for (callbacks, history) in source.follows.readyLoads():
+    for done in callbacks:
+      if source.closed: return
+      done(success(history))
+
+proc deliverInboxFrame(source: HostFedDataSource; message: HostMessage) =
+  let notice = inboxNoticeOf(message.event, message.data, message.id)
+  if message.id.len > 0: source.states[hsInbox].cursor = message.id
+  if notice.nextChangeAtMs > 0: source.nextInboxChangeMs = notice.nextChangeAtMs
+  discard source.noticeSubscribers.broadcast(success(notice))
 
 proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
   ## Delivers one message from the host: frames and resets to the
@@ -102,6 +233,11 @@ proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
   ## delivered nothing: the source is closed, or the listing answers no load
   ## this source is waiting for.
   if source.closed: return false
+  if message.stream == hsSession and message.kind notin
+      {hmFleet, hmInboxRead, hmCursorAnswer}:
+    result = source.deliverSession(message)
+    if not source.closed: source.answerSessionLoads()
+    return
   case message.kind
   of hmConnecting:
     inc source.states[message.stream].connections
@@ -114,6 +250,21 @@ proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
   of hmFrame:
     case message.stream
     of hsLifecycle: source.deliverLifecycleFrame(message)
+    of hsInbox: source.deliverInboxFrame(message)
+    of hsSession: discard
+  of hmSessionCount, hmSessionAgain, hmSessionDone:
+    return false
+  of hmStreamGone:
+    source.states[message.stream].connected = false
+    source.states[message.stream].error = message.text
+  of hmInboxRead:
+    var done: InboxReadCallback
+    if not source.pendingReads.pop(message.loadId, done): return false
+    done(inboxReadResult(message.ok, message.text))
+  of hmCursorAnswer:
+    var done: CursorAnswerCallback
+    if not source.pendingPosts.pop(message.loadId, done): return false
+    done(cursorAnswerResult(message.ok, message.text))
   of hmFleet:
     var done: FleetCallback
     if not source.pendingLoads.pop(message.loadId, done): return false
@@ -143,8 +294,17 @@ proc close*(source: HostFedDataSource) =
   if source.closed: return
   source.closed = true
   source.pendingLoads.clear()
+  source.pendingReads.clear()
+  source.pendingPosts.clear()
   source.frameSubscribers = Subscribers[FleetFrame]()
   source.resetSubscribers = Subscribers[StreamReset]()
+  source.noticeSubscribers = Subscribers[InboxNotice]()
+  source.follows.clear()
+  var follows: seq[(string, int)]
+  for id, follow in source.followIds: follows.add (id, follow)
+  source.followIds.clear()
+  if not source.sessions.unfollow.isNil:
+    for (id, follow) in follows: source.sessions.unfollow(id, follow)
 
 method loadFleet*(source: HostFedDataSource; done: FleetCallback) =
   ## Asks the host for the newest page; `done` is called from `deliver`.
@@ -163,3 +323,102 @@ method subscribeFleetFrames*(source: HostFedDataSource;
 method subscribeResets*(source: HostFedDataSource;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
   source.resetSubscribers.subscribe(callback)
+
+proc tick*(source: HostFedDataSource; nowMs = nowMs()): bool =
+  ## On the window's own timer: when the next item's warmth changes, a
+  ## `changed` notice of the source's own, so the subscribers read the inbox
+  ## again (`LiveDataSource.pump` does the same). True when it delivered one.
+  if source.closed or source.nextInboxChangeMs <= 0 or
+      nowMs < source.nextInboxChangeMs:
+    return false
+  source.nextInboxChangeMs = 0
+  discard source.noticeSubscribers.broadcast(success(InboxNotice(kind: inChanged,
+    reasons: @["nextChangeAt"])))
+  true
+
+method loadInboxRead*(source: HostFedDataSource; cursorName: string;
+                      done: InboxReadCallback) =
+  ## Asks the host to read the inbox with the cursor; `done` is called from
+  ## `deliver`. With no host request, the base source's answer.
+  if source.inbox.read.isNil:
+    procCall loadInboxRead(AgentHarborDataSource(source), cursorName, done)
+    return
+  if source.closed:
+    done(failure[InboxRead]("the host-fed source is closed"))
+    return
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingReads[id] = done
+  source.inbox.read(id, cursorName)
+
+method postInboxCursor*(source: HostFedDataSource; name: string;
+                        post: CursorPost; done: CursorAnswerCallback) =
+  ## Asks the host to send the press (after every press before it); `done`
+  ## is called from `deliver`. With no host request, the base source's.
+  if source.inbox.post.isNil:
+    procCall postInboxCursor(AgentHarborDataSource(source), name, post, done)
+    return
+  if source.closed:
+    done(failure[CursorAnswer]("the host-fed source is closed"))
+    return
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingPosts[id] = done
+  source.inbox.post(id, name, post)
+
+method subscribeInboxNotices*(source: HostFedDataSource;
+    callback: FeedCallback[InboxNotice]): Subscription[InboxNotice] =
+  ## Asks the host to follow the inbox stream with the first subscriber.
+  if source.inbox.follow.isNil:
+    return procCall subscribeInboxNotices(AgentHarborDataSource(source), callback)
+  if not source.following and not source.closed:
+    source.following = true
+    source.inbox.follow()
+  source.noticeSubscribers.subscribe(callback)
+
+method loadSessionEvents*(source: HostFedDataSource; sessionId: string;
+                          done: EventsCallback) =
+  ## The session's events, oldest first, once the host has delivered its
+  ## history; `done` is called from `deliver`. The first load asks the host
+  ## to follow the session (`following`), and its later events arrive as
+  ## `ffEvent` frames until `unfollowSession`. With no host requests, the
+  ## base source's answer.
+  if source.sessions.follow.isNil:
+    procCall loadSessionEvents(AgentHarborDataSource(source), sessionId, done)
+    return
+  if source.closed:
+    done(failure[SessionEventHistory]("the host-fed source is closed"))
+    return
+  if not source.follows.start(sessionId, done): return
+  inc source.nextFollow
+  source.followIds[sessionId] = source.nextFollow
+  source.sessions.follow(sessionId, source.nextFollow, 0)
+
+proc following*(source: HostFedDataSource; sessionId: string): bool =
+  ## Whether the source follows session `sessionId` (loaded, and not
+  ## unfollowed or found unreadable since).
+  source.follows.follows(sessionId)
+
+proc unfollowSession*(source: HostFedDataSource; sessionId: string) =
+  ## Asks the host to stop following session `sessionId`: nothing more of it
+  ## is delivered, including what the host had sent and the window has not
+  ## taken yet. A later load follows it again from its start.
+  var follow: int
+  if not source.followIds.pop(sessionId, follow): return
+  source.follows.stop(sessionId)
+  if not source.sessions.unfollow.isNil:
+    source.sessions.unfollow(sessionId, follow)
+
+proc sessionConnections*(source: HostFedDataSource; sessionId: string): int =
+  ## The stream connections the host opened for session `sessionId`.
+  source.follows.connections(sessionId)
+
+proc followedLive*(source: HostFedDataSource; sessionId: string): bool =
+  ## Whether session `sessionId` is followed live (not read once in a final
+  ## state).
+  source.follows.followedLive(sessionId)
+
+method subscribeSessionResets*(source: HostFedDataSource; sessionId: string;
+    callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
+  ## Told when session `sessionId` is read again from its start.
+  source.follows.subscribeResets(sessionId, callback)

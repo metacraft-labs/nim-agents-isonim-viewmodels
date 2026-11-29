@@ -76,10 +76,14 @@ Structure:
   `NodeHarborFollower` in the main process (JavaScript on Node, `fetch`),
   which posts `host_messages.nim` `HostMessage`s, and `host_fed_source.nim`
   `HostFedDataSource` in each window (pure), which asks the host for the
-  fleet and delivers the messages it is handed. Tests:
-  `tests/test_host_fed_source.nim` (native and JS) and
-  `tests/test_node_follower.nim` (a real server, the follower run under
-  Node by `tests/probes/node_follower_probe.nim`).
+  fleet (and, given `InboxRequests`, for the inbox: reads, cursor presses
+  sent one at a time in order, and the inbox stream) and delivers the
+  messages it is handed. Tests: `tests/test_host_fed_source.nim` (native
+  and JS), `tests/test_node_follower.nim` (a real server, the follower run
+  under Node by `tests/probes/node_follower_probe.nim`) and
+  `tests/test_node_follower_inbox.nim` (the inbox through the follower, and
+  two windows on one follower staying on one walk, over the fake inbox
+  server in `tests/support/`, which also holds the probe's helpers).
   A change's review is `changes_vm.nim` `ChangesVM`; the operator's inbox
   `inbox_vm.nim` `InboxVM`, one item's page `inbox_item_vm.nim`
   `InboxItemVM`, and the actions they send `action_tracker.nim`
