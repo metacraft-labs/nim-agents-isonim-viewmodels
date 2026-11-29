@@ -32,7 +32,7 @@ import nim_agent_harbor
 import nim_agent_harbor/testing/real_server
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
-import ./support/node_probe
+import ./support/[node_probe, session_end]
 
 const apiKey = "viewmodels-node-sessions-key"
 
@@ -73,17 +73,11 @@ proc createSession(server: RealServer; prompt: string): string =
 proc historyCount(server: RealServer; id: string): int =
   server.creator.readEventHistoryJson(id, limit = 1)["total_count"].getInt()
 
-proc waitForEnd(server: RealServer; id: string) =
-  ## Until the session's history stops growing (a probe session ends within
-  ## seconds, and may add a last `status` after its lifecycle completes).
-  var last = -1
-  var still = 0
-  let deadline = getMonoTime() + initDuration(seconds = 60)
-  while getMonoTime() < deadline and still < 4:
-    sleep(500)
-    let now = server.historyCount(id)
-    if now == last and now > 0: inc still else: still = 0
-    last = now
+proc waitForEnd(server: RealServer; id: string): bool =
+  ## Until the server says the session ended (`support/session_end`): a
+  ## probe session ends at its workspace or agent start, after seconds of
+  ## quiet history on a loaded host.
+  server.creator.waitForEnd(id)
 
 proc ofFollow(messages: seq[HostMessage]; id: string; follow: int): seq[HostMessage] =
   messages.filterIt(it.stream == hsSession and it.session == id and
@@ -135,7 +129,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("ended node probe")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       let total = server.historyCount(id)
       let probe = startProbePiped(server.baseUrl, apiKey)
       defer: probe.stop()
@@ -173,7 +167,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       window.load(id)
       let follow = window.follows[0].follow
       probe.command("session-follow " & id & " " & $follow & " 0")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       sleep(1000)
       # The same session, followed again after it ended (read once).
       let after = newWindow()
@@ -203,7 +197,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("reconnect node probe")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       let total = server.historyCount(id)
       # The ended session followed live, with a short silence allowed: its
       # stream stays open and quiet, so it reconnects every 1.5 s.
@@ -240,7 +234,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       probe.command("session-unfollow " & id & " 1")
       discard probe.waitFor(proc(m: seq[HostMessage]): bool =
         probe.lines.anyIt(it{"probe"}.getStr == "unfollowed"))
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       sleep(1000)
       var afterUnfollow = 0
       var unfollowed = false

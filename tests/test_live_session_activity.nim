@@ -43,7 +43,7 @@ import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/live_source
 import nim_agents_isonim_viewmodels/agent_harbor/session_timeline_vm
 import nim_agents_isonim_viewmodels/agent_harbor/session_events
-import ./support/fake_session_server
+import ./support/[fake_session_server, session_end]
 
 const apiKey = "viewmodels-live-activity-key"
 
@@ -86,18 +86,11 @@ proc createSession(server: RealServer; prompt: string): string =
 proc historyCount(server: RealServer; id: string): int =
   server.creator.readEventHistoryJson(id, limit = 1)["total_count"].getInt()
 
-proc waitForEnd(server: RealServer; id: string) =
-  ## Until the session's history stops growing: a probe session ends at its
-  ## workspace or agent start within seconds, and may add a last `status`
-  ## after its lifecycle says it completed.
-  var last = -1
-  var still = 0
-  let deadline = getMonoTime() + initDuration(seconds = 60)
-  while getMonoTime() < deadline and still < 4:
-    sleep(500)
-    let now = server.historyCount(id)
-    if now == last and now > 0: inc still else: still = 0
-    last = now
+proc waitForEnd(server: RealServer; id: string): bool =
+  ## Until the server says the session ended (`support/session_end`): a
+  ## probe session ends at its workspace or agent start, after seconds of
+  ## quiet history on a loaded host.
+  server.creator.waitForEnd(id)
 
 proc texts(vm: SessionTimelineVM): seq[string] =
   ## Every line the timeline draws with every group and item open.
@@ -120,7 +113,7 @@ suite "SessionTimelineVM over LiveDataSource":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("ended probe")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
       defer: source.close()
       var state = asIdle
@@ -154,11 +147,12 @@ suite "SessionTimelineVM over LiveDataSource":
       let id = server.createSession("live probe")
       var liveLines, laterLines: seq[string]
       var liveState, laterState = asIdle
+      var ended = false
       createRoot proc(disposeRoot: proc()) =
         let vm = newSessionTimelineVM(source, id)
         vm.load()
         discard source.pumpUntil(proc(): bool = vm.state.val != asLoading)
-        server.waitForEnd(id)
+        ended = server.waitForEnd(id)
         source.settle(1000)
         liveState = vm.state.val
         liveLines = vm.texts
@@ -176,6 +170,7 @@ suite "SessionTimelineVM over LiveDataSource":
         laterLines = vm.texts
         vm.dispose()
         disposeRoot()
+      require ended
       check liveState == asReady
       check laterState == asReady
       check liveLines.len > 0
@@ -195,6 +190,7 @@ suite "SessionTimelineVM over LiveDataSource":
       var eventsAfterUnfollow = 0
       var unfollowed = false
       var followingBefore, followingAfter: bool
+      var ended = false
       createRoot proc(disposeRoot: proc()) =
         let vm = newSessionTimelineVM(source, id)
         let counting = source.subscribeFleetFrames(proc(
@@ -209,11 +205,12 @@ suite "SessionTimelineVM over LiveDataSource":
         source.unfollowSession(id)
         unfollowed = true
         followingAfter = source.following(id)
-        server.waitForEnd(id)
+        ended = server.waitForEnd(id)
         source.settle(1000)
         counting.cancel()
         vm.dispose()
         disposeRoot()
+      require ended
       check followingBefore
       check not followingAfter
       check eventsAfterUnfollow == 0
@@ -223,7 +220,7 @@ suite "SessionTimelineVM over LiveDataSource":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("followed again probe")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       let total = server.historyCount(id)
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
       defer: source.close()
@@ -313,7 +310,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("unchanged drop probe")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       # An ended session's stream stays open and silent: the short read
       # deadline drops it, again and again.
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
@@ -356,7 +353,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let quiet = server.createSession("quiet probe")
-      server.waitForEnd(quiet)
+      require server.waitForEnd(quiet)
       # A read deadline shorter than the probe's gaps between events: its
       # stream drops while events still arrive, and the count changes.
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
@@ -367,6 +364,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       var quietRestarted = false
       var liveLines: seq[string]
       var active = ""
+      var activeEnded = false
       createRoot proc(disposeRoot: proc()) =
         let quietVm = newSessionTimelineVM(source, quiet)
         quietVm.load()
@@ -388,7 +386,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
           pdUnchanged)
         let vm = newSessionTimelineVM(source, active)
         vm.load()
-        server.waitForEnd(active)
+        activeEnded = server.waitForEnd(active)
         source.settle(1500)
         discard source.pumpUntil(proc(): bool = vm.state.val == asReady)
         liveLines = vm.texts
@@ -409,6 +407,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
         laterLines = vm.texts
         vm.dispose()
         disposeRoot()
+      require activeEnded
       check activeResets >= 1
       check quietResets == 0
       check sourceResets == 0
@@ -421,7 +420,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("ended probe, read once")
-      server.waitForEnd(id)
+      require server.waitForEnd(id)
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
       defer: source.close()
       var lines: seq[string]
