@@ -71,6 +71,7 @@ const viewmodelTests = @[
   "tests/test_nimcache_is_worktree_local.nim",
   "tests/test_fixture_set_rebuilds_on_switch.nim",
   "tests/test_repro_collections_match_justfile.nim",
+  "tests/test_no_legacy_isonim_apis.nim",
 ]
 
 const viewmodelJsBuildStems = @[
