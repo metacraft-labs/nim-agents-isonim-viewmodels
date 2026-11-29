@@ -92,6 +92,13 @@ proc waitForEnd(server: RealServer; id: string): bool =
   ## quiet history on a loaded host.
   server.creator.waitForEnd(id)
 
+proc waitForSettled(server: RealServer; id: string): bool =
+  ## Until the session ended and its history stopped growing
+  ## (`support/session_end`): the server still writes a failed session's
+  ## terminal status after its first one, so a case that compares counts
+  ## with the session's history reads them once it has settled.
+  server.creator.waitForSettled(id)
+
 proc texts(vm: SessionTimelineVM): seq[string] =
   ## Every line the timeline draws with every group and item open.
   vm.expandAll()
@@ -220,7 +227,7 @@ suite "SessionTimelineVM over LiveDataSource":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("followed again probe")
-      require server.waitForEnd(id)
+      require server.waitForSettled(id)
       let total = server.historyCount(id)
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey))
       defer: source.close()
@@ -310,7 +317,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("unchanged drop probe")
-      require server.waitForEnd(id)
+      require server.waitForSettled(id)
       # An ended session's stream stays open and silent: the short read
       # deadline drops it, again and again.
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),
@@ -353,7 +360,7 @@ suite "SessionTimelineVM over LiveDataSource: drops, resets and ended sessions":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let quiet = server.createSession("quiet probe")
-      require server.waitForEnd(quiet)
+      require server.waitForSettled(quiet)
       # A read deadline shorter than the probe's gaps between events: its
       # stream drops while events still arrive, and the count changes.
       let source = newLiveDataSource(server.baseUrl, apiKeyAuth(apiKey),

@@ -79,6 +79,13 @@ proc waitForEnd(server: RealServer; id: string): bool =
   ## quiet history on a loaded host.
   server.creator.waitForEnd(id)
 
+proc waitForSettled(server: RealServer; id: string): bool =
+  ## Until the session ended and its history stopped growing
+  ## (`support/session_end`): the server still writes a failed session's
+  ## terminal status after its first one, so a case that compares counts
+  ## with the session's history, or follows it after its end, starts here.
+  server.creator.waitForSettled(id)
+
 proc settledCount(server: RealServer; id: string): int =
   ## The session's history count once it has not changed for two seconds:
   ## every event it writes, its last terminal ones included.
@@ -187,7 +194,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       window.load(id)
       let follow = window.follows[0].follow
       probe.command("session-follow " & id & " " & $follow & " 0")
-      require server.waitForEnd(id)
+      require server.waitForSettled(id)
       sleep(1000)
       # The same session, followed again after it ended (read once).
       let after = newWindow()
@@ -217,7 +224,7 @@ suite "NodeHarborFollower: one session's activity, for a window":
       let server = startServer(binary, apiKey)
       defer: server.stop()
       let id = server.createSession("reconnect node probe")
-      require server.waitForEnd(id)
+      require server.waitForSettled(id)
       let total = server.historyCount(id)
       # The ended session followed live, with a short silence allowed: its
       # stream stays open and quiet, so it reconnects every 1.5 s.

@@ -49,3 +49,28 @@ proc waitForEnd*(client: HarborClient; id: string; seconds = 60): bool =
     " s: its report says " & status & ", its history holds " & $total &
     " events, the newest " & newest)
   false
+
+proc waitForSettled*(client: HarborClient; id: string; quietMs = 1000;
+                     seconds = 60): bool =
+  ## Until session `id` has ended (`waitForEnd`) and its history has stopped
+  ## growing: its `total_count` unchanged for `quietMs`. The server still
+  ## writes events after a session's first final status (`ah` 0.6.17 wrote a
+  ## failed session's `status: failed` three times, the last about 96 ms
+  ## after the first, measured 2026-11-29), so a case that reads a session's
+  ## count, or follows it, "once it has ended" reads it here. False, with a
+  ## `checkpoint`, if it does not settle within `seconds`.
+  if not client.waitForEnd(id, seconds): return false
+  let deadline = getMonoTime() + initDuration(seconds = seconds)
+  var last = client.newestEvent(id).total
+  var quietSince = getMonoTime()
+  while getMonoTime() < deadline:
+    sleep(100)
+    let now = client.newestEvent(id).total
+    if now != last:
+      last = now
+      quietSince = getMonoTime()
+    elif getMonoTime() - quietSince >= initDuration(milliseconds = quietMs):
+      return true
+  checkpoint("session " & id & " did not settle within " & $seconds &
+    " s: its history kept growing, at " & $last & " events")
+  false
