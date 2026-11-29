@@ -26,6 +26,14 @@
 ##   `<element>`, at once, since an answer comes whole); the viewmodel
 ##   starts each load's marks (`beginLoad`).
 ##
+## - `createSourceLookup` is the same for a load whose `missing` answer
+##   (`DataResult.missing`: the source does not hold what was asked for, a
+##   404) is shown apart from a failure: the answer is the `DataResult`
+##   itself when it is found or missing, so the kind survives (a value's
+##   failure carries only its message); `lookupStateOf` reads a missing
+##   answer as `asError` and `missingReasonOf` gives its reason, while
+##   `error` stays the reason of a real failure only.
+##
 ## Why a stream of one chunk (`fromCallbacks` and `createAsyncStream`)
 ## rather than `createAsyncFromCallback`: a source that answers while the
 ## load is called must be shown at once, in the propagation that asked, as
@@ -90,3 +98,39 @@ proc createSourceLoad*[S, T](
     proc(acc: var T; chunk: T) = acc = chunk,
     marks = marks, element = element,
     onDone = proc(question: Option[S]; value: T) = onDone(question.get, value))
+
+proc createSourceLookup*[S, T](
+    input: proc(): Option[S];
+    load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
+    onFound: proc(question: S; value: T)): AsyncValue[DataResult[T]] =
+  ## `createSourceLoad` for a load whose `missing` answer is not a failure
+  ## but an answer: the value is the source's `DataResult` when it found
+  ## what was asked for or answered that it does not hold it, and fails
+  ## with the source's reason otherwise. `onFound` is called with each found
+  ## answer of the current question; a missing one leaves what the
+  ## viewmodel holds as it is.
+  createSourceLoad[S, DataResult[T]](
+    input,
+    proc(question: S; done: proc(answer: DataResult[DataResult[T]]) {.closure.}) =
+      load(question, proc(answer: DataResult[T]) =
+        if answer.ok or answer.missing: done(success(answer))
+        else: done(failure[DataResult[T]](answer.error))),
+    proc(question: S; answer: DataResult[T]) =
+      if answer.ok: onFound(question, answer.value))
+
+proc isMissing[T](lookup: AsyncValue[DataResult[T]]): bool =
+  ## The current question was answered `missing` (tracked).
+  lookup.ready and lookup.withVal(proc(answer: DataResult[T]): bool =
+    not answer.ok)
+
+proc lookupStateOf*[T](lookup: AsyncValue[DataResult[T]]): AsyncState =
+  ## A lookup's status in the viewmodels' vocabulary (tracked): as
+  ## `asyncStateOf`, and `asError` for an answer that the source does not
+  ## hold what was asked for.
+  if lookup.isMissing: asError else: asyncStateOf(lookup.status)
+
+proc missingReasonOf*[T](lookup: AsyncValue[DataResult[T]]): string =
+  ## Why the source does not hold what the current question asked for, ""
+  ## unless it answered `missing` (tracked).
+  if not lookup.isMissing: return ""
+  lookup.withVal(proc(answer: DataResult[T]): string = answer.error)

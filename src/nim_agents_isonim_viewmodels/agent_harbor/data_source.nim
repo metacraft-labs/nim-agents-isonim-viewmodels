@@ -697,6 +697,7 @@ type
     pendingActions*: seq[ActionCallback]
     pendingTestPlatforms*: seq[TestPlatformsCallback]
     pendingSessionTestRuns*: seq[SessionTestRunsCallback]
+    pendingItemDetails*: seq[ItemDetailCallback]
     inboxSubscribers*: Subscribers[InboxEvent]
     progressSubscribers*: ProgressSubscribers
       ## Accepted and never sent to: a server whose event stream is open and
@@ -769,7 +770,7 @@ method postInboxCursor*(source: PendingDataSource; name: string;
 
 method loadInboxItemDetail*(source: PendingDataSource; item: InboxItemRef;
                             done: ItemDetailCallback) =
-  discard
+  source.pendingItemDetails.add done
 
 method loadFileDiff*(source: PendingDataSource; sessionId, base, path: string;
                      done: FileDiffCallback) =
