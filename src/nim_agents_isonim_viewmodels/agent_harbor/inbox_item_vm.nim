@@ -59,6 +59,8 @@
 ## after the page was disposed moves nothing. The source's answer that it
 ## does not hold the item (`missing`) is an answer, not a failure, so the
 ## page can say the item is unresolvable rather than that loading failed.
+## `readiness` records when the page is shown (element `inbox-item`), per
+## load; an item the source does not hold marks nothing.
 
 import isonim/core/[signals, computation, owner, clock, batch]
 import isonim/viewmodel
@@ -99,6 +101,8 @@ type
       ## True from the first `load`: the item's page is asked.
     page: AsyncValue[DataResult[InboxItemDetail]]
       ## The item's page as the source answered it: found, or `missing`.
+    readiness*: ReadinessMarks
+      ## Per load: `inbox-item` is shown.
     detail: InboxItemDetail
     password: string
     lastTarget: string
@@ -136,6 +140,7 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
                          tracker: (if tracker.isNil: newActionTracker() else: tracker),
                          clock: clock,
                          revision: createSignal(0), loaded: createSignal(false),
+                         readiness: newReadinessMarks("agent-harbor:"),
                          text: createSignal(""), choices: createSignal(newSeq[string]()),
                          decision: createSignal(""), passwordSet: createSignal(false),
                          validation: createSignal(""), focusInput: createSignal(0))
@@ -150,7 +155,8 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
       proc(item: InboxItemRef; detail: InboxItemDetail) =
         target.detail = detail
         if target.sessionId.len == 0: target.sessionId = detail.sessionId
-        target.revision.val = target.revision.val + 1)
+        target.revision.val = target.revision.val + 1,
+      vm.readiness, "inbox-item")
     let page = vm.page
     vm.state = createMemo(proc(): AsyncState = lookupStateOf(page))
     vm.error = createMemo(proc(): string = page.error)
@@ -164,7 +170,8 @@ proc bump(vm: InboxItemVM) =
 
 proc load*(vm: InboxItemVM) =
   ## Loads the item's page; `asLoading` until the source answers. A load
-  ## while one is out replaces it.
+  ## while one is out replaces it. Starts the readiness marks again.
+  vm.readiness.beginLoad()
   if untrack(proc(): bool = vm.loaded.val):
     vm.page.refresh(pending = true)
   else:

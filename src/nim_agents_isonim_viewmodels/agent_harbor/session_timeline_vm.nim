@@ -78,6 +78,10 @@
 ## still asks them. A run's events are a subscription (`SourceFeed`), not
 ## a load: they are pushed with no question, each answered at once with
 ## what it did; a load closes the previous runs' subscriptions.
+## `readiness` records, per load, when the history is shown (element
+## `activity`; a session the source does not hold marks nothing), and when
+## the link spans and the test runs are (`activity-links`,
+## `activity-test-runs`).
 
 import std/[json, sets, strutils]
 import isonim/core/[signals, computation, owner]
@@ -167,6 +171,8 @@ type
       ## The history's found answer shown (nil before the first, and from
       ## each `load` until its history is found): the question of the link
       ## spans and the test runs.
+    readiness*: ReadinessMarks
+      ## Per load: `activity`, `activity-links`, `activity-test-runs`.
     feeds: SourceFeeds
     expanded: HashSet[string]
     revision*: Signal[int]
@@ -227,6 +233,7 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
                       revision: createSignal(0), readerRevision: createSignal(0),
                       loaded: createSignal(false), unseen: createSignal(0),
                       historyAnswer: createSignal(SourceAnswer[string](nil)),
+                      readiness: newReadinessMarks("agent-harbor:"),
                       focus: createSignal(""), follow: createSignal(true),
                       readingAt: createSignal(""), filter: createSignal(""),
                       connection: createSignal(""))
@@ -238,7 +245,8 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
         target.source.loadSessionEvents(id, done),
       proc(id: string; history: SessionEventHistory) =
         target.foldHistory(history)
-        target.historyAnswer.val = answerOf(id))
+        target.historyAnswer.val = answerOf(id),
+      created.readiness, "activity")
     let history = created.history
     created.state = createMemo(proc(): AsyncState = lookupStateOf(history))
     created.error = createMemo(proc(): string = history.error)
@@ -257,13 +265,15 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
       proc(id: string; spans: seq[MessageLinkSpans]) =
         if spans.len == 0: return
         target.linkSpans = spans
-        target.bump())
+        target.bump(),
+      created.readiness, "activity-links")
     created.runs = createChainedLoad[string, seq[domain_test_runs.TestRunState]](
       shown,
       proc(id: string; done: SessionTestRunsCallback) =
         target.source.loadSessionTestRuns(id, done),
       proc(id: string; runs: seq[domain_test_runs.TestRunState]) =
-        target.foldRuns(runs))
+        target.foldRuns(runs),
+      created.readiness, "activity-test-runs")
     created
 
 proc sourceLabel*(vm: SessionTimelineVM): string =
@@ -413,7 +423,9 @@ proc foldHistory(vm: SessionTimelineVM; history: SessionEventHistory) =
 proc load*(vm: SessionTimelineVM) =
   ## Subscribes to the source's frames and resets, then loads the session's
   ## history; `asLoading` until it answers. A load while one is out
-  ## replaces it; the previous runs' subscriptions are closed.
+  ## replaces it; the previous runs' subscriptions are closed. Starts the
+  ## readiness marks again.
+  vm.readiness.beginLoad()
   vm.pending = @[]
   vm.closeRunFeeds()
   # The history's answer is withdrawn until this load's answers: the link

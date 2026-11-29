@@ -47,6 +47,10 @@
 ## `eventsError` are derived from them; a reload's answer replaces an older
 ## one still out, an answer for a session no longer selected is dropped,
 ## and an answer that comes after the viewmodel was disposed moves nothing.
+## `readiness` records when the listing is shown (element `fleet`), per
+## load; `eventsReadiness` when the selected session's history is
+## (`session-events`), per selection, from what is shown once a batch that
+## moved the selection has ended (`markShownAnswers`).
 
 import std/[algorithm, strutils]
 import isonim/core/[signals, computation, owner, batch]
@@ -144,6 +148,10 @@ type
     listing: AsyncValue[FleetSnapshot]
     events: AsyncValue[SessionEventHistory]
       ## The selected session's history; its question is `selectedId`.
+    readiness*: ReadinessMarks
+      ## Per load of the listing: `fleet` is shown.
+    eventsReadiness*: ReadinessMarks
+      ## Per selection (and per retry of a failed one): `session-events`.
     feeds: SourceFeeds
 
 proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
@@ -160,7 +168,9 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
       filter: createSignal(ffAll),
       selectedId: createSignal(""),
       expandedId: createSignal(""),
-      loaded: createSignal(false))
+      loaded: createSignal(false),
+      readiness: newReadinessMarks("agent-harbor:"),
+      eventsReadiness: newReadinessMarks("agent-harbor:"))
     let target = vm
     vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
       proc(): Option[AgentHarborDataSource] =
@@ -169,14 +179,19 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
         source.loadFleet(done),
       proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
         target.fold = initFleetFold(snapshot)
-        target.revision.val = target.revision.val + 1)
+        target.revision.val = target.revision.val + 1,
+      vm.readiness, "fleet")
+    proc selection(): Option[string] =
+      let id = target.selectedId.val
+      if id.len > 0: some(id) else: none(string)
     vm.events = createSourceLoad[string, SessionEventHistory](
-      proc(): Option[string] =
-        let id = target.selectedId.val
-        if id.len > 0: some(id) else: none(string),
+      selection,
       proc(id: string; done: EventsCallback) =
         target.source.loadSessionEvents(id, done),
       proc(id: string; history: SessionEventHistory) = discard)
+    # The selection changes, inside a batch too: its marks are recorded from
+    # what is shown, not as an answer is delivered (`markShownAnswers`).
+    markShownAnswers(vm.events, selection, vm.eventsReadiness, "session-events")
     let listing = vm.listing
     let events = vm.events
     vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
@@ -209,7 +224,8 @@ proc load*(vm: FleetSnapshotVM) =
   ## answers; a load while one is out replaces it. Subscribes to the
   ## source's fleet frames and resets first, replacing earlier
   ## subscriptions, so no frame falls between the answer and the
-  ## subscription.
+  ## subscription. Starts the listing's readiness marks again.
+  vm.readiness.beginLoad()
   let target = vm
   vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
     target.apply(frame) == foApplied)
@@ -419,6 +435,9 @@ proc select*(vm: FleetSnapshotVM; sessionId: string) =
   ## again keeps it (a row click is not a toggle), unless its load failed,
   ## which it then asks again.
   if untrack(proc(): string = vm.selectedId.val) == sessionId:
-    if vm.events.status == AsyncStatus.failed: vm.events.refresh(pending = true)
+    if vm.events.status == AsyncStatus.failed:
+      vm.eventsReadiness.beginLoad()
+      vm.events.refresh(pending = true)
     return
+  if sessionId.len > 0: vm.eventsReadiness.beginLoad()
   vm.selectedId.val = sessionId

@@ -24,6 +24,7 @@ import std/[json, sequtils, sets, strutils, unittest]
 import isonim/core/[owner, signals, clock, batch]
 import nim_agents_isonim_viewmodels
 import nim_agents/agent_harbor/trace_links
+import isonim/services/readiness
 
 const
   Session = "5ca1ab1e-0f01-4f00-8000-00000000f001"
@@ -995,3 +996,24 @@ suite "a reload and the answers still out":
         check source.followers == @[pdApplied]
         vm.dispose()
         disposeRoot()
+
+  test "review: an older link-spans or test-runs answer in the batch of a reload marks nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldAnswers(holdLinks = true, holdRuns = true)
+      let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
+      vm.load()
+      check vm.readiness.has("activity")
+      check not vm.readiness.has("activity-links")
+      batch proc() =
+        vm.load()
+        source.answerLinks(0)
+        source.answerRuns(0)
+      check vm.readiness.has("activity")
+      check not vm.readiness.has("activity-links")
+      check not vm.readiness.has("activity-test-runs")
+      source.answerLinks(1)
+      source.answerRuns(1)
+      check vm.readiness.has("activity-links")
+      check vm.readiness.has("activity-test-runs")
+      vm.dispose()
+      disposeRoot()

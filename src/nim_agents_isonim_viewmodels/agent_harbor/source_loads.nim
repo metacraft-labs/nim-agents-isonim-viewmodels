@@ -36,7 +36,14 @@
 ## - with `marks` and `element`, each answer records the element's
 ##   readiness marks (`isonim/services/readiness`: `<element>:first` and
 ##   `<element>`, at once, since an answer comes whole); the viewmodel
-##   starts each load's marks (`beginLoad`).
+##   starts each load's marks (`beginLoad`). The async value records them
+##   as the answer is delivered, which is right for a question that does
+##   not change (a load asked again with `refresh`, which replaces the
+##   flight at once). For a question that changes, an answer to the old
+##   one delivered inside the batch that changed it would record the new
+##   question's marks (above: its flight is still live there), so such a
+##   load records them with `markShownAnswers` instead, from what the value
+##   shows once the batch has ended.
 ##
 ## - `createSourceLookup` is the same for a load whose `missing` answer
 ##   (`DataResult.missing`: the source does not hold what was asked for, a
@@ -44,7 +51,8 @@
 ##   itself when it is found or missing, so the kind survives (a value's
 ##   failure carries only its message); `lookupStateOf` reads a missing
 ##   answer as `asError` and `missingReasonOf` gives its reason, while
-##   `error` stays the reason of a real failure only.
+##   `error` stays the reason of a real failure only. Its readiness marks
+##   are recorded for a found answer only: a missing one shows no data.
 ##
 ## - `createChainedLoad` is a load asked once per answer of another load
 ##   (its parent): the link spans of a session's messages after each answer
@@ -75,7 +83,7 @@
 
 import std/options
 
-import isonim/core/batch
+import isonim/core/[batch, computation]
 import isonim/viewmodel
 import isonim/services/[async_value, callbacks, readiness, streams]
 import ./data_source
@@ -181,16 +189,40 @@ proc createChainedLoad*[S, T](
     proc(answer: SourceAnswer[S]; value: T) = onDone(answer.question, value),
     marks, element)
 
+proc markShownAnswers*[S, T](value: AsyncValue[T]; input: proc(): S;
+                             marks: ReadinessMarks; element: string) =
+  ## Records `element`'s readiness marks (first and complete at once) when
+  ## `value` shows the whole answer to its current question (`done`), for
+  ## a load whose question (`input`, the value's own) changes; pass no
+  ## marks to the load itself then. An effect, created under the current
+  ## owner (the viewmodel's), so it ends with it.
+  ##
+  ## Why from what is shown rather than when the answer is delivered:
+  ## inside a batch that changes the question, the old question's flight
+  ## is still live and takes its answer (see the module documentation);
+  ## whether that flight is kept is known only when the batch ends (the
+  ## question may have come back to it). `done` is read after the batch,
+  ## so an answer to a question replaced in it records nothing, and one
+  ## to a question that came back records its marks. The effect also
+  ## reads `input`, so a new question answered within the batch that asks
+  ## it (a source that answers while it is called), where `done` reads true
+  ## before and after, still records the marks of its load.
+  createEffect proc() =
+    discard input()
+    if value.done: marks.markComplete(element)
+
 proc createSourceLookup*[S, T](
     input: proc(): Option[S];
     load: proc(question: S; done: proc(answer: DataResult[T]) {.closure.});
-    onFound: proc(question: S; value: T)): AsyncValue[DataResult[T]] =
+    onFound: proc(question: S; value: T);
+    marks: ReadinessMarks = nil; element = ""): AsyncValue[DataResult[T]] =
   ## `createSourceLoad` for a load whose `missing` answer is not a failure
   ## but an answer: the value is the source's `DataResult` when it found
   ## what was asked for or answered that it does not hold it, and fails
   ## with the source's reason otherwise. `onFound` is called with each found
   ## answer of the current question; a missing one leaves what the
-  ## viewmodel holds as it is.
+  ## viewmodel holds as it is. With `marks`, each found answer marks
+  ## `element` ready (first and complete at once).
   createSourceLoad[S, DataResult[T]](
     input,
     proc(question: S; done: proc(answer: DataResult[DataResult[T]]) {.closure.}) =
@@ -198,7 +230,9 @@ proc createSourceLookup*[S, T](
         if answer.ok or answer.missing: done(success(answer))
         else: done(failure[DataResult[T]](answer.error))),
     proc(question: S; answer: DataResult[T]) =
-      if answer.ok: onFound(question, answer.value))
+      if answer.ok:
+        onFound(question, answer.value)
+        if marks != nil: marks.markComplete(element))
 
 proc isMissing[T](lookup: AsyncValue[DataResult[T]]): bool =
   ## The current question was answered `missing` (tracked).
