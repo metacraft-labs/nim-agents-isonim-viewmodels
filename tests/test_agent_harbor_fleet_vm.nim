@@ -24,7 +24,8 @@
 ## break them and an emptied one does.
 
 import std/[algorithm, json, os, sets, strutils, tables, unittest]
-import isonim/core/[computation, owner, signals]
+import isonim/core/[batch, computation, owner, signals]
+import isonim/services/readiness
 import nim_agents/agent_harbor/session_replay
 import nim_agents_isonim_viewmodels
 
@@ -591,6 +592,162 @@ suite "FleetSnapshotVM":
       check vm.selectedEvents.val.totalCount == 2
       vm.dispose()
       disposeRoot()
+
+  test "a selection moved away and back inside one batch still shows its history":
+    # Inside one batch the selection moves to another session and back,
+    # and the source delivers the first selection's history while the other
+    # one is selected: the session selected when the batch ends is the one
+    # asked, so its history shows (or is asked again), and is not lost.
+    createRoot proc(disposeRoot: proc()) =
+      let source = OutOfOrderSource(label: "out of order")
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.select("session-a")
+      proc history(id: string; total: int): DataResult[SessionEventHistory] =
+        success(SessionEventHistory(sessionId: id, totalCount: total))
+      batch proc() =
+        vm.select("session-b")
+        source.heldEvents[0](history("session-a", 1))
+        vm.select("session-a")
+      if source.heldEvents.len > 1:
+        source.heldEvents[^1](history("session-a", 2))
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.sessionId == "session-a"
+      check vm.selectedEvents.val.totalCount > 0
+      vm.dispose()
+      disposeRoot()
+
+  test "an earlier selection's history delivered in the batch of a new one marks nothing":
+    # The selection moves inside a batch, and the source delivers the
+    # earlier selection's history there too: it is not the new selection's
+    # answer, so it neither shows nor records the new selection's marks.
+    createRoot proc(disposeRoot: proc()) =
+      let source = OutOfOrderSource(label: "out of order")
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.select("session-a")
+      proc history(id: string; total: int): DataResult[SessionEventHistory] =
+        success(SessionEventHistory(sessionId: id, totalCount: total))
+      batch proc() =
+        vm.select("session-b")
+        source.heldEvents[0](history("session-a", 1))
+      check source.heldEvents.len == 2
+      check vm.eventsState.val == asLoading
+      check vm.selectedEvents.val.sessionId == "session-b"
+      check vm.eventsReadiness.completeAt("session-events") == -1
+      source.heldEvents[1](history("session-b", 3))
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.totalCount == 3
+      check vm.eventsReadiness.completeAt("session-events") >= 0
+      vm.dispose()
+      disposeRoot()
+
+  test "a selection moved away and back inside one batch marks its history once shown":
+    # As above, and the marks: the selection when the batch ends is the
+    # one asked, so the history it shows records the selection's marks,
+    # and none are recorded while nothing of it is shown.
+    createRoot proc(disposeRoot: proc()) =
+      let source = OutOfOrderSource(label: "out of order")
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      vm.select("session-a")
+      proc history(id: string; total: int): DataResult[SessionEventHistory] =
+        success(SessionEventHistory(sessionId: id, totalCount: total))
+      batch proc() =
+        vm.select("session-b")
+        source.heldEvents[0](history("session-a", 1))
+        vm.select("session-a")
+      if source.heldEvents.len > 1:
+        check vm.eventsReadiness.completeAt("session-events") == -1
+        source.heldEvents[^1](history("session-a", 2))
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.sessionId == "session-a"
+      check vm.eventsReadiness.completeAt("session-events") >= 0
+      vm.dispose()
+      disposeRoot()
+
+  test "a selection answered inside the batch that makes it records its marks":
+    # A source that answers while it is called, and a selection moved
+    # inside a batch from one shown history to another: the status reads
+    # ready before and after, and the new selection's load still records
+    # its marks, each selection's own.
+    createRoot proc(disposeRoot: proc()) =
+      let source = newFixtureDataSource()
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      check source.capturedSessionIds.len >= 2
+      let first = source.capturedSessionIds[0]
+      let second = source.capturedSessionIds[1]
+      vm.select(first)
+      check vm.eventsState.val == asReady
+      check vm.eventsReadiness.completeAt("session-events") >= 0
+      let loads = vm.eventsReadiness.loads
+      batch proc() =
+        vm.select(second)
+        check vm.eventsReadiness.completeAt("session-events") == -1
+      check vm.eventsReadiness.loads == loads + 1
+      check vm.eventsState.val == asReady
+      check vm.selectedEvents.val.sessionId == second
+      check vm.eventsReadiness.completeAt("session-events") >= 0
+      vm.dispose()
+      disposeRoot()
+
+  test "review: a shown selection moved away and back inside one batch keeps its marks":
+    # The selection's history is shown; inside one batch the selection
+    # moves to another session and back. Each `select` began a load of the
+    # marks, the history shown is the selection's own, so its marks are
+    # recorded again (nothing new was asked).
+    for held in [false, true]:
+      createRoot proc(disposeRoot: proc()) =
+        let fixture = newFixtureDataSource()
+        let outOfOrder = OutOfOrderSource(label: "out of order")
+        let source: AgentHarborDataSource = (if held: outOfOrder else: fixture)
+        let vm = newFleetSnapshotVM(source)
+        vm.load()
+        let first = (if held: "session-a" else: fixture.capturedSessionIds[0])
+        let second = (if held: "session-b" else: fixture.capturedSessionIds[1])
+        vm.select(first)
+        if held:
+          outOfOrder.heldEvents[0](success(SessionEventHistory(sessionId: first, totalCount: 1)))
+        check vm.eventsState.val == asReady
+        check vm.eventsReadiness.completeAt("session-events") >= 0
+        let loads = vm.eventsReadiness.loads
+        batch proc() =
+          vm.select(second)
+          vm.select(first)
+        check vm.eventsReadiness.loads == loads + 2
+        check vm.eventsState.val == asReady
+        check vm.selectedEvents.val.sessionId == first
+        check vm.eventsReadiness.completeAt("session-events") >= 0
+        vm.dispose()
+        disposeRoot()
+
+  test "review: a shown selection replaced by a held one marks nothing until it answers":
+    for inBatch in [false, true]:
+      createRoot proc(disposeRoot: proc()) =
+        let source = OutOfOrderSource(label: "out of order")
+        let vm = newFleetSnapshotVM(source)
+        vm.load()
+        vm.select("session-a")
+        source.heldEvents[0](success(SessionEventHistory(sessionId: "session-a", totalCount: 1)))
+        check vm.eventsReadiness.completeAt("session-events") >= 0
+        if inBatch:
+          batch proc() = vm.select("session-b")
+        else:
+          vm.select("session-b")
+        check vm.eventsState.val == asLoading
+        check vm.eventsReadiness.completeAt("session-events") == -1
+        # A failed history marks nothing either; its retry marks once found.
+        source.heldEvents[1](failure[SessionEventHistory]("down"))
+        check vm.eventsState.val == asError
+        check vm.eventsReadiness.completeAt("session-events") == -1
+        vm.select("session-b")
+        check source.heldEvents.len == 3
+        check vm.eventsReadiness.completeAt("session-events") == -1
+        source.heldEvents[2](success(SessionEventHistory(sessionId: "session-b", totalCount: 2)))
+        check vm.eventsReadiness.completeAt("session-events") >= 0
+        vm.dispose()
+        disposeRoot()
 
   test "an answer to a superseded load is ignored":
     createRoot proc(disposeRoot: proc()) =

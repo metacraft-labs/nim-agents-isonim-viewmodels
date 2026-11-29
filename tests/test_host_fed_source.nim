@@ -770,3 +770,120 @@ suite "a fleet list and its selection, fed by its host":
     check revisions[5] == revisions[4]
     check listed[5] == 48
     check eventStates[5] == asLoading and eventNotes[5].len == 0
+
+suite "a session timeline, fed by its host":
+  test "a timeline's history for a replaced load or a disposed timeline moves nothing":
+    # The host delivers each history when the test says: the answer to a
+    # load the timeline replaced is not folded a second time, and one that
+    # arrives after the timeline was disposed moves nothing.
+    let sessions = SessionsAsked()
+    type Seen = tuple[state: AsyncState, status: string, revision: int]
+    var seenA, seenB: seq[Seen]
+    proc saw(vm: SessionTimelineVM; log: var seq[Seen]) =
+      log.add (vm.state.val, vm.statusLabel, vm.revision.val)
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(sessions))
+      let a = newSessionTimelineVM(source, sessionA)
+      a.load()
+      a.load()
+      let followA = sessions.follows[0].follow
+      a.saw(seenA)                                                # 0
+      discard source.deliver(viaIpc(count(sessionA, followA, 2)))
+      discard source.deliver(viaIpc(sessionFrame(sessionA, followA, 1)))
+      a.saw(seenA)                                                # 1
+      discard source.deliver(viaIpc(sessionFrame(sessionA, followA, 2)))
+      a.saw(seenA)                                                # 2
+      let b = newSessionTimelineVM(source, sessionB)
+      b.load()
+      let followB = sessions.follows[1].follow
+      b.saw(seenB)                                                # 0
+      b.dispose()
+      discard source.deliver(viaIpc(count(sessionB, followB, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionB, followB, 1)))
+      b.saw(seenB)                                                # 1
+      a.dispose()
+      disposeRoot()
+    check sessions.follows.len == 2
+    check seenA[0].state == asLoading and seenA[0].status == "queued"
+    check seenA[1].state == asLoading and seenA[1].revision == seenA[0].revision
+    # The history once: one fold of it, not one per load asked.
+    check seenA[2].state == asReady and seenA[2].status == "running"
+    check seenA[2].revision == seenA[1].revision + 1
+    check seenB[0].state == asLoading and seenB[0].status == "queued"
+    # Disposed: the late history moved nothing.
+    check seenB[1].state == asLoading and seenB[1].status == "queued"
+    check seenB[1].revision == seenB[0].revision
+
+suite "readiness marks of the fleet list and the timeline, on fake time":
+  test "the fleet list's marks, per load and per selection":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let asked = Asked()
+    let sessions = SessionsAsked()
+    var fleet, events: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(asked), sessions = sessionAsker(sessions))
+      let vm = newFleetSnapshotVM(source)
+      vm.load()
+      clock.advance(25)
+      fleet.add vm.readiness.completeAt("fleet")             # -1: not yet
+      discard source.deliver(viaIpc(fleetAnswer(asked.loads[0].loadId)))
+      fleet.add vm.readiness.firstAt("fleet")
+      fleet.add vm.readiness.completeAt("fleet")
+      vm.select(sessionA)
+      clock.advance(10)
+      events.add vm.eventsReadiness.completeAt("session-events")  # -1
+      let follow = sessions.follows[0].follow
+      discard source.deliver(viaIpc(count(sessionA, follow, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionA, follow, 1)))
+      events.add vm.eventsReadiness.completeAt("session-events")
+      # A reload starts the listing's marks again; a failed one marks nothing.
+      vm.load()
+      fleet.add vm.readiness.completeAt("fleet")             # -1: a new load
+      clock.advance(5)
+      discard source.deliver(viaIpc(HostMessage(kind: hmFleet,
+        loadId: asked.loads[1].loadId, ok: false, text: "refused (HTTP 503)")))
+      fleet.add vm.readiness.completeAt("fleet")             # -1: failed
+      # The selection's marks are its own: the reload left them.
+      events.add vm.eventsReadiness.completeAt("session-events")
+      vm.dispose()
+      disposeRoot()
+    check fleet == @[-1'i64, 25, 25, -1, -1]
+    check events == @[-1'i64, 10, 10]
+
+  test "the timeline's marks, per load; a session the source does not hold marks nothing":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let sessions = SessionsAsked()
+    var activity: seq[int64]
+    var chained: seq[bool]
+    var unknown: seq[bool]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(sessions))
+      let vm = newSessionTimelineVM(source, sessionA)
+      vm.load()
+      clock.advance(30)
+      activity.add vm.readiness.completeAt("activity")       # -1
+      let follow = sessions.follows[0].follow
+      discard source.deliver(viaIpc(count(sessionA, follow, 1)))
+      discard source.deliver(viaIpc(sessionFrame(sessionA, follow, 1)))
+      activity.add vm.readiness.firstAt("activity")
+      activity.add vm.readiness.completeAt("activity")
+      # This source serves neither link spans nor test runs: unmarked.
+      chained.add vm.readiness.has("activity-links")
+      chained.add vm.readiness.has("activity-test-runs")
+      let gone = newSessionTimelineVM(source, sessionB)
+      gone.load()
+      discard source.deliver(viaIpc(HostMessage(kind: hmSessionCount, stream: hsSession,
+        session: sessionB, follow: sessions.follows[1].follow, missing: true,
+        text: "Harbor session event history failed (HTTP 404): gone")))
+      unknown.add gone.unresolvable.val.len > 0
+      unknown.add gone.readiness.has("activity")
+      gone.dispose()
+      vm.dispose()
+      disposeRoot()
+    check activity == @[-1'i64, 30, 30]
+    check chained == @[false, false]
+    check unknown == @[true, false]

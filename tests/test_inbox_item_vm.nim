@@ -13,7 +13,8 @@
 ##   leaves `submitAction` to the base: the case the base's "does not
 ##   provide" answer exists for (a source with no way to send an action must
 ##   never show one as sent).
-## - IsoNim's `TestClock` drives the heartbeat; nothing reads wall time.
+## - IsoNim's `TestClock` drives the heartbeat, and nim-everywhere's
+##   `FakeAsyncContext` the readiness marks; nothing reads wall time.
 ##
 ## `PendingDataSource` (a production state source: a server that has not
 ## answered yet) holds each load of an item's page, so a test can answer a
@@ -24,6 +25,8 @@
 
 import std/[os, staticos, strutils, unittest]
 import isonim/core/[owner, signals, clock]
+import isonim/services/readiness
+import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 
 type SeamOnly = ref object of AgentHarborDataSource
@@ -247,6 +250,40 @@ suite "loading the page":
     # Disposed: the late answer moved nothing.
     check seen[5].state == asLoading and seen[5].unresolvable == ""
     check seen[5].revision == 1
+
+  test "the page's readiness marks, per load, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let f = itemFixture("question")
+    var detail: InboxItemDetail
+    f.source.loadInboxItemDetail(f.item, proc(answer: DataResult[InboxItemDetail]) =
+      detail = answer.value)
+    var marks: seq[int64]
+    createRoot proc(disposeRoot: proc()) =
+      let pending = newPendingDataSource()
+      let vm = newInboxItemVM(pending, f.item, f.sessionId)
+      vm.load()
+      clock.advance(15)
+      marks.add vm.readiness.completeAt("inbox-item")        # -1: not yet
+      pending.pendingItemDetails[0](success(detail))
+      marks.add vm.readiness.firstAt("inbox-item")
+      marks.add vm.readiness.completeAt("inbox-item")
+      # A reload starts them again; a missing item and a failure mark nothing.
+      vm.load()
+      marks.add vm.readiness.completeAt("inbox-item")        # -1: a new load
+      pending.pendingItemDetails[1](missingResult[InboxItemDetail]("gone"))
+      marks.add vm.readiness.completeAt("inbox-item")        # -1: missing
+      vm.load()
+      pending.pendingItemDetails[2](failure[InboxItemDetail]("the hub is restarting"))
+      marks.add vm.readiness.completeAt("inbox-item")        # -1: failed
+      vm.load()
+      clock.advance(5)
+      pending.pendingItemDetails[3](success(detail))
+      marks.add vm.readiness.completeAt("inbox-item")
+      vm.dispose()
+      disposeRoot()
+    check marks == @[-1'i64, 15, 15, -1, -1, -1, 5]
 
 suite "the answer form":
   test "validation: an empty answer, no option chosen, a confirmation undecided; nothing is sent":
