@@ -225,13 +225,33 @@ proc approvalLines*(vm: InboxItemVM): seq[string] =
 
 proc approvalSubject*(request: ApprovalRequest): string =
   ## What a queued approval asks for, drawn as code on a line of its own:
-  ## the command of a sudo approval, the domain of a network one.
-  if request.scope == asNetwork: request.domain else: request.command
+  ## the command of a sudo approval, the domain of a network one, an
+  ## agent's approval request's summary.
+  case request.scope
+  of asNetwork: request.domain
+  of asRequest: request.summary
+  of asSudo: request.command
 
 proc approvalPurpose*(request: ApprovalRequest): string =
   ## Why the agent asks, as the agent gave it ("" for no reason given),
-  ## drawn as prose under the subject.
-  request.reason
+  ## drawn as prose under the subject; for an agent's approval request, its
+  ## category and status (`publication.approve, pending`).
+  if request.scope == asRequest:
+    if request.status.len > 0: request.category & ", " & request.status
+    else: request.category
+  else: request.reason
+
+proc approvalHandoff*(vm: InboxItemVM; requestId: string): string =
+  ## Tracked: where the approval `requestId` is decided when it is not
+  ## decided here (an agent's approval request, which needs Agent Harbor's
+  ## person credential: `decidedInAgentHarbor`), the session's page in Agent
+  ## Harbor's own UI; "" for an approval decided on this page. A view shows
+  ## an `Open in Agent Harbor` control in place of Approve and Deny for it.
+  discard vm.revision.val
+  for a in vm.detail.approvals:
+    if a.requestId == requestId and a.decidedInAgentHarbor:
+      return approvalHandoffUrl(vm.sessionId)
+  ""
 
 proc itemTarget(vm: InboxItemVM): string =
   ## The tracker's target of an action answering this item (`targetOf`).
@@ -432,9 +452,14 @@ proc choosePermission*(vm: InboxItemVM; optionId: string): bool =
 proc decideApproval*(vm: InboxItemVM; requestId: string;
                      decision: ApprovalDecision): bool =
   ## Approves (for once or for the session) or denies one queued sudo or
-  ## network approval; a sudo approval carries the typed password.
+  ## network approval; a sudo approval carries the typed password. An
+  ## agent's approval request is never decided here (`approvalHandoff`):
+  ## false, nothing is sent, and the validation says where it is decided.
   if vm.state.val != asReady: return false
   for a in vm.detail.approvals:
+    if a.requestId == requestId and a.decidedInAgentHarbor:
+      vm.validation.val = "Decide this approval request in Agent Harbor"
+      return false
     if a.requestId == requestId:
       let password = if a.scope == asSudo and decision != adDeny: vm.password else: ""
       return vm.send(operator_actions.decideApproval(vm.sessionId, requestId, decision,

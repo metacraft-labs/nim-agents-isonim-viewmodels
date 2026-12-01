@@ -575,3 +575,55 @@ suite "the viewing heartbeat":
       check inbox.page.heartbeats == 2
       inbox.dispose()
       disposeRoot()
+
+type RecordingSource = ref object of AgentHarborDataSource
+  detail: InboxItemDetail
+  sent: seq[OperatorAction]
+
+method loadInboxItemDetail(source: RecordingSource; item: InboxItemRef;
+                           done: ItemDetailCallback) =
+  done(success(source.detail))
+
+method submitAction(source: RecordingSource; action: OperatorAction;
+                    done: ActionCallback) =
+  source.sent.add action
+  done(success(ActionReceipt(action: action, message: "recorded")))
+
+suite "an agent's approval request (CTF-M13)":
+  test "is shown, handed off to Agent Harbor, and never decided here":
+    # An approval request needs Agent Harbor's person credential
+    # (APR-AREQ6), which CodeTracer does not hold: its card shows the request
+    # and hands off to Agent Harbor's own UI (manager direction, 2026-12-01,
+    # until the operator decides otherwise).
+    let detail = InboxItemDetail(itemId: "item-approval", sessionId: "s-approval",
+      kind: ikPermissionGate, approvals: @[
+        ApprovalRequest(requestId: "12", scope: asRequest,
+          category: "publication.approve", summary: "Send the release note",
+          status: "pending"),
+        ApprovalRequest(requestId: "sudo-1", scope: asSudo,
+          command: "systemctl restart relay", reason: "load the new limit")])
+    let source = RecordingSource(label: "recording", detail: detail)
+    var subject, purpose, handoff, noHandoff, validation = ""
+    var decided, sudoDecided = false
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxItemVM(source, InboxItemRef(id: "item-approval"),
+                              "s-approval")
+      vm.load()
+      subject = vm.detail.approvals[0].approvalSubject
+      purpose = vm.detail.approvals[0].approvalPurpose
+      handoff = vm.approvalHandoff("12")
+      noHandoff = vm.approvalHandoff("sudo-1")
+      decided = vm.decideApproval("12", adApprove)
+      validation = vm.validation.val
+      sudoDecided = vm.decideApproval("sudo-1", adDeny)
+      vm.dispose()
+      disposeRoot()
+    check subject == "Send the release note"
+    check purpose == "publication.approve, pending"
+    check handoff == "agent-harbor://task/s-approval"
+    check noHandoff == ""            # a sudo approval is decided here
+    check not decided
+    check "Agent Harbor" in validation
+    check sudoDecided
+    check source.sent.len == 1
+    check source.sent[0].scope == asSudo
