@@ -82,7 +82,6 @@
 
 import std/[json, tables, times]
 import nim_everywhere
-import nim_agent_harbor/[client, types]
 import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
   operator_actions, operator_action_requests]
 import ./data_source
@@ -493,12 +492,6 @@ method subscribeSessionResets*(source: HostFedDataSource; sessionId: string;
 # The operator's actions
 # ---------------------------------------------------------------------------
 
-proc keylessClient(): HarborClient =
-  ## A client that names no server and holds no key: the window only builds
-  ## requests with it, and the host sends them.
-  newHarborClient("", proc(request: HttpRequest): HttpResponse =
-    raise newException(HarborError, "a window sends nothing itself"))
-
 method submitAction*(source: HostFedDataSource; action: OperatorAction;
                      done: ActionCallback) =
   ## Asks the host to send the action; `done` is called from `deliver`.
@@ -512,8 +505,10 @@ method submitAction*(source: HostFedDataSource; action: OperatorAction;
   kept.clearSecrets()
   var request: HttpRequest
   try:
-    request = keylessClient().operatorActionRequest(action)
-  except HarborError as error:
+    # The request names the path alone and carries no key: the host adds
+    # both. This module never imports the Agent Harbor client.
+    request = keylessActionRequest(action)
+  except CatchableError as error:
     source.refusedActions.add PendingAction(done: done, action: kept,
       error: error.msg)
     return
