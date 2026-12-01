@@ -43,6 +43,14 @@
 ##   `SessionStreamResetReason` says so (interim, until the server's session
 ##   stream can be resumed). A session the server does not know is
 ##   answered `missing`; a refused history is an error that names it.
+## - The operator's actions (CTF-M13): `submitAction` sends each action to
+##   the route `routeOf` names, through nim-agents'
+##   `operator_action_requests`, on a worker of its own, so a stop never
+##   waits behind the instruction it may be stopping. Every refusal (an
+##   error status, or a `200` answer saying `accepted: false`) answers a
+##   failure carrying the server's reason, `missing` for a 404, never a
+##   success; an action the source does not send answers a failure naming
+##   it. The receipt keeps the action with its secrets forgotten.
 ## - Every other load and subscription answers through the base methods,
 ##   that the source does not provide it, so nothing renders as empty.
 ##
@@ -79,8 +87,10 @@ when defined(js):
   {.error: "the live Agent Harbor data source is native only".}
 
 import std/[atomics, json, os, strutils, tables, times]
+import nim_everywhere
 import nim_agent_harbor
-import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor]
+import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
+  operator_actions, operator_action_requests]
 import ./[data_source, session_follows]
 
 export SessionStreamResetReason, isFinal, DefaultFinalSettleMs
@@ -110,6 +120,9 @@ type
                    ## followed live: `text` is its status
     mkSessionAgain ## a followed session's stream reconnected and is read
                    ## again from its start: `text` is the history's new count
+    mkActionAnswer ## an action was answered (`loadId` is the action's): `ok`,
+                   ## then `text` is the receipt's message or the refusal;
+                   ## `missing` for a 404
 
   Message = object
     kind: MessageKind
@@ -171,6 +184,7 @@ type
     lwFleet      ## read the newest page of sessions
     lwInboxRead  ## read the inbox with a cursor
     lwPoster     ## send the cursor posts until the source closes
+    lwAction     ## send one operator action
 
   LoadArgs = object
     conn: Connection
@@ -179,6 +193,10 @@ type
     pageSize: int
     work: LoadWork
     cursorName: string
+    request: HttpRequest
+      ## `lwAction`: the action's request, built on the host's thread.
+    what: string
+      ## `lwAction`: the action, named in an error.
 
   StreamState = object
     connected: bool
@@ -212,6 +230,9 @@ type
     noticeSubscribers: Subscribers[InboxNotice]
     pendingReads: Table[int, InboxReadCallback]
     pendingPosts: Table[int, CursorAnswerCallback]
+    pendingActions: Table[int, PendingAction]
+    refusedActions: seq[PendingAction]
+      ## Actions the source does not send, answered on the next `pump()`.
     streamArgs: StreamArgs
       ## The settings the source's streams start with.
     inboxStarted, posterStarted: bool
@@ -227,6 +248,13 @@ type
     nextFollow: int
       ## The last follow started (`StreamArgs.follow`).
     closed: bool
+
+  PendingAction = object
+    ## An action out on a worker: who to answer, the action as it is kept
+    ## (its secrets forgotten), and, for a refused one, why.
+    done: ActionCallback
+    action: OperatorAction
+    error: string
 
   Retired = object
     ## A closed source's workers that had not finished, and their channel.
@@ -611,15 +639,43 @@ proc sendPosts(args: LoadArgs) =
     if not shared.stopping:
       shared.post message
 
+proc receiptMessage(answer: JsonNode): string =
+  ## What the server said about an accepted action, in a few words: a
+  ## prompt's delivery state when it gives one.
+  let state = answer{"deliveryState"}
+  if state != nil and state.kind == JString and state.getStr().len > 0:
+    "accepted by Agent Harbor (delivery " & state.getStr() & ")"
+  else:
+    "accepted by Agent Harbor"
+
+proc sendAction(args: LoadArgs) =
+  ## An action worker: sends the action's request and posts the answer. A
+  ## refusal, an error status or an `accepted: false` answer alike, is
+  ## posted as one (`actionOutcomeOf`), never as accepted.
+  var message = Message(kind: mkActionAnswer, loadId: args.loadId)
+  try:
+    let answer = actionOutcomeOf(
+      clientOf(args.conn).transport.request(args.request), args.what)
+    message.ok = true
+    message.text = receiptMessage(answer)
+  except HarborActionRefused as refused:
+    message.text = refused.msg
+    message.missing = refused.status == 404
+  except CatchableError as error:
+    message.text = "the " & args.what & " was not answered: " & error.msg
+  if not args.shared.stopping:
+    args.shared.post message
+
 proc listFleet(args: LoadArgs)
 
 proc loadOnce(args: LoadArgs) {.thread.} =
-  ## A load worker: a listing, an inbox read, or the poster.
+  ## A load worker: a listing, an inbox read, the poster, or an action.
   {.cast(gcsafe).}:
     case args.work
     of lwFleet: listFleet(args)
     of lwInboxRead: readInbox(args)
     of lwPoster: sendPosts(args)
+    of lwAction: sendAction(args)
 
 proc listFleet(args: LoadArgs) =
   ## A listing: read the newest page and post it as JSON text, with the
@@ -699,6 +755,7 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
     pageSize: clamp(fleetPageSize, 1, 200),
     pendingReads: initTable[int, InboxReadCallback](),
     pendingPosts: initTable[int, CursorAnswerCallback](),
+    pendingActions: initTable[int, PendingAction](),
     streamArgs: StreamArgs(conn: conn, shared: shared,
       readTimeoutMs: readTimeoutMs, minBackoffMs: max(1, minBackoffMs),
       maxBackoffMs: max(minBackoffMs, maxBackoffMs), followEnded: followEnded,
@@ -841,6 +898,29 @@ proc answerCursorPost(source: LiveDataSource; message: Message) =
   if not source.pendingPosts.pop(message.loadId, done): return
   done(cursorAnswerResult(message.ok, message.text))
 
+proc answerAction(source: LiveDataSource; message: Message) =
+  var pending: PendingAction
+  if not source.pendingActions.pop(message.loadId, pending): return
+  if message.ok:
+    pending.done(success(ActionReceipt(action: pending.action,
+      message: message.text)))
+  else:
+    var answer = failure[ActionReceipt](message.text)
+    answer.value.action = pending.action
+    answer.missing = message.missing
+    pending.done(answer)
+
+proc answerRefusedActions(source: LiveDataSource) =
+  ## The actions the source does not send, refused on this pump rather than
+  ## inside `submitAction`.
+  let refused = source.refusedActions
+  source.refusedActions = @[]
+  for pending in refused:
+    if source.closed: return
+    var answer = failure[ActionReceipt](pending.error)
+    answer.value.action = pending.action
+    pending.done(answer)
+
 proc pump*(source: LiveDataSource): int =
   ## Delivers what the workers have posted, on the caller's thread: frames
   ## and resets to the subscribers, listings to the loads waiting for them.
@@ -894,6 +974,8 @@ proc pump*(source: LiveDataSource): int =
       source.answerInboxRead(message)
     of mkCursorAnswer:
       source.answerCursorPost(message)
+    of mkActionAnswer:
+      source.answerAction(message)
     of mkFleet:
       var done: FleetCallback
       if source.pendingLoads.pop(message.loadId, done):
@@ -905,6 +987,7 @@ proc pump*(source: LiveDataSource): int =
               nowMs(), source.label)))
           except CatchableError as error:
             done(failure[FleetSnapshot]("unreadable session list: " & error.msg))
+  if not source.closed: source.answerRefusedActions()
   if not source.closed: source.answerSessionLoads()
   if not source.closed: source.deliverInboxTime()
   if not source.closed: source.joinEndedSessions()
@@ -918,6 +1001,8 @@ proc close*(source: LiveDataSource) =
   source.pendingLoads.clear()
   source.pendingReads.clear()
   source.pendingPosts.clear()
+  source.pendingActions.clear()
+  source.refusedActions = @[]
   source.frameSubscribers = Subscribers[FleetFrame]()
   source.resetSubscribers = Subscribers[StreamReset]()
   source.noticeSubscribers = Subscribers[InboxNotice]()
@@ -1085,3 +1170,34 @@ method subscribeSessionResets*(source: LiveDataSource; sessionId: string;
   ## Told when session `sessionId` is read again from its start (its stream
   ## reconnected and its count changed).
   source.follows.subscribeResets(sessionId, callback)
+
+# ---------------------------------------------------------------------------
+# The operator's actions
+# ---------------------------------------------------------------------------
+
+method submitAction*(source: LiveDataSource; action: OperatorAction;
+                     done: ActionCallback) =
+  ## Sends the action to the route `routeOf` names
+  ## (`operator_action_requests`), each on its own worker, so a stop never
+  ## waits behind the instruction it may be stopping; `done` is called from
+  ## `pump()`. A refusal answers a failure with the server's reason
+  ## (`missing` for a 404), and an action the source does not send answers
+  ## a failure naming it, on the next `pump()`. The receipt's action has its
+  ## secrets forgotten; the password travels only in the request.
+  if source.closed:
+    done(failure[ActionReceipt]("the live source is closed"))
+    return
+  var kept = action
+  kept.clearSecrets()
+  var request: HttpRequest
+  try:
+    request = clientOf(source.conn).operatorActionRequest(action)
+  except HarborError as error:
+    source.refusedActions.add PendingAction(done: done, action: kept,
+      error: error.msg)
+    return
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingActions[id] = PendingAction(done: done, action: kept)
+  source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
+    loadId: id, work: lwAction, request: request, what: $action.kind))
