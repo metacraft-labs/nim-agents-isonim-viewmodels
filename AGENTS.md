@@ -95,7 +95,11 @@ Structure:
   over nim-agents' `instruction_composer` and the front-end's own seam
   `instruction_router.nim` (`InstructionRouter`: the routing agent and the
   UI-action agent, never Agent Harbor); its deliveries to Agent Harbor are
-  operator actions through `submitAction`. The omnibox's result commands
+  operator actions through `submitAction`. The composer at the foot of a
+  session's tab (a follow-up to that session, and Stop) is
+  `session_composer_vm.nim` `SessionComposerVM`, which also says which
+  inbox item holds the session on the operator (`heldItemOf`, shown in the
+  tab as that item's `InboxItemVM`). The omnibox's result commands
   and search are `result_commands_vm.nim` `ResultCommandsVM`, over
   nim-agents' `result_commands` and the seams `result_sources.nim`
   (`SearchProvider` for `/search`, `InputCommandSource` for Agent Harbor's

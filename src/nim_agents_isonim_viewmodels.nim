@@ -21,7 +21,9 @@
 ## The omnibox composer is `agent_harbor/omnibox_composer_vm`, over its
 ## routing seam `agent_harbor/instruction_router`; its result commands and
 ## search are `agent_harbor/result_commands_vm`, over the seams
-## `agent_harbor/result_sources`. An agent's suggested UI actions, the block
+## `agent_harbor/result_sources`. The composer at the foot of a session's
+## tab, and which inbox item holds that session, is
+## `agent_harbor/session_composer_vm`. An agent's suggested UI actions, the block
 ## at a session timeline's end, are `agent_harbor/suggested_actions_vm`,
 ## performed through `agent_harbor/suggested_action_sources`. The progress
 ## pie every row and tab carries (its state's colour family, its progress and
@@ -51,7 +53,8 @@ import nim_agents_isonim_viewmodels/agent_harbor/[data_source, fixture_source,
   instruction_router, omnibox_composer_vm, result_sources, result_commands_vm,
   suggested_action_sources, suggested_actions_vm, control_center_vm, gaze_status_vm,
   test_run_feed, test_runs_vm, trace_placement, trace_opener_vm, synthetic_test_runs,
-  stand_in_sources]
+  stand_in_sources,
+  session_composer_vm]
 export activity_vm, data_source, fixture_source, synthetic_fleet, session_items,
   fleet_vm, session_tabs_vm, initiatives_vm, initiative_progress_vm, progress_feed,
   source_feed, recording_switcher, initiative_tabs_vm, progress_pie, playback_scenario,
@@ -60,4 +63,4 @@ export activity_vm, data_source, fixture_source, synthetic_fleet, session_items,
   inbox_vm, inbox_playback, synthetic_changes, synthetic_inbox, instruction_router,
   omnibox_composer_vm, result_sources, result_commands_vm, suggested_action_sources,
   suggested_actions_vm, control_center_vm, gaze_status_vm, test_run_feed, test_runs_vm,
-  trace_placement, trace_opener_vm, synthetic_test_runs, stand_in_sources
+  trace_placement, trace_opener_vm, synthetic_test_runs, stand_in_sources, session_composer_vm
