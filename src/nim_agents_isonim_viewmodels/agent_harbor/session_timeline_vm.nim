@@ -540,7 +540,13 @@ proc itemParts(item: TimelineItem): (seq[LinePart], string) =
     if item.body.len > 0 and item.body notin item.line:
       parts.add LinePart(text: item.body, role: "body")
     (parts, "error")
-  of tikThought, tikStatus, tikResumed, tikModel, tikCancelled:
+  of tikStatus:
+    # A spend warning is a status line the operator should act on before
+    # the budget stops the session: it reads as a warning, as the wait a
+    # tripped budget starts does.
+    let role = if item.sourceType == "spend_warning": "warning" else: "quiet"
+    (@[LinePart(text: item.line, role: role)], role)
+  of tikThought, tikResumed, tikModel, tikCancelled:
     (@[LinePart(text: item.line, role: "quiet")], "quiet")
   of tikCompleted:
     var parts = @[LinePart(text: item.line, role: "ended")]
