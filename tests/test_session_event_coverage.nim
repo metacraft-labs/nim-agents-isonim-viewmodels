@@ -125,3 +125,26 @@ suite "the blocking waits, spend and the turn":
                        "input_tokens": 800, "output_tokens": 120})
     check line.text == "Turn complete (end turn; 800 tokens in, 120 out)"
     check line.textRole == "quiet"
+
+suite "what an approval would do":
+  test "expanded, an approval shows its category and what it would do":
+    createRoot proc(disposeRoot: proc()) =
+      let source = newTimelineDataSource(@[(Session, @[stamp(%*{
+        "type": "approval_required", "request": "appr-7",
+        "category": "publication.approve",
+        "summary": "Publish release 2.0 to the public registry"})])],
+        label = "one approval")
+      let vm = newSessionTimelineVM(source, Session)
+      vm.load()
+      check vm.lines.len == 1
+      let approval = vm.lines[0]
+      check approval.text == "Approval required (publication.approve)"
+      check approval.expandable
+      vm.toggle(approval.id)
+      var details: seq[string]
+      for line in vm.lines:
+        if line.level == 2: details.add line.text
+      check "Category: publication.approve" in details
+      check "If approved: Publish release 2.0 to the public registry" in details
+      vm.dispose()
+      disposeRoot()
