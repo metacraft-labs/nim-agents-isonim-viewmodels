@@ -1,6 +1,7 @@
 ## Every Agent Harbor session event type is shown in a session's activity
 ## timeline (`SessionTimelineVM`): as a line of its own, as a deliberate
-## generic row named by its type, or folded into the wait it refines, as
+## generic row named by its type, folded into the wait it refines, or not at
+## all because it is metadata other lines use, as
 ## nim-agents' `session_event_types` table decides for each of the 61.
 ##
 ## Each type is sent alone, in its wire shape, as the only event of a
@@ -10,7 +11,8 @@
 ## - a type with a line of its own, or a generic row, shows exactly one
 ##   line, with text, and a generic row's text is its type with `_` as
 ##   spaces;
-## - a type that refines a wait shows no line of its own;
+## - a type that refines a wait, or is metadata other lines use, shows no
+##   line of its own;
 ## - the blocking waits and spend read in the roles a host colours: an
 ##   approval, a sign-in and a tripped budget wait for the operator
 ##   (`warning`, as a question does), a spend warning is a `warning` too,
@@ -67,7 +69,7 @@ suite "every session event type is shown":
       checkpoint entry.wire
       let lines = linesFor(sampleOf(entry.wire))
       case entry.presentation
-      of sepRefinesWait:
+      of sepRefinesWait, sepMetadata:
         check lines.len == 0
       of sepGenericRow, sepOwnLine:
         check lines.len == 1
