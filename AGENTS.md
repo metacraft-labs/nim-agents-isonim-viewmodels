@@ -78,7 +78,7 @@ Structure:
   `HostFedDataSource` in each window (pure), which asks the host for the
   fleet (and, given `InboxRequests`, for the inbox: reads, cursor presses
   sent one at a time in order, and the inbox stream) and delivers the
-  messages it is handed. Tests: `tests/test_host_fed_source.nim` (native
+  messages it is handed. The operator's actions cross the same boundary the other way (CTF-M13): the window builds each action's request with no key (`HostActionRequest`, through nim-agents' `operator_action_requests`), the follower's `sendAction` sends it with the server's key, and `hmActionAnswer` answers it; `LiveDataSource.submitAction` is the native form, one worker per action. Tests: `tests/test_host_fed_source.nim` (native
   and JS), `tests/test_node_follower.nim` (a real server, the follower run
   under Node by `tests/probes/node_follower_probe.nim`) and
   `tests/test_node_follower_inbox.nim` (the inbox through the follower, and

@@ -51,6 +51,11 @@
 ##   from its start.
 ## - `unfollowSession` stops that follow; nothing more of it is posted.
 ##
+## And the operator's actions (CTF-M13): `sendAction` sends a window's
+## `HostActionRequest` (built by its `HostFedDataSource` with no key) with
+## the follower's server and credentials, and posts `hmActionAnswer` with
+## its id.
+##
 ## Every message goes to the `HostPost` callback, on Node's event loop; the
 ## host forwards each to its windows (over IPC, as `encodeHostMessage`
 ## text), whose `HostFedDataSource` delivers it. Nothing is posted after
@@ -458,6 +463,51 @@ proc postCursor*(follower: NodeHarborFollower; postId: int; cursorName: string;
   follower.posts.add PostJob(id: postId, name: cursorName,
     move: cursorMove(direction, post.expectedVersion, post.landedOn))
   follower.sendNextPost()
+
+# ---------------------------------------------------------------------------
+# The operator's actions
+# ---------------------------------------------------------------------------
+
+proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
+  ## Sends a window's action request to the server with the follower's
+  ## credentials and posts the answer as an `hmActionAnswer` carrying
+  ## `request.id`. Each action goes at once, never behind another, so a stop
+  ## does not wait for the instruction it may be stopping. A refusal, an
+  ## error status or an `accepted: false` answer alike, is posted as one
+  ## (`actionOutcomeOf`), `missing` for a 404. A request whose method or path
+  ## the host must not send (`checkActionRequest`) is refused unsent.
+  if follower.closed: return
+  try:
+    checkActionRequest(request)
+  except ValueError as refused:
+    follower.send HostMessage(kind: hmActionAnswer, loadId: request.id,
+      text: "the " & request.what & " was not sent: " & refused.msg)
+    return
+  var headers = @[header("Accept", "application/json")] &
+    follower.client.auth.authHeaders()
+  if request.body.len > 0:
+    headers.add header("Content-Type", "application/json; charset=utf-8")
+  let carried = newRequest(hmGet, follower.client.baseUrl & request.path,
+    request.body, headers)
+  let (names, values) = carried.headerArrays
+  let target = follower
+  nodeFetchText(cstring request.httpMethod, cstring carried.url, names, values,
+    cstring request.body,
+    proc(status: int; body, error: cstring) =
+      var message = HostMessage(kind: hmActionAnswer, loadId: request.id)
+      if status == 0:
+        message.text = "the " & request.what & " was not answered: " & $error
+      else:
+        try:
+          message.text = actionReceiptWords(actionOutcomeOf(
+            HttpResponse(status: status, body: $body), request.what))
+          message.ok = true
+        except HarborActionRefused as refused:
+          message.text = refused.msg
+          message.missing = refused.status == 404
+        except HarborError as failure:
+          message.text = failure.msg
+      target.send message)
 
 # ---------------------------------------------------------------------------
 # One session's activity

@@ -22,6 +22,7 @@ import isonim/services/readiness
 import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/[host_messages, host_fed_source]
+import nim_agents/agent_harbor/operator_actions
 
 const
   sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
@@ -887,3 +888,136 @@ suite "readiness marks of the fleet list and the timeline, on fake time":
     check activity == @[-1'i64, 30, 30]
     check chained == @[false, false]
     check unknown == @[true, false]
+
+# ---------------------------------------------------------------------------
+# The operator's actions (CTF-M13, the desktop app): the window builds the
+# request with no key and the host sends it
+# ---------------------------------------------------------------------------
+
+type ActionsAsked = ref object
+  requests: seq[HostActionRequest]
+
+proc actionAsker(asked: ActionsAsked): ActionRequest =
+  result = proc(request: HostActionRequest) =
+    # Through the text IPC carries, as the host receives it.
+    asked.requests.add decodeActionRequest(encodeActionRequest(request))
+
+type Answered = ref object
+  answers: seq[DataResult[ActionReceipt]]
+
+proc answerInto(answered: Answered): ActionCallback =
+  result = proc(answer: DataResult[ActionReceipt]) = answered.answers.add answer
+
+proc actionAnswer(id: int; ok: bool; text: string; missing = false): HostMessage =
+  HostMessage(kind: hmActionAnswer, loadId: id, ok: ok, text: text,
+    missing: missing)
+
+suite "a window's actions, sent by its host":
+  test "an action asks the host with its route and body, and is answered by its id":
+    let asked = ActionsAsked()
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    let action = answerQuestion("s1", "q1", text = "use the cache")
+    source.submitAction(action, answered.answerInto)
+    check answered.answers.len == 0           # never inside the call
+    check asked.requests.len == 1
+    let request = asked.requests[0]
+    check (request.httpMethod, request.path) == routeOf(action)
+    check parseJson(request.body) == %*{"response": {"text": "use the cache"}}
+    check request.what == $oaAnswerQuestion
+    check source.deliver(actionAnswer(request.id, true,
+      "accepted by Agent Harbor").viaIpc)
+    check answered.answers.len == 1
+    check answered.answers[0].ok
+    check answered.answers[0].value.action.kind == oaAnswerQuestion
+    check answered.answers[0].value.message == "accepted by Agent Harbor"
+    # Answered once: a second answer for the id moves nothing.
+    check not source.deliver(actionAnswer(request.id, true, "again").viaIpc)
+    check answered.answers.len == 1
+
+  test "a refusal is a failure with the host's reason; a 404 is missing":
+    let asked = ActionsAsked()
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    source.submitAction(stopSession("gone"), answered.answerInto)
+    source.submitAction(answerQuestion("s1", "q1", text = "x"), answered.answerInto)
+    check asked.requests.len == 2
+    check asked.requests[0].id != asked.requests[1].id
+    discard source.deliver(actionAnswer(asked.requests[1].id, false,
+      "Agent Harbor refused the answer (HTTP 200, question_not_held)").viaIpc)
+    discard source.deliver(actionAnswer(asked.requests[0].id, false,
+      "Agent Harbor refused the stop (HTTP 404)", missing = true).viaIpc)
+    check answered.answers.len == 2
+    check not answered.answers[0].ok
+    check "question_not_held" in answered.answers[0].error
+    check not answered.answers[0].missing
+    check not answered.answers[1].ok
+    check answered.answers[1].missing
+    check answered.answers[1].value.action.kind == oaStopSession
+
+  test "the password goes to the host in the request only, never in the receipt":
+    let asked = ActionsAsked()
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    source.submitAction(decideApproval("s1", "5", adApprove, password = "hunter2"),
+      answered.answerInto)
+    check "hunter2" in asked.requests[0].body
+    discard source.deliver(actionAnswer(asked.requests[0].id, true, "ok").viaIpc)
+    check not answered.answers[0].value.action.password.isSet
+    check "hunter2" notin $answered.answers[0].value.action
+
+  test "an action the window does not send asks nothing and fails on the next tick":
+    let asked = ActionsAsked()
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    source.submitAction(launchTask("new work", @[("repository", "r")]),
+      answered.answerInto)
+    check asked.requests.len == 0
+    check answered.answers.len == 0
+    discard source.tick()
+    check answered.answers.len == 1
+    check not answered.answers[0].ok
+    check $oaLaunchTask in answered.answers[0].error
+
+  test "an answer for an action the window did not send is ignored":
+    let source = newHostFedDataSource(Asked().asker, actions = ActionsAsked().actionAsker)
+    check not source.deliver(actionAnswer(41, true, "ok").viaIpc)
+
+  test "closed: an action answers an error at once and asks the host nothing":
+    let asked = ActionsAsked()
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    source.close()
+    source.submitAction(stopSession("s1"), answered.answerInto)
+    check answered.answers.len == 1
+    check "closed" in answered.answers[0].error
+    check asked.requests.len == 0
+
+  test "with no action requests, actions are the base source's":
+    let answered = Answered()
+    let source = newHostFedDataSource(Asked().asker)
+    source.submitAction(stopSession("s1"), answered.answerInto)
+    check answered.answers.len == 1
+    check "does not provide" in answered.answers[0].error
+
+suite "an action's request and answer, as IPC carries them":
+  test "a request and an answer round-trip through their text":
+    let request = HostActionRequest(id: 7, httpMethod: "PUT",
+      path: "/api/v1/sessions/s1/viewing", body: "", what: "mark-viewing")
+    check decodeActionRequest(encodeActionRequest(request)) == request
+    let answer = HostMessage(kind: hmActionAnswer, loadId: 7, ok: false,
+      text: "refused", missing: true)
+    let back = answer.viaIpc
+    check back.kind == hmActionAnswer
+    check back.loadId == 7 and not back.ok and back.missing
+    check back.text == "refused"
+
+  test "a request the host must not send is refused, naming why":
+    for text in [
+        """{"id":1,"method":"POST","path":"http://elsewhere/api/v1/x","body":"","what":"w"}""",
+        """{"id":1,"method":"POST","path":"/etc/passwd","body":"","what":"w"}""",
+        """{"id":1,"method":"DELETE","path":"/api/v1/sessions/s1","body":"","what":"w"}""",
+        """{"method":"POST","path":"/api/v1/sessions/s1/stop","body":"","what":"w"}""",
+        "not json"]:
+      expect ValueError:
+        discard decodeActionRequest(text)

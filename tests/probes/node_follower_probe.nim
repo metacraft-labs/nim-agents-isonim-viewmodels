@@ -13,11 +13,13 @@
 ## `inbox-read <id> <cursor>` and `inbox-post <id> <cursor> <next|prev>
 ## <expectedVersion> <landedOn, or ->`. For one session's activity
 ## (CTF-M3): `session-follow <id> <follow> <alreadyRead>` and
-## `session-unfollow <id> <follow>`.
+## `session-unfollow <id> <follow>`. For the operator's actions (CTF-M13):
+## `action <request>`, the rest of the line a window's `HostActionRequest`
+## as IPC carries it (`encodeActionRequest`).
 ##
 ## Compile: `nim js -d:nodejs`; run: `node <probe>.js ...`.
 
-import std/strutils
+import std/[json, strutils]
 import nim_agent_harbor
 import nim_agents/agent_harbor/inbox_cursor
 import nim_agents_isonim_viewmodels/agent_harbor/session_follows
@@ -62,7 +64,15 @@ let follower = newNodeHarborFollower(baseUrl,
 appendLine(outFile, """{"probe":"started"}""")
 
 onStdinLine(proc(line: cstring) =
-  let words = ($line).strip.splitWhitespace
+  let text = ($line).strip
+  if text.startsWith("action "):
+    # The rest of the line is the window's request, as IPC carries it.
+    try:
+      follower.sendAction(decodeActionRequest(text["action ".len .. ^1]))
+    except ValueError as refused:
+      appendLine(outFile, cstring($(%*{"probe": "refused", "why": refused.msg})))
+    return
+  let words = text.splitWhitespace
   if words.len == 0: return
   case words[0]
   of "load":

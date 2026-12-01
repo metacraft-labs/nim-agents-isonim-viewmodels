@@ -91,7 +91,7 @@ import nim_everywhere
 import nim_agent_harbor
 import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
   operator_actions, operator_action_requests]
-import ./[data_source, session_follows]
+import ./[data_source, host_messages, session_follows]
 
 export SessionStreamResetReason, isFinal, DefaultFinalSettleMs
 
@@ -639,15 +639,6 @@ proc sendPosts(args: LoadArgs) =
     if not shared.stopping:
       shared.post message
 
-proc receiptMessage(answer: JsonNode): string =
-  ## What the server said about an accepted action, in a few words: a
-  ## prompt's delivery state when it gives one.
-  let state = answer{"deliveryState"}
-  if state != nil and state.kind == JString and state.getStr().len > 0:
-    "accepted by Agent Harbor (delivery " & state.getStr() & ")"
-  else:
-    "accepted by Agent Harbor"
-
 proc sendAction(args: LoadArgs) =
   ## An action worker: sends the action's request and posts the answer. A
   ## refusal, an error status or an `accepted: false` answer alike, is
@@ -657,7 +648,7 @@ proc sendAction(args: LoadArgs) =
     let answer = actionOutcomeOf(
       clientOf(args.conn).transport.request(args.request), args.what)
     message.ok = true
-    message.text = receiptMessage(answer)
+    message.text = actionReceiptWords(answer)
   except HarborActionRefused as refused:
     message.text = refused.msg
     message.missing = refused.status == 404

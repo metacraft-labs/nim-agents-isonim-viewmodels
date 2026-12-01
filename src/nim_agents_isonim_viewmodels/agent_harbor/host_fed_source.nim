@@ -53,6 +53,21 @@
 ##
 ## Without them a session's events are the base source's.
 ##
+## And the operator's actions (CTF-M13), when the host gives the source its
+## `ActionRequest`:
+##
+## - `submitAction` builds the action's request through nim-agents'
+##   `operator_action_requests`, to the route `routeOf` names, with no server
+##   and no key (`HostActionRequest`: method, path, body, an id of its own),
+##   and asks the host to send it; it answers when the host's
+##   `hmActionAnswer` for that id is delivered: a receipt, or a failure with
+##   the host's reason (`missing` for a 404), never a success for a refusal.
+##   An action the window does not send asks nothing and answers a failure
+##   naming it on the next `tick` or `deliver`. The receipt keeps the action
+##   with its secrets forgotten; a sudo password travels only in the request.
+##
+## Without it the actions are the base source's.
+##
 ## The host hands each message it receives to `deliver`, on the window's
 ## thread (its IPC handler), so a callback is never called from anywhere
 ## else, and never inside the `loadFleet` call. The host's half on Node is
@@ -66,7 +81,10 @@
 ## Pure: native and JavaScript.
 
 import std/[json, tables, times]
-import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor]
+import nim_everywhere
+import nim_agent_harbor/[client, types]
+import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
+  operator_actions, operator_action_requests]
 import ./data_source
 import ./host_messages
 import ./session_follows
@@ -102,6 +120,15 @@ type
     unfollow*: proc(sessionId: string; follow: int) {.closure.}
       ## Stop that follow of the session; nothing more of it is delivered.
 
+  ActionRequest* = proc(request: HostActionRequest) {.closure.}
+    ## Asks the host to send an action's request; the host answers with an
+    ## `hmActionAnswer` carrying `request.id`.
+
+  PendingAction = object
+    done: ActionCallback
+    action: OperatorAction    ## as kept: its secrets forgotten
+    error: string             ## why it was not sent (a refused one)
+
   StreamState = object
     connected: bool
     error: string
@@ -129,6 +156,12 @@ type
     followIds: Table[string, int]
       ## Each followed session's current follow, by id.
     nextFollow: int
+    actions: ActionRequest
+    pendingActions: Table[int, PendingAction]
+    refusedActions: seq[PendingAction]
+      ## Actions the window does not send, answered on the next `tick` or
+      ## `deliver`.
+    nextAction: int
     closed: bool
 
 proc nowMs(): int64 = int64(epochTime() * 1000)
@@ -136,16 +169,20 @@ proc nowMs(): int64 = int64(epochTime() * 1000)
 proc newHostFedDataSource*(request: FleetRequest; label = "host";
                            fleetPageSize = 200;
                            inbox = InboxRequests();
-                           sessions = SessionRequests()): HostFedDataSource =
+                           sessions = SessionRequests();
+                           actions: ActionRequest = nil): HostFedDataSource =
   ## A source the host feeds through `deliver`. `label` names the server in
   ## a panel's chrome (the host knows it: "live: <server>"); `fleetPageSize`
   ## is how many of the newest sessions a load asks for (the server's
   ## maximum page is 200). `inbox` is what it asks of the host for the
   ## inbox (CTF-M7); left empty, the inbox is the base source's.
   ## `sessions` is what it asks for sessions' activity (CTF-M3); left empty,
-  ## a session's events are the base source's.
+  ## a session's events are the base source's. `actions` is how it asks the
+  ## host to send the operator's actions (CTF-M13); nil leaves them to the
+  ## base source.
   HostFedDataSource(label: label, request: request, inbox: inbox,
-    sessions: sessions,
+    sessions: sessions, actions: actions,
+    pendingActions: initTable[int, PendingAction](),
     pendingLoads: initTable[int, FleetCallback](),
     pendingReads: initTable[int, InboxReadCallback](),
     pendingPosts: initTable[int, CursorAnswerCallback](),
@@ -212,7 +249,7 @@ proc deliverSession(source: HostFedDataSource; message: HostMessage): bool =
       discard source.frameSubscribers.broadcast(success(live))
   of hmSessionAgain: source.follows.again(id, message.text)
   of hmSessionDone: source.follows.done(id)
-  of hmFleet, hmInboxRead, hmCursorAnswer: return false
+  of hmFleet, hmInboxRead, hmCursorAnswer, hmActionAnswer: return false
   true
 
 proc answerSessionLoads(source: HostFedDataSource) =
@@ -227,14 +264,27 @@ proc deliverInboxFrame(source: HostFedDataSource; message: HostMessage) =
   if notice.nextChangeAtMs > 0: source.nextInboxChangeMs = notice.nextChangeAtMs
   discard source.noticeSubscribers.broadcast(success(notice))
 
+proc answerRefusedActions(source: HostFedDataSource) =
+  ## The actions the window does not send, refused here rather than inside
+  ## `submitAction`.
+  let refused = source.refusedActions
+  source.refusedActions = @[]
+  for pending in refused:
+    if source.closed: return
+    var answer = failure[ActionReceipt](pending.error)
+    answer.value.action = pending.action
+    pending.done(answer)
+
 proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
   ## Delivers one message from the host: frames and resets to the
   ## subscribers, a listing to the load waiting for it. False when it
   ## delivered nothing: the source is closed, or the listing answers no load
   ## this source is waiting for.
   if source.closed: return false
+  source.answerRefusedActions()
+  if source.closed: return false
   if message.stream == hsSession and message.kind notin
-      {hmFleet, hmInboxRead, hmCursorAnswer}:
+      {hmFleet, hmInboxRead, hmCursorAnswer, hmActionAnswer}:
     result = source.deliverSession(message)
     if not source.closed: source.answerSessionLoads()
     return
@@ -265,6 +315,17 @@ proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
     var done: CursorAnswerCallback
     if not source.pendingPosts.pop(message.loadId, done): return false
     done(cursorAnswerResult(message.ok, message.text))
+  of hmActionAnswer:
+    var pending: PendingAction
+    if not source.pendingActions.pop(message.loadId, pending): return false
+    if message.ok:
+      pending.done(success(ActionReceipt(action: pending.action,
+        message: message.text)))
+    else:
+      var answer = failure[ActionReceipt](message.text)
+      answer.value.action = pending.action
+      answer.missing = message.missing
+      pending.done(answer)
   of hmFleet:
     var done: FleetCallback
     if not source.pendingLoads.pop(message.loadId, done): return false
@@ -296,6 +357,8 @@ proc close*(source: HostFedDataSource) =
   source.pendingLoads.clear()
   source.pendingReads.clear()
   source.pendingPosts.clear()
+  source.pendingActions.clear()
+  source.refusedActions = @[]
   source.frameSubscribers = Subscribers[FleetFrame]()
   source.resetSubscribers = Subscribers[StreamReset]()
   source.noticeSubscribers = Subscribers[InboxNotice]()
@@ -328,6 +391,9 @@ proc tick*(source: HostFedDataSource; nowMs = nowMs()): bool =
   ## On the window's own timer: when the next item's warmth changes, a
   ## `changed` notice of the source's own, so the subscribers read the inbox
   ## again (`LiveDataSource.pump` does the same). True when it delivered one.
+  ## It also answers the actions the window refused to send.
+  if source.closed: return false
+  source.answerRefusedActions()
   if source.closed or source.nextInboxChangeMs <= 0 or
       nowMs < source.nextInboxChangeMs:
     return false
@@ -422,3 +488,37 @@ method subscribeSessionResets*(source: HostFedDataSource; sessionId: string;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
   ## Told when session `sessionId` is read again from its start.
   source.follows.subscribeResets(sessionId, callback)
+
+# ---------------------------------------------------------------------------
+# The operator's actions
+# ---------------------------------------------------------------------------
+
+proc keylessClient(): HarborClient =
+  ## A client that names no server and holds no key: the window only builds
+  ## requests with it, and the host sends them.
+  newHarborClient("", proc(request: HttpRequest): HttpResponse =
+    raise newException(HarborError, "a window sends nothing itself"))
+
+method submitAction*(source: HostFedDataSource; action: OperatorAction;
+                     done: ActionCallback) =
+  ## Asks the host to send the action; `done` is called from `deliver`.
+  if source.closed:
+    done(failure[ActionReceipt]("the host-fed source is closed"))
+    return
+  if source.actions.isNil:
+    procCall submitAction(AgentHarborDataSource(source), action, done)
+    return
+  var kept = action
+  kept.clearSecrets()
+  var request: HttpRequest
+  try:
+    request = keylessClient().operatorActionRequest(action)
+  except HarborError as error:
+    source.refusedActions.add PendingAction(done: done, action: kept,
+      error: error.msg)
+    return
+  inc source.nextAction
+  let id = source.nextAction
+  source.pendingActions[id] = PendingAction(done: done, action: kept)
+  source.actions(HostActionRequest(id: id, httpMethod: $request.httpMethod,
+    path: request.url, body: request.body, what: $action.kind))

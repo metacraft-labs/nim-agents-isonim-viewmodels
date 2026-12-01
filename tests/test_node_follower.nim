@@ -25,7 +25,8 @@ import nim_agent_harbor
 import nim_agent_harbor/testing/real_server
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
-import ./support/node_probe
+import nim_agents/agent_harbor/operator_actions
+import ./support/[node_probe, session_end]
 
 const
   apiKey = "viewmodels-node-follower-key"
@@ -249,5 +250,73 @@ suite "a window fed by the Node follower":
       check state == asError
       check "401" in error
       check count == 0
+
+
+suite "a window's actions, sent by the Node follower":
+  test "the window builds, the follower sends with its key, the answer returns":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let id = server.createSession("actions through the follower")
+      require newHarborClient(server.baseUrl, nativeTransport(),
+        apiKeyAuth(apiKey)).waitForEnd(id)
+      let probe = startProbePiped(server.baseUrl, apiKey)
+      defer: probe.stop()
+      var answers: seq[(string, DataResult[ActionReceipt])]
+      var sentBodies: seq[string]
+      let source = newHostFedDataSource(
+        proc(loadId, pageSize: int) = discard,
+        actions = proc(request: HostActionRequest) =
+          sentBodies.add request.body
+          probe.command("action " & encodeActionRequest(request)))
+      var delivered = 0
+      proc submitAndWait(label: string; action: OperatorAction) =
+        let before = answers.len
+        source.submitAction(action, proc(answer: DataResult[ActionReceipt]) =
+          answers.add (label, answer))
+        let deadline = getMonoTime() + initDuration(seconds = 30)
+        while answers.len == before and getMonoTime() < deadline:
+          let got = probe.messages
+          while delivered < got.len:
+            discard source.deliver(got[delivered])
+            inc delivered
+          sleep(50)
+      submitAndWait("viewing", markViewing(id))
+      submitAndWait("not held", answerQuestion(id, id & ":native-question:1",
+        text = "yes"))
+      submitAndWait("sudo", decideApproval(id, "1", adApprove,
+        password = "hunter2"))
+      submitAndWait("stop", stopSession(id))
+      source.close()
+      check answers.len == 4
+      if answers.len == 4:
+        check answers[0][1].ok
+        check answers[0][1].value.action.kind == oaMarkViewing
+        check not answers[1][1].ok
+        check "question_not_held" in answers[1][1].error
+        check not answers[2][1].ok
+        check answers[2][1].missing
+        check "hunter2" notin answers[2][1].error
+        check answers[3][1].ok
+      # The window never held the key: it is in no request the window built.
+      check sentBodies.len == 4
+      check sentBodies.allIt(apiKey notin it)
+
+  test "a request the host must not send is refused unsent":
+    needsServer:
+      let server = startServer(binary, apiKey)
+      defer: server.stop()
+      let probe = startProbePiped(server.baseUrl, apiKey)
+      defer: probe.stop()
+      # Decoding refuses it before the follower sees it.
+      probe.command("action " & $(%*{"id": 3, "method": "POST",
+        "path": "/../../etc", "body": "", "what": "w"}))
+      let deadline = getMonoTime() + initDuration(seconds = 10)
+      var refused = false
+      while not refused and getMonoTime() < deadline:
+        refused = probe.lines.anyIt(it{"probe"}.getStr == "refused")
+        sleep(50)
+      check refused
+      check probe.messages.allIt(it.kind != hmActionAnswer)
 
 removeDir(workDir)

@@ -25,6 +25,15 @@
 ## session is read again from its start, and `hmSessionDone` with its status
 ## when a session in a final state was read once and is not followed live.
 ##
+## The operator's actions (CTF-M13) go the other way first: the window
+## builds an action's request with no key (`HostActionRequest`: the method,
+## the path under `/api/v1/`, the body, an id) and asks the host to send it;
+## the host adds the server and its credentials, sends it, and answers with
+## `hmActionAnswer` by that id: `ok` and the receipt's words, or the
+## refusal, `missing` for a 404. A request whose path is not under
+## `/api/v1/`, or whose method is not `POST` or `PUT`, is refused when it is
+## read, so a window cannot make the host send anything else with its key.
+##
 ## The text is one JSON object per message. Pure: native and JavaScript.
 
 import std/[json, strutils]
@@ -58,6 +67,10 @@ type
     hmSessionDone = "session-done"    ## a session in a final state was read
                                       ## once, not followed live: `text` is
                                       ## its status
+    hmActionAnswer = "action-answer"  ## an action was answered (`loadId` is
+                                      ## the window's request id): `ok`, then
+                                      ## `text` is the receipt's words or the
+                                      ## refusal; `missing` for a 404
 
   HostMessage* = object
     kind*: HostMessageKind
@@ -68,7 +81,17 @@ type
     loadId*: int            ## which load a listing (or read, or post) answers
     session*: string        ## the session of an `hsSession` message
     follow*: int            ## which of the window's follows of it
-    missing*: bool          ## `hmSessionCount`: the server has no such session
+    missing*: bool          ## `hmSessionCount`: the server has no such session;
+                            ## `hmActionAnswer`: the refusal was a 404
+
+  HostActionRequest* = object
+    ## An action's request as a window asks its host to send it: everything
+    ## but the server and the credentials, which only the host holds.
+    id*: int                ## the window's id for it, which the answer names
+    httpMethod*: string     ## `POST` or `PUT`
+    path*: string           ## under `/api/v1/`
+    body*: string           ## JSON text, or "" for none
+    what*: string           ## the action's kind, named in an error
 
 proc toJson*(message: HostMessage): JsonNode =
   result = %*{"kind": $message.kind, "stream": $message.stream}
@@ -90,6 +113,11 @@ proc toJson*(message: HostMessage): JsonNode =
   of hmFleet, hmInboxRead, hmCursorAnswer:
     result["loadId"] = %message.loadId
     result["ok"] = %message.ok
+    result["text"] = %message.text
+  of hmActionAnswer:
+    result["loadId"] = %message.loadId
+    result["ok"] = %message.ok
+    result["missing"] = %message.missing
     result["text"] = %message.text
 
 proc encodeHostMessage*(message: HostMessage): string =
@@ -122,7 +150,7 @@ proc hostMessageFromJson*(node: JsonNode): HostMessage =
   result.data = node.stringField("data")
   result.id = node.stringField("id")
   result.text = node.stringField("text")
-  if result.kind in {hmFleet, hmInboxRead, hmCursorAnswer}:
+  if result.kind in {hmFleet, hmInboxRead, hmCursorAnswer, hmActionAnswer}:
     let loadId = node{"loadId"}
     if loadId.isNil or loadId.kind != JInt:
       raise newException(ValueError, "a listing's message names no load")
@@ -131,6 +159,9 @@ proc hostMessageFromJson*(node: JsonNode): HostMessage =
     if ok.isNil or ok.kind != JBool:
       raise newException(ValueError, "a listing's message says no outcome")
     result.ok = ok.getBool
+  if result.kind == hmActionAnswer:
+    let missing = node{"missing"}
+    result.missing = not missing.isNil and missing.kind == JBool and missing.getBool
   if result.kind in {hmSessionCount, hmSessionAgain, hmSessionDone} and
       result.stream != hsSession:
     raise newException(ValueError, "a session's message names no session stream")
@@ -160,3 +191,54 @@ proc decodeHostMessage*(text: string): HostMessage =
     # engine's own `SyntaxError`, which no Nim exception type catches.
     raise newException(ValueError, "a host message is not JSON")
   hostMessageFromJson(node)
+
+# ---------------------------------------------------------------------------
+# An action's request, from a window to its host
+# ---------------------------------------------------------------------------
+
+const ActionPathPrefix* = "/api/v1/"
+  ## Every action's path is under it; the host sends nothing else.
+
+proc encodeActionRequest*(request: HostActionRequest): string =
+  ## The request's text, as IPC carries it.
+  $(%*{"id": request.id, "method": request.httpMethod, "path": request.path,
+       "body": request.body, "what": request.what})
+
+proc checkActionRequest*(request: HostActionRequest) =
+  ## Raises `ValueError` for a request the host must not send: a method
+  ## other than `POST` or `PUT`, or a path outside `ActionPathPrefix`.
+  if request.httpMethod notin ["POST", "PUT"]:
+    raise newException(ValueError, "an action request's method is not POST or PUT")
+  if not request.path.startsWith(ActionPathPrefix) or ".." in request.path:
+    raise newException(ValueError, "an action request's path is not under " &
+      ActionPathPrefix)
+
+proc actionReceiptWords*(answer: JsonNode): string =
+  ## What the server said about an accepted action, in a few words, the same
+  ## from every host: a prompt's delivery state when it gives one.
+  let state = if answer.isNil: nil else: answer{"deliveryState"}
+  if state != nil and state.kind == JString and state.getStr().len > 0:
+    "accepted by Agent Harbor (delivery " & state.getStr() & ")"
+  else:
+    "accepted by Agent Harbor"
+
+proc decodeActionRequest*(text: string): HostActionRequest =
+  ## The request a text carries; raises `ValueError` naming what is wrong,
+  ## including a method or a path the host must not send.
+  var node: JsonNode
+  try:
+    node = parseJson(text)
+  except:
+    # A bare `except`: on JavaScript `parseJson` throws a `SyntaxError`.
+    raise newException(ValueError, "an action request is not JSON")
+  if node.kind != JObject:
+    raise newException(ValueError, "an action request is not a JSON object")
+  let id = node{"id"}
+  if id.isNil or id.kind != JInt:
+    raise newException(ValueError, "an action request names no id")
+  result.id = int(id.getBiggestInt)
+  result.httpMethod = node.stringField("method")
+  result.path = node.stringField("path")
+  result.body = node.stringField("body")
+  result.what = node.stringField("what")
+  checkActionRequest(result)
