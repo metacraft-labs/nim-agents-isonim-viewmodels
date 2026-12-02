@@ -75,9 +75,9 @@
 ##   answer of the offers. Each item's outcome comes as a `FanOutChunk` (its
 ##   index and an `Outcome`: answered, or failed with the reason), folded by
 ##   the viewmodel as it comes; the value is `done` once all have come. It
-##   is chained as `createChainedLoad` is, with the same precondition and
-##   the same delivery check (`whileAnswered`, which a load made by hand for
-##   one answer of a parent also uses).
+##   is chained as `createChainedLoad` is, with the same precondition; an
+##   item's outcome for a replaced answer of the parent is dropped by the
+##   async value and is not passed on to the viewmodel either.
 ##
 ## Why a stream of one chunk (`fromCallbacks` and `createAsyncStream`)
 ## rather than `createAsyncFromCallback`: a source that answers while the
@@ -230,8 +230,11 @@ proc sourceFanOut*[I, T](items: openArray[I];
   ## source's reason), emitted in the order the answers come; the stream
   ## finishes in the batch of the last one, and an empty list finishes at
   ## once. `onChunk` is called with each chunk in the batch that folds it,
-  ## after the value holds it. Only the current flight's answers reach the
-  ## value (`Sink.wrap`), and a second answer for one item is dropped.
+  ## after the value holds it, and only while the flight is current: a
+  ## chunk the value drops (its question was replaced, inside a batch too,
+  ## which stops the flight as it is emitted) is not passed on. Only the
+  ## current flight's answers reach the value (`Sink.wrap`), and a second
+  ## answer for one item is dropped.
   ##
   ## Why not `fanOut` itself: it takes futures, and a future's answer is
   ## shown one future step after the callback delivers it, while a source
@@ -261,7 +264,7 @@ proc sourceFanOut*[I, T](items: openArray[I];
         let last = left == 0
         batch proc() =
           sink.emit(chunk)
-          if onChunk != nil: onChunk(chunk)
+          if onChunk != nil and sink.isCurrent: onChunk(chunk)
           if last: sink.finish())
     for i, item in data:
       if not sink.isCurrent: break   # replaced while an earlier answer folded
@@ -276,8 +279,7 @@ proc createChainedFanOut*[S, I, T](
     onDone: proc(question: S) = nil;
     marks: ReadinessMarks = nil; element = ""): AsyncValue[seq[FanOutChunk[T]]] =
   ## A fan-out (`sourceFanOut`) asked once per answer of a parent load, as
-  ## `createChainedLoad` is, under the same precondition and with the same
-  ## delivery check: for the answer `answered` yields, `items` lists what
+  ## `createChainedLoad` is, under the same precondition: for the answer `answered` yields, `items` lists what
   ## to load and `load` loads one item; `onChunk` is called with each
   ## item's outcome as it comes, so the viewmodel folds it into its own
   ## state there, and `onDone` once every item has answered. The value is
@@ -292,7 +294,7 @@ proc createChainedFanOut*[S, I, T](
       let answer = question.get
       sourceFanOut[I, T](items(answer.question),
         proc(item: I; done: proc(reply: DataResult[T]) {.closure.}) =
-          load(answer.question, item, whileAnswered(answered, answer, done)),
+          load(answer.question, item, done),
         proc(chunk: FanOutChunk[T]) = onChunk(answer.question, chunk)),
     proc(question: Option[SourceAnswer[S]]): seq[FanOutChunk[T]] = @[],
     proc(acc: var seq[FanOutChunk[T]]; chunk: FanOutChunk[T]) = acc.add(chunk),
