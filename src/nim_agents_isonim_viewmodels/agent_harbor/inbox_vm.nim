@@ -183,8 +183,8 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
         vm.currentPage = nil
     let target = vm
     # Each read is a new `SourceAnswer`, never yielded again, so the chained
-    # load's delivery check drops an older read's answer even inside the
-    # batch that asked a newer one (`createChainedLoad`'s precondition).
+    # load drops an older read's answer even inside the batch that asked a
+    # newer one (`createChainedLoad`'s precondition).
     vm.reads = createChainedLoad[InboxReadAsk, InboxRead](
       proc(): SourceAnswer[InboxReadAsk] = target.reading.val,
       proc(ask: InboxReadAsk; done: proc(answer: DataResult[InboxRead]) {.closure.}) =

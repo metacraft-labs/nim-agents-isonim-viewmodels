@@ -12,22 +12,17 @@
 ## - the value asks its question when `input` first yields one (`some`),
 ##   and `refresh` asks it again; an answer to a replaced question, or one
 ##   that arrives after the viewmodel was disposed, writes nothing. Inside
-##   a `batch`, the async value replaces its flight only when the batch
-##   that changed `input` ends, and only if `input` then yields another
-##   question: a selection moved away and back inside one batch keeps its
-##   flight. So until the batch ends a source may still deliver the old
-##   question's answer, and the flight takes it; nothing here can tell at
-##   delivery whether that flight will be kept, so a load whose question
-##   changes inside a batch must not treat such an answer as the new
-##   question's (a chained load drops it, below; a viewmodel derives what
-##   it shows from the value's status, which is right once the batch ends);
+##   a `batch`, the call for a new question starts when the batch ends, but
+##   the old question's answer is dropped as soon as `input` yields another
+##   question: delivered later in that batch, it writes nothing, calls no
+##   hook and records no mark. A question that comes back within the batch
+##   after another one was read is asked again when the batch ends; one
+##   moved away and back with nothing read between keeps its flight;
 ## - `onDone` is called with each answer of the current question, in the
 ##   same batch as the status turns ready, so the viewmodel folds the answer
 ##   into its own state there and a view never sees the new status with the
-##   old data. Inside a batch that changes the question it is also called
-##   with the old question's answer when the old flight takes one (above),
-##   so a hook that folds belongs to a load whose question does not change,
-##   or to a chained load;
+##   old data. It runs under the value's own root, whoever delivers the
+##   answer, so what it creates lives until the value ends;
 ## - its status reads in the viewmodels' usual vocabulary through
 ##   `asyncStateOf`: `asIdle` before the first load, `asLoading` while a load
 ##   is out (also when an earlier answer is still shown), `asReady`,
@@ -65,16 +60,14 @@
 ##   while it is called), where the parent's status goes from `ready` back
 ##   to `ready` with no change a reader could see. A question keyed on the
 ##   parent's status would not be asked again then. An answer of the
-##   chained load for an answer the parent no longer yields is dropped
-##   when it is delivered, inside a batch too: since each answer of the
-##   parent is a new `SourceAnswer`, one the parent no longer yields is
-##   never yielded again, so its flight is superseded for good, whether
-##   or not the batch has ended. The parent's owner withdraws its answer
-##   (yields nil) at once when it loads again, so an answer of the chained
-##   load that comes while the reload is out, or after it failed, writes
-##   nothing either. A load asked once per request rather than per answer
-##   of a parent (the inbox's reads) is the same form: each request is a
-##   new `SourceAnswer`, so a newer one supersedes an older one for good.
+##   chained load for an answer the parent no longer yields is a replaced
+##   question's, so the async value drops it when it is delivered, inside a
+##   batch too (above). The parent's owner withdraws its answer (yields
+##   nil) at once when it loads again, so an answer of the chained load
+##   that comes while the reload is out, or after it failed, writes nothing
+##   either. A load asked once per request rather than per answer of a
+##   parent (the inbox's reads) is the same form: each request is a new
+##   `SourceAnswer`, so a newer one replaces an older one.
 ##
 ## - `createChainedFanOut` is a chained load of many items, one load each
 ##   (`sourceFanOut`, the callback form of `isonim/services/fan_out`'s
@@ -186,8 +179,8 @@ proc whileAnswered*[S, T](answered: proc(): SourceAnswer[S];
                           done: proc(reply: DataResult[T]) {.closure.}):
     proc(reply: DataResult[T]) {.closure.} =
   ## `done`, dropped when it is delivered unless `answered` (read untracked)
-  ## still yields `answer`: the delivery check of a chained load, for a load
-  ## made by hand for one answer of a parent. Sound under the precondition
+  ## still yields `answer`: for a load made by hand, outside any async
+  ## value, for one answer of a parent. Sound under the precondition
   ## of `createChainedLoad`: an answer no longer yielded is never yielded
   ## again, so what was asked for it is superseded for good, inside a batch
   ## that has not ended yet too.
@@ -207,28 +200,20 @@ proc createChainedLoad*[S, T](
   ## load of it is out); `load` and `onDone` are called with that answer's
   ## question. Each new answer replaces the chained load in flight, and an
   ## answer of the chained load for an older answer of the parent writes
-  ## nothing, inside a batch too: it is dropped when it is delivered unless
-  ## `answered` (read again, untracked) still yields the answer it was
-  ## asked for (`whileAnswered`). Yield nil at once when the parent loads
-  ## again, so an answer still out for its previous answer is dropped as
-  ## well. `onFailed`, when given, is called with the reason of a failure
-  ## of the current answer's load (as in `createSourceLoad`); a dropped
-  ## failure calls nothing.
+  ## nothing, inside a batch too: the async value drops a replaced
+  ## question's answer when it is delivered. Yield nil at once when the
+  ## parent loads again, so an answer still out for its previous answer is
+  ## dropped as well. `onFailed`, when given, is called with the reason of
+  ## a failure of the current answer's load (as in `createSourceLoad`); a
+  ## dropped failure calls nothing.
   ##
   ## Precondition: every answer `answered` yields is a new `SourceAnswer`
-  ## (`answerOf`), never one it yielded before. The delivery check rests on
-  ## it: an answer no longer yielded is then never yielded again, so its
-  ## flight cannot be kept when the batch ends. A question that could come
-  ## back (an id) would break it: inside one batch it could move away and
-  ## back, the async value would keep the flight and start none, and the
-  ## dropped answer would leave the load waiting for good.
+  ## (`answerOf`), never one it yielded before, so the load is asked once
+  ## per answer, two answers to the same question included.
   createSourceLoad[SourceAnswer[S], T](
     chainedQuestion(answered),
     proc(answer: SourceAnswer[S]; done: proc(answer: DataResult[T]) {.closure.}) =
-      # Asked for an answer of the parent it no longer yields: superseded
-      # (see the precondition above), inside a batch that has not ended
-      # yet too, where the flight is still live.
-      load(answer.question, whileAnswered(answered, answer, done)),
+      load(answer.question, done),
     proc(answer: SourceAnswer[S]; value: T) = onDone(answer.question, value),
     marks, element,
     if onFailed == nil: nil
