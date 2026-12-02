@@ -323,8 +323,8 @@ suite "the waiting sessions follow the source":
 
   test "a listing for a replaced load or a disposed control center moves nothing":
     # Each load is answered when the test says, as a slow host would. Every
-    # `load` asks for the listing twice (the Initiatives panel's and the
-    # waiting list's); each round's answer goes to both.
+    # `load` asks for the listing once (the Initiatives panel's, which the
+    # waiting list reads); each round's answer goes to it.
     const sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
     const asksFirst = "c43bad2a-276d-40d4-a1e5-19fa40e9e482"
       ## The fixture's first session, which waits on a question.
@@ -339,21 +339,21 @@ suite "the waiting sessions follow the source":
             text: $(%*{"items": items, "total": items.len}))): result = false
     let vm = center(source)
     vm.load()
-    check asked.len == 4
+    check asked.len == 2
     # The first load was replaced: its listing is void.
-    check answer(asked[0 .. 1], firstOnly)
+    check answer(asked[0 .. 0], firstOnly)
     check vm.waitingIds.len == 0
     check vm.revision.val == 0
-    check answer(asked[2 .. 3], all)
+    check answer(asked[1 .. 1], all)
     let waiting = vm.waitingIds
     check asksFirst in waiting
     check waiting.len >= 5
     # Disposed with a load out: its listing, when it comes, moves nothing.
     vm.load()
-    check asked.len == 6
+    check asked.len == 3
     let r = vm.revision.val
     vm.dispose()
-    check answer(asked[4 .. 5], firstOnly)
+    check answer(asked[2 .. 2], firstOnly)
     check vm.revision.val == r
     check vm.waitingIds == waiting
 
@@ -374,6 +374,112 @@ suite "the waiting sessions follow the source":
     check vm.readiness.firstAt("waiting") == 50
     check vm.readiness.completeAt("waiting") == 50
     check vm.initiatives.readiness.completeAt("initiative-sessions") == 50
+    vm.dispose()
+
+suite "one listing for the control center and its Initiatives panel":
+  # The waiting list is taken from the panel's listing: one load of the
+  # control center asks the source for the listing once, one subscription
+  # follows its frames, and a frame or resume folds into the one set of
+  # sessions both read. The stand-in holds the listing so each request can
+  # be counted and answered when the test says.
+
+  proc heldFleet(): StandInDataSource =
+    let f = fleet()
+    newStandInDataSource(standInSourceParams(f.initiatives, f.snapshot,
+                                             label = "held fleet",
+                                             holding = {slFleet}))
+
+  proc row(vm: ControlCenterVM; id: string): InitiativeRow =
+    for r in vm.initiatives.rows:
+      if r.id == id: return r
+
+  proc attentionOf(r: InitiativeRow; session: string): SessionAttention =
+    for item in r.sessions:
+      if item.id == session: return item.attention
+    raise newException(KeyError, "no session " & session & " in " & r.id)
+
+  test "a load asks for the listing once, a reload once more":
+    let source = heldFleet()
+    let vm = center(source)
+    check source.heldFleet.len == 1
+    check vm.waitingIds.len == 0
+    vm.load()
+    check source.heldFleet.len == 2
+    # The first request was replaced; the reload's answer fills both the
+    # waiting list and the panel's rows.
+    source.heldFleet.answer(0, source.snapshot)
+    check vm.waitingIds.len == 0
+    source.heldFleet.answer(1, source.snapshot)
+    check vm.waitingIds == @["s-asks-early", "s-asks-late", "s-idle"]
+    check vm.row("reliability").attentionOf("s-asks-late") == saNeedsInput
+    check source.heldFleet.pending == 0
+    vm.dispose()
+
+  test "one answer marks the waiting list and the panel's sessions, on fake time":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let source = heldFleet()
+    let vm = center(source)
+    clock.advance(30)
+    check source.heldFleet.len == 1
+    check vm.readiness.completeAt("waiting") == -1
+    source.heldFleet.answer(source.heldFleet.high, source.snapshot)
+    check vm.readiness.firstAt("waiting") == 30
+    check vm.readiness.completeAt("waiting") == 30
+    check vm.initiatives.readiness.completeAt("initiative-sessions") == 30
+    # A reload starts both again; its answer marks both at its own time.
+    vm.load()
+    clock.advance(20)
+    check source.heldFleet.len == 2
+    check vm.readiness.completeAt("waiting") == -1
+    source.heldFleet.answer(source.heldFleet.high, source.snapshot)
+    check vm.readiness.completeAt("waiting") == 20
+    check vm.initiatives.readiness.completeAt("initiative-sessions") == 20
+    vm.dispose()
+
+  test "one subscription to the frames; a frame or resume moves both lists":
+    let source = fleet()
+    let vm = center(source)
+    check source.frameSubscribers.activeCount == 1
+    # A frame the host hands the control center reaches the panel's row.
+    let asks = session("s-retry", "Retry uploads with jitter", "reliability",
+                       waits = "s-retry:native-question:1", minutesAgo = 0)
+    check vm.applyFleetFrame(FleetFrame(kind: ffSession, session: asks))
+    check "s-retry" in vm.waitingIds
+    check vm.row("reliability").attentionOf("s-retry") == saNeedsInput
+    # So does a resume.
+    check vm.resume(ResumeEvent(sessionId: "s-asks-early", atMs: Now + Minute))
+    check "s-asks-early" notin vm.waitingIds
+    check vm.row("throughput").attentionOf("s-asks-early") != saNeedsInput
+    # A frame the source sends is folded once and shows in both.
+    let late = session("s-late", "Pick a backoff", "throughput",
+                       waits = "s-late:native-question:1", minutesAgo = 0)
+    discard source.sendFrame(FleetFrame(kind: ffSession, session: late))
+    check "s-late" in vm.waitingIds
+    check vm.row("throughput").attentionOf("s-late") == saNeedsInput
+    vm.dispose()
+    check source.frameSubscribers.activeCount == 0
+
+  test "a source's reset reloads the listing once":
+    var asked: seq[int]
+    let source = newHostFedDataSource(proc(loadId, pageSize: int) = asked.add loadId)
+    let vm = center(source)
+    check asked.len == 1
+    const sessionsJson = staticRead("../fixtures/agent-harbor/fleet/sessions.json")
+    let all = parseJson(sessionsJson)["items"]
+    check source.deliver(HostMessage(kind: hmFleet, loadId: asked[0], ok: true,
+      text: $(%*{"items": all, "total": all.len})))
+    check vm.waitingIds.len >= 5
+    discard source.deliver(HostMessage(kind: hmFrame, stream: hsLifecycle,
+      event: "resync", data: $(%*{"cursor": "e2-0", "reason": "no_cursor"})))
+    check asked.len == 2
+    check vm.waitingIds.len == 0                    # until the reload answers
+    check vm.readiness.completeAt("waiting") == -1  # started again
+    check source.deliver(HostMessage(kind: hmFleet, loadId: asked[1], ok: true,
+      text: $(%*{"items": all, "total": all.len})))
+    check vm.waitingIds.len >= 5
+    check vm.readiness.completeAt("waiting") >= 0
     vm.dispose()
 
 suite "the gaze mark":

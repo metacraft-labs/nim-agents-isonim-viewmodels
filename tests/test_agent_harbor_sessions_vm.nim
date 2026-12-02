@@ -1399,6 +1399,66 @@ suite "progress events through the data-source seam":
     check marks == @[40'i64, 40, 120, 120, 30]
     check seen == @[false, false, false, false, false]
 
+  test "the panel's sessions, for a viewmodel that composes it, on fake time":
+    # What a composing viewmodel reads instead of loading the listing again:
+    # the sessions, their time, a revision that moves only when they change,
+    # and its own readiness element, started with each load and marked by
+    # the same answer.
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var ids: seq[seq[string]]
+    var times: seq[int64]
+    var revisions: seq[int]
+    var marks: seq[int64]
+    var seen: seq[bool]
+    createRoot proc(disposeRoot: proc()) =
+      let held = heldLoads()
+      let list = newInitiativesVM(held)
+      let composer = newReadinessMarks("composer:")
+      list.markSessionsShown(composer, "waiting")
+      list.load()
+      revisions.add list.sessionsRevision.val                      # 0
+      ids.add list.sessions.mapIt(it.id)                           # 0
+      clock.advance(25)
+      var listing = FleetSnapshot(capturedAtMs: Now)
+      listing.sessions.add FleetSession(id: "s1", status: fsRunning,
+        rawStatus: "running", planId: "plan-a", createdAtMs: Now - 1000,
+        awaitingInput: true, awaitingInputSource: "s1:native-question:1")
+      held.heldFleet[0](success(listing))
+      ids.add list.sessions.mapIt(it.id)                           # 1
+      times.add list.sessionsNowMs                                 # 0
+      revisions.add list.sessionsRevision.val                      # 1
+      marks.add composer.completeAt("waiting")                     # 0
+      marks.add list.readiness.completeAt("initiative-sessions")   # 1
+      # The plans, a fold and a selection move the rows, not the sessions.
+      held.heldInitiatives[0](success(handPlans()))
+      list.toggleFolded("plan-a")
+      list.select("plan-b")
+      revisions.add list.sessionsRevision.val                      # 2
+      # A resume moves them, and their time.
+      check list.resume(ResumeEvent(sessionId: "s1", atMs: Now + 5))
+      times.add list.sessionsNowMs                                 # 1
+      revisions.add list.sessionsRevision.val                      # 3
+      # A reload starts the composer's marks too; its failure leaves the
+      # sessions and marks nothing.
+      list.load()
+      held.heldFleet[1](failure[FleetSnapshot]("listing down"))
+      seen.add composer.has("waiting")                             # 0
+      ids.add list.sessions.mapIt(it.id)                           # 2
+      revisions.add list.sessionsRevision.val                      # 4
+      # A restart drops them.
+      list.restart()
+      ids.add list.sessions.mapIt(it.id)                           # 3
+      revisions.add list.sessionsRevision.val                      # 5
+      list.dispose()
+      disposeRoot()
+    check ids == @[newSeq[string](), @["s1"], @["s1"], newSeq[string]()]
+    check times == @[Now, Now + 5]
+    check revisions == @[0, 1, 1, 2, 2, 3]
+    check marks == @[25'i64, 25]
+    check seen == @[false]
+
   test "a subscription handle delivers until it is cancelled or its stream fails":
     var calls: seq[DataResult[ProgressEvent]]
     let callback = proc(answer: DataResult[ProgressEvent]): ProgressDelivery =

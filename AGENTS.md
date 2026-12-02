@@ -118,8 +118,10 @@ Structure:
   `chooseIntent`; a launch goes through the chosen initiative's manager),
   every initiative through an `InitiativesVM` over the same source, and the
   sessions waiting for the operator in inbox order, each with its progress
-  pie's words. The status line's gaze mark is `gaze_status_vm.nim`
-  `GazeStatusVM` (its words, tooltip and pause key are `instruction_composer`'s).
+  pie's words, taken from that panel's listing (`InitiativesVM.sessions`;
+  the control center loads no listing of its own). The status line's gaze
+  mark is `gaze_status_vm.nim` `GazeStatusVM` (its words, tooltip and pause
+  key are `instruction_composer`'s).
   A change's tests on Agent Harbor's platforms are `test_runs_vm.nim`
   `TestRunsVM` over `test_run_feed.nim` `TestRunFeed` (the reads and the
   Run / Record / open rules every surface over the same tests calls; never

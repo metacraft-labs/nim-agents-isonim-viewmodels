@@ -31,15 +31,21 @@
 ##
 ## Narrow (`layoutFor`): one column, launching first.
 ##
-## The waiting sessions follow the source as the Initiatives panel does: the
-## listing on `load`, then its fleet frames, resumes and resets (`feeds`). A
-## session launched from here joins its initiative's row, and the waiting
-## list when it comes to wait, with the frame that introduces it; nothing is
-## reloaded. The listing's load is an async value (`source_loads.nim`): a
-## reload's answer replaces an older one still out, and an answer that comes
-## after the control center was disposed moves nothing. `readiness` records
-## when the waiting list's listing is shown (element `waiting`), per load;
-## the Initiatives panel records its own (`initiatives.readiness`).
+## The waiting sessions are taken from the Initiatives panel's listing: the
+## panel owns the listing's load and the fleet frames, resumes and resets
+## that keep it current (`feeds` reports them), and the waiting list reads
+## its sessions (`InitiativesVM.sessions`) rather than loading the listing
+## again over the same source. So one `load` asks the source for the listing
+## once, and a frame or a resume, from the source or handed to the control
+## center (`applyFleetFrame`, `resume`), folds into the one set of sessions
+## the panel's rows and the waiting list both show. A session launched from
+## here joins its initiative's row, and the waiting list when it comes to
+## wait, with the frame that introduces it; nothing is reloaded. The
+## listing's load is the panel's async value: a reload's answer replaces an
+## older one still out, and an answer that comes after the control center
+## (and so its panel) was disposed moves nothing. `readiness` records when
+## the waiting list is shown (element `waiting`), per load, by the same
+## listing answer that marks the panel's own (`initiatives.readiness`).
 ##
 ## The keys walk the waiting list (`moveFocus`: the next or previous row,
 ## wrapping; the first or last when none is focused) and `openFocused` opens
@@ -53,7 +59,7 @@
 ## the pie's words; a front-end draws the words, and the pie where it draws
 ## pies.
 
-import isonim/core/[signals, computation, owner, batch]
+import isonim/core/[signals, computation, owner]
 import isonim/viewmodel
 import nim_agents/control_center
 import ./data_source
@@ -98,23 +104,18 @@ type
     chosen*: bool
 
   ControlCenterVM* = ref object of ViewModel
-    source: AgentHarborDataSource
     initiatives*: InitiativesVM
+      ## The Initiatives panel; it also owns the listing the waiting
+      ## sessions are taken from.
     composer*: OmniboxComposerVM
-    directory: SessionDirectory
-    nowMs: int64
     policy*: SessionPolicy
-    feeds: SourceFeeds
-    loaded: Signal[bool]
-      ## True from the first `load`: the waiting list's listing is asked.
-    listing: AsyncValue[FleetSnapshot]
-      ## The listing the waiting sessions are taken from. It shows no state
-      ## of its own (the overview's is the Initiatives panel's).
+      ## How the waiting rows read the panel's sessions.
     readiness*: ReadinessMarks
       ## Per load of the waiting list: `waiting` is shown.
     narrowBelow*: int
     revision*: Signal[int]
-      ## Moves whenever the waiting sessions change.
+      ## Moves whenever the waiting sessions change: the panel's
+      ## `sessionsRevision`, the same signal.
     launchFor*: Signal[string]
       ## The initiative the next launch is for; "" for none.
     focused*: Signal[string]
@@ -148,42 +149,31 @@ proc launchTargets(title, manager: string): seq[RouteTarget] =
     RouteTarget(kind: tkUiAction, available: false,
                 unavailableReason: "The control center performs no UI actions")]
 
-proc bump(vm: ControlCenterVM)
-
 proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRouter;
                          actions: AgentHarborDataSource; planDate = "2026-01-01";
                          narrowBelow = ControlCenterNarrowBelow;
                          policy = tabStripSessionPolicy()): ControlCenterVM =
-  ## The control center over `source` (the initiatives and the listing),
-  ## sending launches through `actions` (the data source every delivery to
-  ## Agent Harbor goes through; the same source in production). `router` is
-  ## the composer's; the operator's chosen intent overrides its intent. The
-  ## form starts on `New task` for no initiative. Nothing loads until `load`.
+  ## The control center over `source` (the initiatives and the listing, both
+  ## loaded by its Initiatives panel), sending launches through `actions`
+  ## (the data source every delivery to Agent Harbor goes through; the same
+  ## source in production). `router` is the composer's; the operator's
+  ## chosen intent overrides its intent. The form starts on `New task` for
+  ## no initiative. Nothing loads until `load`.
   withViewModel proc(disposeRoot: proc()): ControlCenterVM =
-    let feeds = newSourceFeeds()
-    let vm = ControlCenterVM(source: source, policy: policy, feeds: feeds,
-      directory: initSessionDirectory(), narrowBelow: narrowBelow,
-      revision: createSignal(0), launchFor: createSignal(""),
-      focused: createSignal(""),
+    let vm = ControlCenterVM(policy: policy, narrowBelow: narrowBelow,
+      launchFor: createSignal(""), focused: createSignal(""),
       requestedSession: createSignal(""), requests: createSignal(0),
       lastNotice: createSignal((line: "", failed: false)),
-      loaded: createSignal(false),
       readiness: newReadinessMarks("agent-harbor:"))
     vm.initiatives = newInitiativesVM(source)
+    # The waiting list reads the panel's listing: its sessions move with the
+    # panel's, and the answer that shows them marks `waiting` too.
+    vm.revision = vm.initiatives.sessionsRevision
+    vm.initiatives.markSessionsShown(vm.readiness, "waiting")
     let answers = LaunchAnswers(label: actions.label, inner: actions)
     vm.composer = newOmniboxComposerVM(router, answers, launchTargets("", ""),
                                        planDate = planDate)
     let target = vm
-    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
-      proc(): Option[AgentHarborDataSource] =
-        if target.loaded.val: some(target.source) else: none(AgentHarborDataSource),
-      proc(source: AgentHarborDataSource; done: FleetCallback) =
-        source.loadFleet(done),
-      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
-        target.directory = initSessionDirectory(snapshot.sessions)
-        target.nowMs = snapshot.capturedAtMs
-        target.bump(),
-      vm.readiness, "waiting")
     answers.sent = proc() =
       # A launch on its way: its form stays open, locked, so the operator
       # sees what is being launched until Agent Harbor answers (the
@@ -215,69 +205,34 @@ proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRoute
     vm.composer.chooseIntent(riLaunchTask)
     vm.composer.open()
     onCleanup proc() =
-      feeds.close()
       vm.initiatives.dispose()
       vm.composer.dispose()
     vm
-
-proc bump(vm: ControlCenterVM) =
-  vm.revision.val = vm.revision.val + 1
 
 # ---------------------------------------------------------------------------
 # The sessions the waiting list follows
 # ---------------------------------------------------------------------------
 
 proc applyFleetFrame*(vm: ControlCenterVM; frame: FleetFrame): bool =
-  ## A fleet frame from the source, folded into the sessions the waiting list
-  ## is taken from. True when it changed them.
-  if not vm.directory.followFrame(vm.nowMs, frame): return false
-  vm.bump()
-  true
+  ## A fleet frame from the source, folded into the panel's sessions, which
+  ## the waiting list is taken from. True when it changed them.
+  vm.initiatives.applyFleetFrame(frame)
 
 proc resume*(vm: ControlCenterVM; event: ResumeEvent): bool =
-  ## The operator's input reached a waiting session: it leaves the list.
-  if not vm.directory.resumeSession(event.sessionId, event.atMs): return false
-  vm.nowMs = max(vm.nowMs, event.atMs)
-  vm.bump()
-  true
+  ## The operator's input reached a waiting session: it leaves the list (and
+  ## the panel's row shows it running).
+  vm.initiatives.resume(event)
 
 proc feeds*(vm: ControlCenterVM): SourceFeeds =
-  ## The waiting list's subscriptions to the source (`frames`, `resumes`,
-  ## `resets`); the Initiatives panel keeps its own (`initiatives.feeds`).
-  vm.feeds
-
-proc restartWaiting(vm: ControlCenterVM)
-
-proc loadWaiting(vm: ControlCenterVM) =
-  ## Follows the source's frames, resumes and resets, then reads the listing
-  ## (again, replacing a read still out, after the first time), and starts
-  ## its readiness marks again.
-  vm.readiness.beginLoad()
-  let target = vm
-  vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
-    target.applyFleetFrame(frame))
-  vm.feeds.resumes.openResumes(vm.source, proc(event: ResumeEvent): bool =
-    target.resume(event))
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restartWaiting()
-    true)
-  if untrack(proc(): bool = vm.loaded.val):
-    vm.listing.refresh()
-  else:
-    vm.loaded.val = true
-
-proc restartWaiting(vm: ControlCenterVM) =
-  ## The source started over (a playback seeking back): the sessions go with
-  ## the data they came from, and the listing is read again.
-  vm.directory = initSessionDirectory()
-  vm.nowMs = 0
-  vm.bump()
-  vm.loadWaiting()
+  ## The subscriptions the waiting list follows (`frames`, `resumes`,
+  ## `resets`): the Initiatives panel's, which owns the listing.
+  vm.initiatives.feeds
 
 proc load*(vm: ControlCenterVM) =
-  ## Loads the Initiatives panel and the waiting sessions.
+  ## Loads the Initiatives panel, and with it the listing the waiting
+  ## sessions are taken from (the panel starts the waiting list's readiness
+  ## marks with its own).
   vm.initiatives.load()
-  vm.loadWaiting()
 
 # ---------------------------------------------------------------------------
 # Reading
@@ -302,9 +257,11 @@ proc waiting*(vm: ControlCenterVM): seq[WaitingRow] =
   ## Tracked: the sessions that wait for the operator, in inbox order (on a
   ## question first, then ended turns; the longest waiting first).
   discard vm.revision.val
-  for i in inboxOrder(vm.directory.sessions, vm.policy.status):
-    let session = vm.directory.sessions[i]
-    var item = sessionItemOf(session, vm.nowMs, vm.policy)
+  let sessions = vm.initiatives.sessions
+  let nowMs = vm.initiatives.sessionsNowMs
+  for i in inboxOrder(sessions, vm.policy.status):
+    let session = sessions[i]
+    var item = sessionItemOf(session, nowMs, vm.policy)
     if item.initiativeTitle.len == 0 and session.planId.len > 0:
       item.initiativeTitle = vm.initiatives.initiative(session.planId).title
     result.add WaitingRow(item: item, words: item.pie.label)

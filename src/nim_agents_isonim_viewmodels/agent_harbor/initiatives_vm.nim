@@ -32,6 +32,18 @@
 ## ones still out, and an answer that comes after the panel was disposed
 ## moves nothing. `readiness` records when each load's answer is shown
 ## (elements `initiatives` and `initiative-sessions`), per `load`.
+##
+## **A viewmodel that composes the panel reads its listing** instead of
+## loading the listing again over the same source (the control center's
+## waiting list does): `sessions` and `sessionsNowMs` are the listing's
+## sessions as folded so far and the time they are aged against, and
+## `sessionsRevision` moves whenever they change (an answer, a frame, a
+## resume, a restart), never for a plans answer, a progress event, a fold
+## or a selection. `markSessionsShown` names a readiness element of the
+## composing viewmodel's own, recorded with each listing answer the panel
+## shows and started again with each of its loads. So one load asks the
+## source once, one subscription follows its frames, and a frame folds into
+## one set of sessions that both read.
 
 import std/strutils
 import isonim/core/[signals, computation, owner, batch]
@@ -89,11 +101,23 @@ type
     readiness*: ReadinessMarks
       ## Per `load`: `initiatives` (the rows) and `initiative-sessions`
       ## (their sessions) are shown.
+    sessionsRevision*: Signal[int]
+      ## Moves whenever the listing's sessions change (`sessions`); `revision`
+      ## moves then too, and also for everything else the rows show.
+    sessionMarks: seq[tuple[marks: ReadinessMarks, element: string]]
+      ## Composing viewmodels' elements, recorded with each listing answer
+      ## shown (`markSessionsShown`).
     feeds: SourceFeeds
     progressState*: Signal[AsyncState]
       ## The progress feed: `asIdle` before `load`, `asReady` while subscribed,
       ## `asError` when the source does not provide progress events.
     progressError*: Signal[string]
+
+proc sessionsChanged(vm: InitiativesVM) =
+  ## The listing's sessions changed: the rows and every reader of `sessions`
+  ## follow.
+  vm.sessionsRevision.val = vm.sessionsRevision.val + 1
+  vm.revision.val = vm.revision.val + 1
 
 proc newInitiativesVM*(source: AgentHarborDataSource;
                        policy = tabStripSessionPolicy()): InitiativesVM =
@@ -104,6 +128,7 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
     let vm = InitiativesVM(source: source, policy: policy,
                            directory: initSessionDirectory(),
                            revision: createSignal(0),
+                           sessionsRevision: createSignal(0),
                            selectedId: createSignal(""),
                            loaded: createSignal(false),
                            readiness: newReadinessMarks("agent-harbor:"),
@@ -121,7 +146,11 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
       proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
         target.directory = initSessionDirectory(snapshot.sessions)
         target.nowMs = snapshot.capturedAtMs
-        target.revision.val = target.revision.val + 1,
+        target.sessionsChanged()
+        # Shown in the same step for every viewmodel that composes the
+        # panel and reads these sessions.
+        for (marks, element) in target.sessionMarks:
+          marks.markComplete(element),
       vm.readiness, "initiative-sessions")
     vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
       asked,
@@ -164,7 +193,7 @@ proc applyFleetFrame*(vm: InitiativesVM; frame: FleetFrame): bool =
   ## A fleet frame from the source, folded into the sessions the panel
   ## holds. True when it changed them.
   if not vm.directory.followFrame(vm.nowMs, frame): return false
-  vm.revision.val = vm.revision.val + 1
+  vm.sessionsChanged()
   true
 
 proc resume*(vm: InitiativesVM; event: ResumeEvent): bool =
@@ -172,8 +201,29 @@ proc resume*(vm: InitiativesVM; event: ResumeEvent): bool =
   ## `resumeSession`). True when that changed it.
   if not vm.directory.resumeSession(event.sessionId, event.atMs): return false
   vm.nowMs = max(vm.nowMs, event.atMs)
-  vm.revision.val = vm.revision.val + 1
+  vm.sessionsChanged()
   true
+
+proc sessions*(vm: InitiativesVM): seq[FleetSession] =
+  ## Tracked: the listing's sessions as folded so far (its answer, then the
+  ## source's frames and resumes), for a viewmodel that composes the panel
+  ## and shows them another way. Empty before the listing answers.
+  discard vm.sessionsRevision.val
+  vm.directory.sessions
+
+proc sessionsNowMs*(vm: InitiativesVM): int64 =
+  ## Tracked: the time `sessions` are aged against: the listing's capture
+  ## time, moved forward by resumes; 0 before the listing answers.
+  discard vm.sessionsRevision.val
+  vm.nowMs
+
+proc markSessionsShown*(vm: InitiativesVM; marks: ReadinessMarks; element: string) =
+  ## Records `element` in `marks` (first and complete) with each listing
+  ## answer the panel shows, as the panel records `initiative-sessions`:
+  ## for a composing viewmodel whose element shows these sessions. The
+  ## panel starts `marks`' loads with its own (`beginLoad`, on each `load`,
+  ## a restart's too), so they follow the listing's loads.
+  vm.sessionMarks.add (marks: marks, element: element)
 
 proc restart*(vm: InitiativesVM)
 
@@ -182,8 +232,11 @@ proc load*(vm: InitiativesVM) =
   ## answers (a listing failure leaves the sessions as counts only). Subscribes
   ## to the source's progress events first, replacing an earlier subscription,
   ## so no event falls between the answer and the subscription. A load
-  ## while one is out replaces it, and starts its readiness marks again.
+  ## while one is out replaces it, and starts its readiness marks again
+  ## (with those of `markSessionsShown`).
   vm.readiness.beginLoad()
+  for shown in vm.sessionMarks:
+    if shown.marks != vm.readiness: shown.marks.beginLoad()
   let target = vm
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
@@ -314,5 +367,5 @@ proc restart*(vm: InitiativesVM) =
   vm.directory = initSessionDirectory()
   vm.nowMs = 0
   vm.selectedId.val = ""
-  vm.revision.val = vm.revision.val + 1
+  vm.sessionsChanged()
   vm.load()
