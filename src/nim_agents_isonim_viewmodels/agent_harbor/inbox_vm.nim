@@ -263,10 +263,10 @@ proc syncPage(vm: InboxVM; sessionId: string) =
     vm.currentPage.dispose()
     vm.currentPage = nil
   if r.isNone: return
-  # Made under the viewmodel's root, whatever runs when the cursor moves: a
-  # read's answer may come while the reads' own computation runs (a source
-  # that answers while it is called), and a page owned there would be
-  # disposed when the next read is asked.
+  # Made under the viewmodel's root, whatever runs when the cursor moves:
+  # the page is the viewmodel's, disposed here when the cursor moves on, so
+  # it must not end with whatever owner the caller of a press runs under
+  # (a press made under an owner that is disposed before the viewmodel).
   let target = vm
   runWithOwner(vm.root, proc() =
     target.currentPage = newInboxItemVM(target.source, r, sessionId,

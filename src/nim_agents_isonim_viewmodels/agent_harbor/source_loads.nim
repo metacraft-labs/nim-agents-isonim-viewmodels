@@ -34,11 +34,12 @@
 ##   starts each load's marks (`beginLoad`). The async value records them
 ##   as the answer is delivered, which is right for a question that does
 ##   not change (a load asked again with `refresh`, which replaces the
-##   flight at once). For a question that changes, an answer to the old
-##   one delivered inside the batch that changed it would record the new
-##   question's marks (above: its flight is still live there), so such a
-##   load records them with `markShownAnswers` instead, from what the value
-##   shows once the batch has ended.
+##   flight at once), and for a new question, whose flight is new. A
+##   question moved away and back inside one batch, with nothing read
+##   between, keeps its flight and records nothing more; a viewmodel that
+##   starts the marks on each move (a selection) then records them with
+##   `markShownAnswers` instead, from what the value shows once the batch
+##   has ended.
 ##
 ## - `createSourceLookup` is the same for a load whose `missing` answer
 ##   (`DataResult.missing`: the source does not hold what was asked for, a
@@ -310,16 +311,16 @@ proc markShownAnswers*[S, T](value: AsyncValue[T]; input: proc(): S;
   ## marks to the load itself then. An effect, created under the current
   ## owner (the viewmodel's), so it ends with it.
   ##
-  ## Why from what is shown rather than when the answer is delivered:
-  ## inside a batch that changes the question, the old question's flight
-  ## is still live and takes its answer (see the module documentation);
-  ## whether that flight is kept is known only when the batch ends (the
-  ## question may have come back to it). `done` is read after the batch,
-  ## so an answer to a question replaced in it records nothing, and one
-  ## to a question that came back records its marks. The effect also
-  ## reads `input`, so a new question answered within the batch that asks
-  ## it (a source that answers while it is called), where `done` reads true
-  ## before and after, still records the marks of its load.
+  ## Why from what is shown rather than when the answer is delivered: a
+  ## question moved away and back inside one batch, with nothing read
+  ## between, keeps its flight, so no answer is delivered for it again,
+  ## while the viewmodel began the marks anew on each move. `done` is read
+  ## after the batch, so the answer still shown records the marks of the
+  ## move back, and an answer to a question replaced in it records
+  ## nothing. The effect also reads `input`, so a new question answered
+  ## within the batch that asks it (a source that answers while it is
+  ## called), where `done` reads true before and after, still records the
+  ## marks of its load.
   createEffect proc() =
     discard input()
     if value.done: marks.markComplete(element)

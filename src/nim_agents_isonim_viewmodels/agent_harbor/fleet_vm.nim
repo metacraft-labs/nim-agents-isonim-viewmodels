@@ -189,8 +189,10 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
       proc(id: string; done: EventsCallback) =
         target.source.loadSessionEvents(id, done),
       proc(id: string; history: SessionEventHistory) = discard)
-    # The selection changes, inside a batch too: its marks are recorded from
-    # what is shown, not as an answer is delivered (`markShownAnswers`).
+    # Each `select` begins the marks, and a selection moved away and back
+    # inside one batch keeps its flight and is not answered again: its marks
+    # are recorded from what is shown, not as an answer is delivered
+    # (`markShownAnswers`).
     markShownAnswers(vm.events, selection, vm.eventsReadiness, "session-events")
     let listing = vm.listing
     let events = vm.events

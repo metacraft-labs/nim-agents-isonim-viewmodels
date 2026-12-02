@@ -926,6 +926,27 @@ suite "reads and presses with answers still out":
       check page.isDisposed
       disposeRoot()
 
+  test "the item page a press shows outlives the owner the press was made under":
+    # A press made under an owner that is disposed before the viewmodel
+    # is: the page it shows is the viewmodel's, so it stays alive until the
+    # viewmodel moves away from it or is disposed.
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.setCursor("default", InboxCursor(current: InboxItemRef(id: Q)))
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      var page: InboxItemVM
+      createRoot proc(disposeHandler: proc()) =
+        check vm.next()
+        page = vm.page
+        disposeHandler()
+      check not page.isNil
+      check vm.page == page
+      check not page.isDisposed
+      vm.dispose()
+      check page.isDisposed
+      disposeRoot()
+
 suite "reads and presses: batches, reloads and restarts together":
   # Orderings the cases above do not reach: a notice and a load inside one
   # batch (either order), posts still out across a load and then a restart,
