@@ -10,29 +10,23 @@
 ## states no capture shows. Assertions about fixture contents are made
 ## against the manifest's own JSON, decoded independently here.
 ##
-## The progress-event suite (last) adds two test doubles, both in-repo
-## sources over invented plans built in this file. `InitiativesOnlySource`
-## serves initiatives and leaves `subscribeProgress` to the base method: a
-## server that lists plans without an event stream, which is the case the
-## base method's "does not provide" answer exists for and which no
-## production source in this repo is. `LeakySource` is a `SnapshotDataSource`
-## that also keeps each subscriber's raw callback, so the test can deliver an
-## event after the subscriber cancelled, as a source that ignores the
-## cancellation would; no production source does that on demand.
-## `AnswerThenSendSource` is a `SnapshotDataSource` that sends an event at
-## once after answering the plans, as a server whose plan moves right after
-## it answered would; it pins that a viewmodel subscribes before it loads, a
-## race no production source in this repo can stage on demand.
-## `HeldPlansSource` is an `InitiativesOnlySource` that keeps each plans
-## load's callback and answers only when the test says, so the test can
-## answer a load after a newer one was made or after the viewmodel was
-## disposed, as a slow server would; the pending source never answers and
-## the snapshot source answers at once, so neither can stage it.
-## `HeldLoadsSource` is a `HeldPlansSource` that keeps each listing load's
-## callback too, for the Initiatives panel and the initiative tab bar, which
-## load both; the host-fed source holds a listing until its host answers,
-## but serves no plans. The sending source is the production
-## `SnapshotDataSource` (`sendProgress`).
+## The progress-event suite (last) and the initiative tab bar's suite run
+## over the package's stand-in source (`agent_harbor/stand_in_sources.nim`,
+## `StandInDataSource`) over invented plans built in this file, tuned per
+## case: with no progress stream (a server that lists plans without an
+## event stream, the case the seam's "does not provide" answer exists for,
+## which no production source in this repo is); keeping each subscriber's
+## raw callback, so the test can deliver an event after the subscriber
+## cancelled, as a source that ignores the cancellation would; sending an
+## event at once after answering the plans, as a server whose plan moves
+## right after it answered would, which pins that a viewmodel subscribes
+## before it loads; and holding the plans loads, or the plans and listing
+## loads, until the test answers each, so a load can be answered after a
+## newer one was made or after the viewmodel was disposed, as a slow server
+## would. No production source stages these on demand: the pending source
+## never answers, the snapshot source answers at once, and the host-fed
+## source holds a listing until its host answers but serves no plans. The
+## sending source is the production `SnapshotDataSource` (`sendProgress`).
 ## The expected progress after each event is written out by hand in the
 ## test (counts, percentages, groups, current milestone), not computed
 ## through `applyMilestoneStatus` or `applyProgress`.
@@ -974,52 +968,6 @@ suite "the initiatives tree":
 # Progress events through the seam
 # ---------------------------------------------------------------------------
 
-type
-  InitiativesOnlySource = ref object of AgentHarborDataSource
-    ## Lists plans; has no progress event stream (the base method answers).
-    initiatives: seq[Initiative]
-
-  LeakySource = ref object of SnapshotDataSource
-    ## A snapshot source that also keeps every raw callback it was given.
-    rawCallbacks: seq[ProgressCallback]
-
-  HeldPlansSource = ref object of InitiativesOnlySource
-    ## Keeps every plans load's callback until the test answers it.
-    held: seq[InitiativesCallback]
-
-  HeldLoadsSource = ref object of HeldPlansSource
-    ## Keeps every listing load's callback too.
-    heldFleet: seq[FleetCallback]
-
-  AnswerThenSendSource = ref object of SnapshotDataSource
-    ## A snapshot source that, once it has answered the plans, at once sends
-    ## the events queued in `afterAnswer` (each once).
-    afterAnswer: seq[ProgressEvent]
-
-method loadFleet(source: InitiativesOnlySource; done: FleetCallback) =
-  done(success(FleetSnapshot(capturedAtMs: Now)))
-
-method loadInitiatives(source: InitiativesOnlySource; done: InitiativesCallback) =
-  done(success(source.initiatives))
-
-method loadInitiatives(source: HeldPlansSource; done: InitiativesCallback) =
-  source.held.add done
-
-method loadFleet(source: HeldLoadsSource; done: FleetCallback) =
-  source.heldFleet.add done
-
-method subscribeProgress(source: LeakySource;
-                         callback: ProgressCallback): ProgressSubscription =
-  source.rawCallbacks.add callback
-  procCall subscribeProgress(SnapshotDataSource(source), callback)
-
-method loadInitiatives(source: AnswerThenSendSource; done: InitiativesCallback) =
-  done(success(source.initiatives))
-  let queued = source.afterAnswer
-  source.afterAnswer = @[]
-  for queuedEvent in queued:
-    discard source.sendProgress(queuedEvent)
-
 const Dot = " \xC2\xB7 "
 
 proc milestone(id, title, status: string): MilestoneDetail =
@@ -1045,6 +993,18 @@ proc handPlans(): seq[Initiative] =
                  summary: MilestoneSummary(totalMilestones: 2, completedMilestones: 0,
                                            progressPercent: 0,
                                            currentMilestoneTitle: "Bee one")))]
+
+proc heldPlans(): StandInDataSource =
+  ## Plans loads held until the test answers each; the listing answers at
+  ## once; no progress stream.
+  newStandInDataSource(standInSourceParams(handPlans(), FleetSnapshot(capturedAtMs: Now),
+    "held", holding = {slInitiatives}, noProgressEvents = true))
+
+proc heldLoads(): StandInDataSource =
+  ## Plans and listing loads held until the test answers each; no progress
+  ## stream.
+  newStandInDataSource(standInSourceParams(handPlans(), FleetSnapshot(capturedAtMs: Now),
+    "held", holding = {slFleet, slInitiatives}, noProgressEvents = true))
 
 type
   Moment = object
@@ -1191,7 +1151,8 @@ suite "progress events through the data-source seam":
 
     # -- A source that does not provide progress events says so. -----------
     createRoot proc(disposeRoot: proc()) =
-      let bare = InitiativesOnlySource(label: "plans only", initiatives: handPlans())
+      let bare = newStandInDataSource(standInSourceParams(handPlans(),
+        FleetSnapshot(capturedAtMs: Now), "plans only", noProgressEvents = true))
       let list = newInitiativesVM(bare)
       let panel = newInitiativeProgressVM(bare, "plan-a")
       list.load()
@@ -1257,16 +1218,15 @@ suite "progress events through the data-source seam":
     # -- The viewmodels subscribe before they load: an event sent right
     #    after the plans' answer is not lost between the two. -------------
     createRoot proc(disposeRoot: proc()) =
-      let racing = AnswerThenSendSource(label: "answers, then sends",
-                                        initiatives: handPlans(),
-                                        snapshot: FleetSnapshot(capturedAtMs: Now),
-                                        afterAnswer: @[event("plan-a", "A2", "completed")])
+      let racing = newStandInDataSource(standInSourceParams(handPlans(),
+        FleetSnapshot(capturedAtMs: Now), "answers, then sends",
+        sendAfterPlans = @[event("plan-a", "A2", "completed")]))
       let list = newInitiativesVM(racing)
       list.load()
-      check racing.afterAnswer.len == 0
+      check racing.sendAfterPlans.len == 0
       check list.rowOf("plan-a").progressText == AfterA2.aRow
       check list.rowOf("plan-a").currentMilestone == AfterA2.aRowCurrent
-      racing.afterAnswer = @[event("plan-a", "A3", "in_progress")]
+      racing.sendAfterPlans = @[event("plan-a", "A3", "in_progress")]
       let panel = newInitiativeProgressVM(racing, "plan-a")
       panel.load()
       check panel.headline == AfterA3.aHeadline
@@ -1280,51 +1240,51 @@ suite "progress events through the data-source seam":
 
     # -- A source that ignores the cancellation cannot move a disposed one.
     createRoot proc(disposeRoot: proc()) =
-      let leaky = LeakySource(label: "leaky", initiatives: handPlans(),
-                              snapshot: FleetSnapshot(capturedAtMs: Now))
+      let leaky = newStandInDataSource(standInSourceParams(handPlans(),
+        FleetSnapshot(capturedAtMs: Now), "leaky", keepsProgressCallbacks = true))
       let list = newInitiativesVM(leaky)
       let panel = newInitiativeProgressVM(leaky, "plan-a")
       list.load()
       panel.load()
-      check leaky.rawCallbacks.len == 2
+      check leaky.rawProgressCallbacks.len == 2
       list.dispose()
       panel.dispose()
       let late = success(event("plan-a", "A2", "completed"))
-      check leaky.rawCallbacks[0](late) == pdRefused
-      check leaky.rawCallbacks[1](late) == pdRefused
+      check leaky.rawProgressCallbacks[0](late) == pdRefused
+      check leaky.rawProgressCallbacks[1](late) == pdRefused
       check list.lateProgressEvents == 1 and panel.lateProgressEvents == 1
       checkMoment(list, panel, AtLoad, "after events delivered past disposal")
       # A reload replaces the subscription: the old callback is refused too.
       let live = newInitiativeProgressVM(leaky, "plan-a")
       live.load()
       live.load()
-      check leaky.rawCallbacks.len == 4
-      check leaky.rawCallbacks[2](late) == pdRefused
+      check leaky.rawProgressCallbacks.len == 4
+      check leaky.rawProgressCallbacks[2](late) == pdRefused
       check live.lateProgressEvents == 1
       check live.headline == AtLoad.aHeadline
-      check leaky.rawCallbacks[3](late) == pdApplied
+      check leaky.rawProgressCallbacks[3](late) == pdApplied
       check live.headline == AfterA2.aHeadline
       live.dispose()
       disposeRoot()
 
   test "a plans answer for a replaced load or a disposed panel moves nothing":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldPlansSource(label: "held", initiatives: handPlans())
+      let held = heldPlans()
       let panel = newInitiativeProgressVM(held, "plan-a")
       check panel.state.val == asIdle
       panel.load()
       check panel.state.val == asLoading
       # A reload while the first load is out: the first answer is void.
       panel.load()
-      check held.held.len == 2
+      check held.heldInitiatives.len == 2
       check panel.state.val == asLoading
       var moved = handPlans()
       moved[0].progress.summary.completedMilestones = 3
-      held.held[0](success(moved))
+      held.heldInitiatives[0](success(moved))
       check panel.state.val == asLoading
       check panel.revision.val == 0
       check panel.groups.len == 0
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       check panel.state.val == asReady and panel.error.val == ""
       check panel.revision.val == 1
       check panel.headline == AtLoad.aHeadline
@@ -1333,15 +1293,15 @@ suite "progress events through the data-source seam":
       panel.load()
       check panel.state.val == asLoading and panel.error.val == ""
       check panel.headline == AtLoad.aHeadline
-      held.held[2](failure[seq[Initiative]]("server down"))
+      held.heldInitiatives[2](failure[seq[Initiative]]("server down"))
       check panel.state.val == asError and panel.error.val == "server down"
       check panel.headline == AtLoad.aHeadline
       # The panel is disposed with a load out: its answer, when it comes,
       # moves nothing.
       panel.load()
-      check held.held.len == 4
+      check held.heldInitiatives.len == 4
       panel.dispose()
-      held.held[3](success(moved))
+      held.heldInitiatives[3](success(moved))
       check panel.revision.val == 1
       check panel.headline == AtLoad.aHeadline
       disposeRoot()
@@ -1353,24 +1313,24 @@ suite "progress events through the data-source seam":
         result.sessions.add FleetSession(id: id, planId: "plan-a",
           status: fsRunning, rawStatus: "running", createdAtMs: Now - 1000 + int64(i))
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let list = newInitiativesVM(held)
       check list.state.val == asIdle
       list.load()
       check list.state.val == asLoading
       # A reload while the first load is out: the first answers are void.
       list.load()
-      check held.held.len == 2 and held.heldFleet.len == 2
+      check held.heldInitiatives.len == 2 and held.heldFleet.len == 2
       check list.state.val == asLoading
       var moved = handPlans()
       moved[0].progress.summary.completedMilestones = 3
       held.heldFleet[0](success(listing("stale-1", "stale-2")))
-      held.held[0](success(moved))
+      held.heldInitiatives[0](success(moved))
       check list.state.val == asLoading
       check list.revision.val == 0
       check list.rows.len == 0
       held.heldFleet[1](success(listing("s1")))
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       check list.state.val == asReady and list.error.val == ""
       check list.revision.val == 2
       check list.rowOf("plan-a").progressText == AtLoad.aRow
@@ -1380,7 +1340,7 @@ suite "progress events through the data-source seam":
       list.load()
       check list.state.val == asLoading and list.error.val == ""
       check list.rowOf("plan-a").progressText == AtLoad.aRow
-      held.held[2](failure[seq[Initiative]]("server down"))
+      held.heldInitiatives[2](failure[seq[Initiative]]("server down"))
       check list.state.val == asError and list.error.val == "server down"
       check list.rowOf("plan-a").progressText == AtLoad.aRow
       # A failed listing leaves the sessions as they are; it has no state.
@@ -1391,11 +1351,11 @@ suite "progress events through the data-source seam":
       # come, move nothing.
       list.load()
       check list.state.val == asLoading and list.error.val == ""
-      check held.held.len == 4 and held.heldFleet.len == 4
+      check held.heldInitiatives.len == 4 and held.heldFleet.len == 4
       let before = list.revision.val
       list.dispose()
       held.heldFleet[3](success(listing("late-1", "late-2")))
-      held.held[3](success(moved))
+      held.heldInitiatives[3](success(moved))
       check list.revision.val == before
       check list.rowOf("plan-a").progressText == AtLoad.aRow
       check list.rowOf("plan-a").sessions.mapIt(it.id) == @["s1"]
@@ -1408,7 +1368,7 @@ suite "progress events through the data-source seam":
     var marks: seq[int64]
     var seen: seq[bool]
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let list = newInitiativesVM(held)
       list.load()
       clock.advance(40)
@@ -1417,7 +1377,7 @@ suite "progress events through the data-source seam":
       marks.add list.readiness.completeAt("initiative-sessions")   # 1
       seen.add list.readiness.has("initiatives")                   # 0
       clock.advance(80)
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       marks.add list.readiness.firstAt("initiatives")              # 2
       marks.add list.readiness.completeAt("initiatives")           # 3
       # A reload starts the marks again; the answer of a load it replaced
@@ -1426,13 +1386,13 @@ suite "progress events through the data-source seam":
       seen.add list.readiness.has("initiatives")                   # 1
       list.load()
       clock.advance(30)
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       held.heldFleet[1](success(FleetSnapshot(capturedAtMs: Now)))
       seen.add list.readiness.has("initiatives")                   # 2
       seen.add list.readiness.has("initiative-sessions")           # 3
       held.heldFleet[2](failure[FleetSnapshot]("listing down"))
       seen.add list.readiness.has("initiative-sessions")           # 4
-      held.held[2](success(handPlans()))
+      held.heldInitiatives[2](success(handPlans()))
       marks.add list.readiness.completeAt("initiatives")           # 4
       list.dispose()
       disposeRoot()
@@ -1490,7 +1450,7 @@ proc progressOf(bar: InitiativeTabStripVM; id: string): string =
 suite "the initiative tab bar's two loads":
   # The bar loads the initiatives and the listing together and reports
   # them as one: loading until both have settled, then failed if either
-  # did. Every case holds both loads (`HeldLoadsSource`) unless it says
+  # did. Every case holds both loads (`heldLoads`) unless it says
   # otherwise. No question can come back: both loads are asked by the
   # first `load` and asked again by `refresh` on each later one, which
   # replaces the load still out at the call (inside a batch too), so the
@@ -1499,22 +1459,22 @@ suite "the initiative tab bar's two loads":
 
   test "an answer after the bar was disposed moves nothing, with both loads out or one":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      check held.held.len == 1 and held.heldFleet.len == 1
+      check held.heldInitiatives.len == 1 and held.heldFleet.len == 1
       let before = bar.revision.val
       bar.dispose()
       held.heldFleet[0](success(barListing("late-1")))
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       check bar.revision.val == before
       check bar.tabs.len == 0
       check bar.activeTab.val == ""
       # The initiatives answered, the listing still out when the bar goes.
-      let held2 = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held2 = heldLoads()
       let bar2 = newInitiativeTabStripVM(held2)
       bar2.load()
-      held2.held[0](success(handPlans()))
+      held2.heldInitiatives[0](success(handPlans()))
       check bar2.state.val == asLoading
       check bar2.tabIds == @["plan-a", "plan-b"]
       let shown = bar2.revision.val
@@ -1527,12 +1487,12 @@ suite "the initiative tab bar's two loads":
 
   test "a tracked reader sees each answer as it comes, before the other's":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       let shown = createMemo(proc(): int = bar.tabs.len)
       bar.load()
       check shown.val == 0
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       check bar.state.val == asLoading
       check shown.val == 2
       held.heldFleet[0](success(barListing("loose-1")))
@@ -1544,16 +1504,16 @@ suite "the initiative tab bar's two loads":
 
   test "both loads failing report the listing's reason, in either order":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
       held.heldFleet[0](failure[FleetSnapshot]("listing down"))
       check bar.state.val == asLoading and bar.error.val == ""
-      held.held[0](failure[seq[Initiative]]("plans down"))
+      held.heldInitiatives[0](failure[seq[Initiative]]("plans down"))
       check bar.state.val == asError and bar.error.val == "listing down"
       bar.load()
       check bar.state.val == asLoading and bar.error.val == ""
-      held.held[1](failure[seq[Initiative]]("plans down"))
+      held.heldInitiatives[1](failure[seq[Initiative]]("plans down"))
       check bar.state.val == asLoading and bar.error.val == ""
       held.heldFleet[1](failure[FleetSnapshot]("listing down"))
       check bar.state.val == asError and bar.error.val == "listing down"
@@ -1564,10 +1524,10 @@ suite "the initiative tab bar's two loads":
   test "one load answered and the other failed: the bar waits for both, then fails, showing what answered":
     createRoot proc(disposeRoot: proc()) =
       # The initiatives answer, then the listing fails.
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       check bar.state.val == asLoading and bar.error.val == ""
       held.heldFleet[0](failure[FleetSnapshot]("listing down"))
       check bar.state.val == asError and bar.error.val == "listing down"
@@ -1575,21 +1535,21 @@ suite "the initiative tab bar's two loads":
       check bar.activeTab.val == ""
       bar.dispose()
       # The listing fails first, then the initiatives answer.
-      let held2 = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held2 = heldLoads()
       let bar2 = newInitiativeTabStripVM(held2)
       bar2.load()
       held2.heldFleet[0](failure[FleetSnapshot]("listing down"))
       check bar2.state.val == asLoading and bar2.error.val == ""
-      held2.held[0](success(handPlans()))
+      held2.heldInitiatives[0](success(handPlans()))
       check bar2.state.val == asError and bar2.error.val == "listing down"
       check bar2.tabIds == @["plan-a", "plan-b"]
       check bar2.activeTab.val == ""
       bar2.dispose()
       # The initiatives fail, the listing answers.
-      let held3 = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held3 = heldLoads()
       let bar3 = newInitiativeTabStripVM(held3)
       bar3.load()
-      held3.held[0](failure[seq[Initiative]]("plans down"))
+      held3.heldInitiatives[0](failure[seq[Initiative]]("plans down"))
       check bar3.state.val == asLoading and bar3.error.val == ""
       held3.heldFleet[0](success(barListing("loose-1")))
       check bar3.state.val == asError and bar3.error.val == "plans down"
@@ -1603,35 +1563,35 @@ suite "the initiative tab bar's two loads":
     moved[0].progress.summary.completedMilestones = 3
     createRoot proc(disposeRoot: proc()) =
       # The listing is held across the reload.
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       bar.load()
       check bar.state.val == asLoading
-      check held.held.len == 2 and held.heldFleet.len == 2
+      check held.heldInitiatives.len == 2 and held.heldFleet.len == 2
       let before = bar.revision.val
       held.heldFleet[0](success(barListing("stale-1")))
       check bar.state.val == asLoading
       check bar.revision.val == before
       check bar.tabIds == @["plan-a", "plan-b"]
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       held.heldFleet[1](success(barListing("s1")))
       check bar.state.val == asReady and bar.error.val == ""
       check bar.tabIds == @["plan-a", "plan-b", "s1"]
       check bar.activeTab.val == initiativeKey("plan-a")
       bar.dispose()
       # The initiatives are held across the reload.
-      let held2 = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held2 = heldLoads()
       let bar2 = newInitiativeTabStripVM(held2)
       bar2.load()
       held2.heldFleet[0](success(barListing("s1")))
       bar2.load()
-      held2.held[0](success(moved))
+      held2.heldInitiatives[0](success(moved))
       check bar2.state.val == asLoading
       check bar2.tabIds == @["s1"]
       held2.heldFleet[1](success(barListing("s1")))
-      held2.held[1](success(handPlans()))
+      held2.heldInitiatives[1](success(handPlans()))
       check bar2.state.val == asReady
       check bar2.progressOf("plan-a") == "1/4"
       bar2.dispose()
@@ -1639,11 +1599,11 @@ suite "the initiative tab bar's two loads":
 
   test "both answers inside one batch: the bar is ready after it, on its first tab":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
       batch proc() =
-        held.held[0](success(handPlans()))
+        held.heldInitiatives[0](success(handPlans()))
         held.heldFleet[0](success(barListing("loose-1")))
       check bar.state.val == asReady and bar.error.val == ""
       check bar.tabIds == @["plan-a", "plan-b", "loose-1"]
@@ -1653,7 +1613,7 @@ suite "the initiative tab bar's two loads":
       check bar.activeTab.val == ""
       batch proc() =
         held.heldFleet[1](success(barListing("loose-2")))
-        held.held[1](success(handPlans()))
+        held.heldInitiatives[1](success(handPlans()))
       check bar.state.val == asReady
       check bar.tabIds == @["plan-a", "plan-b", "loose-2"]
       check bar.activeTab.val == initiativeKey("plan-a")
@@ -1664,17 +1624,17 @@ suite "the initiative tab bar's two loads":
     var moved = handPlans()
     moved[0].progress.summary.completedMilestones = 3
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
       batch proc() =
         bar.load()
-        held.held[0](success(moved))
+        held.heldInitiatives[0](success(moved))
         held.heldFleet[0](success(barListing("stale-1")))
       check bar.state.val == asLoading
       check bar.tabs.len == 0
-      check held.held.len == 2 and held.heldFleet.len == 2
-      held.held[1](success(handPlans()))
+      check held.heldInitiatives.len == 2 and held.heldFleet.len == 2
+      held.heldInitiatives[1](success(handPlans()))
       held.heldFleet[1](success(barListing("s1")))
       check bar.state.val == asReady
       check bar.tabIds == @["plan-a", "plan-b", "s1"]
@@ -1704,22 +1664,22 @@ suite "the initiative tab bar's two loads":
     var moved = handPlans()
     moved[0].progress.summary.completedMilestones = 3
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       held.heldFleet[0](success(barListing("loose-1")))
       check bar.state.val == asReady
       bar.load()
       bar.load()
-      check held.held.len == 3 and held.heldFleet.len == 3
-      held.held[2](failure[seq[Initiative]]("plans down"))
+      check held.heldInitiatives.len == 3 and held.heldFleet.len == 3
+      held.heldInitiatives[2](failure[seq[Initiative]]("plans down"))
       held.heldFleet[2](success(barListing("loose-1", "loose-2")))
       check bar.state.val == asError and bar.error.val == "plans down"
       check bar.tabIds == @["plan-a", "plan-b", "loose-1", "loose-2"]
       check bar.activeTab.val == initiativeKey("plan-a")
       let before = bar.revision.val
-      held.held[1](success(moved))
+      held.heldInitiatives[1](success(moved))
       held.heldFleet[1](success(barListing("stale-1")))
       check bar.revision.val == before
       check bar.state.val == asError and bar.error.val == "plans down"
@@ -1735,12 +1695,12 @@ suite "the initiative tab bar's two loads":
     var marks: seq[int64]
     var seen: seq[bool]
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       seen.add bar.readiness.has("initiative-tabs")                  # 0
       bar.load()
       clock.advance(25)
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       marks.add bar.readiness.firstAt("initiative-tabs")             # 0
       marks.add bar.readiness.completeAt("initiative-tabs")          # 1
       seen.add bar.readiness.has("initiative-tab-sessions")          # 1
@@ -1754,27 +1714,27 @@ suite "the initiative tab bar's two loads":
       seen.add bar.readiness.has("initiative-tabs")                  # 2
       bar.load()
       clock.advance(10)
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       held.heldFleet[1](success(barListing("stale-1")))
       seen.add bar.readiness.has("initiative-tabs")                  # 3
       seen.add bar.readiness.has("initiative-tab-sessions")          # 4
       held.heldFleet[2](failure[FleetSnapshot]("listing down"))
       seen.add bar.readiness.has("initiative-tab-sessions")          # 5
       clock.advance(5)
-      held.held[2](success(handPlans()))
+      held.heldInitiatives[2](success(handPlans()))
       marks.add bar.readiness.completeAt("initiative-tabs")          # 4
       # Both answers inside one batch, on a restart: each is marked.
       bar.restart()
       clock.advance(7)
       batch proc() =
-        held.held[3](success(handPlans()))
+        held.heldInitiatives[3](success(handPlans()))
         held.heldFleet[3](success(barListing("loose-1")))
       marks.add bar.readiness.completeAt("initiative-tabs")          # 5
       marks.add bar.readiness.completeAt("initiative-tab-sessions")  # 6
       # Disposed with both loads out: their answers mark nothing.
       bar.load()
       bar.dispose()
-      held.held[4](success(handPlans()))
+      held.heldInitiatives[4](success(handPlans()))
       held.heldFleet[4](success(barListing("late-1")))
       seen.add bar.readiness.has("initiative-tabs")                  # 6
       seen.add bar.readiness.has("initiative-tab-sessions")          # 7
@@ -1784,17 +1744,17 @@ suite "the initiative tab bar's two loads":
 
 suite "the initiative tab bar's two loads, more orders":
   # Further orders of answers, failures, reloads and disposal; each
-  # holds both loads (`HeldLoadsSource`) unless it says otherwise.
+  # holds both loads (`heldLoads`) unless it says otherwise.
   test "the listing answers first, outside a batch: ready on the first initiative":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
       held.heldFleet[0](success(barListing("loose-1")))
       check bar.state.val == asLoading
       check bar.activeTab.val == ""
       check bar.tabIds == @["loose-1"]
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       check bar.state.val == asReady
       check bar.activeTab.val == initiativeKey("plan-a")
       bar.dispose()
@@ -1802,14 +1762,14 @@ suite "the initiative tab bar's two loads, more orders":
 
   test "both failed, then a reload whose loads answer one at a time":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](failure[seq[Initiative]]("plans down"))
+      held.heldInitiatives[0](failure[seq[Initiative]]("plans down"))
       held.heldFleet[0](failure[FleetSnapshot]("listing down"))
       check bar.state.val == asError
       bar.load()
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       check bar.state.val == asLoading and bar.error.val == ""
       check bar.tabIds == @["plan-a", "plan-b"]
       check bar.activeTab.val == ""
@@ -1822,7 +1782,7 @@ suite "the initiative tab bar's two loads, more orders":
       bar.load()
       held.heldFleet[2](failure[FleetSnapshot]("listing down"))
       check bar.state.val == asLoading
-      held.held[2](success(handPlans()))
+      held.heldInitiatives[2](success(handPlans()))
       check bar.state.val == asError and bar.error.val == "listing down"
       check bar.tabIds == @["plan-a", "plan-b", "s1"]
       check bar.activeTab.val == initiativeKey("plan-a")
@@ -1831,10 +1791,10 @@ suite "the initiative tab bar's two loads, more orders":
 
   test "disposed inside a batch between the two answers: the later one moves nothing":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       let before = bar.revision.val
       batch proc() =
         bar.dispose()
@@ -1846,13 +1806,13 @@ suite "the initiative tab bar's two loads, more orders":
 
   test "a load and a dispose inside one batch: no answer moves the bar":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       let before = bar.revision.val
       batch proc() =
         bar.load()
         bar.dispose()
-      for d in held.held: d(success(handPlans()))
+      for d in held.heldInitiatives: d(success(handPlans()))
       for d in held.heldFleet: d(success(barListing("late-1")))
       check bar.revision.val == before
       check bar.tabs.len == 0
@@ -1861,19 +1821,19 @@ suite "the initiative tab bar's two loads, more orders":
 
   test "two loads inside one batch: the later question is the one answered":
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       batch proc() =
         bar.load()
         bar.load()
       check bar.state.val == asLoading
-      check held.held.len == 2 and held.heldFleet.len == 2
+      check held.heldInitiatives.len == 2 and held.heldFleet.len == 2
       let before = bar.revision.val
-      held.held[0](success(handPlans()))
+      held.heldInitiatives[0](success(handPlans()))
       held.heldFleet[0](success(barListing("stale-1")))
       check bar.revision.val == before
       check bar.tabs.len == 0
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       held.heldFleet[1](success(barListing("s1")))
       check bar.state.val == asReady
       check bar.tabIds == @["plan-a", "plan-b", "s1"]
@@ -1886,10 +1846,10 @@ suite "the initiative tab bar's two loads, more orders":
     clock.install()
     defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let held = HeldLoadsSource(label: "held", initiatives: handPlans())
+      let held = heldLoads()
       let bar = newInitiativeTabStripVM(held)
       bar.load()
-      held.held[0](failure[seq[Initiative]]("plans down"))
+      held.heldInitiatives[0](failure[seq[Initiative]]("plans down"))
       held.heldFleet[0](success(barListing("s1")))
       check not bar.readiness.has("initiative-tabs")
       check bar.readiness.has("initiative-tab-sessions")
@@ -1897,7 +1857,7 @@ suite "the initiative tab bar's two loads, more orders":
       bar.load()
       check not bar.readiness.has("initiative-tab-sessions")
       clock.advance(4)
-      held.held[1](success(handPlans()))
+      held.heldInitiatives[1](success(handPlans()))
       check bar.readiness.completeAt("initiative-tabs") == 4
       check not bar.readiness.has("initiative-tab-sessions")
       bar.dispose()

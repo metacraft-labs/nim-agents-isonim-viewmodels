@@ -13,13 +13,14 @@
 ## released where a test needs a provider still searching) and
 ## `ScriptedCommandSource` (a discovery answer in Agent Harbor's documented
 ## shape, rows by command and text) -- what the prototype's stories use,
-## because no live provider or Agent Harbor search is wired -- and one more,
-## `HeldDiscoverySource`: that source with its discovery answers held until
-## the test releases or fails them, the only way to have a discovery still
-## out when it is asked again or the sheet is disposed (the scripted source
-## answers its discovery at once). Every expectation is written out by hand.
-## The data is invented (an upload client's retry work). The readiness
-## marks run on `FakeAsyncContext`; nothing reads wall time.
+## because no live provider or Agent Harbor search is wired -- and the
+## package's stand-in command source (`agent_harbor/stand_in_sources.nim`,
+## `StandInCommandSource`): that source with its discovery answers held
+## until the test answers or fails them, the only way to have a discovery
+## still out when it is asked again or the sheet is disposed (the scripted
+## source answers its discovery at once). Every expectation is written out
+## by hand. The data is invented (an upload client's retry work). The
+## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
 import std/[strutils, unittest]
 import isonim/core/[owner, batch, computation]
@@ -95,26 +96,11 @@ proc fixture(unreachable = ""): ref Fixture =
   result.vm.onOpen = proc(row: ResultRow; target: OpenTarget) =
     f.opened.add (row.id, target)
 
-type
-  HeldDiscoverySource = ref object of ScriptedCommandSource
-    discoveries: seq[(string, DiscoveryCallback)]
-
-method discover(s: HeldDiscoverySource; surface: string; done: DiscoveryCallback) =
-  s.discoveries.add((surface, done))
-
-proc answerDiscovery(s: HeldDiscoverySource; at: int) =
-  ## Answers the discovery at `at` with the commands the source lists now.
-  let (surface, done) = s.discoveries[at]
-  procCall discover(ScriptedCommandSource(s), surface, done)
-
-proc failDiscovery(s: HeldDiscoverySource; at: int; reason: string) =
-  s.discoveries[at][1](failure[seq[InputCommand]](reason))
-
-proc heldFixture(): (ResultCommandsVM, HeldDiscoverySource) =
+proc heldFixture(): (ResultCommandsVM, StandInCommandSource) =
   let d = parseDiscovery(Discovery, [("runbook-index", "Runbook index")])
   doAssert d.ok
-  let harbor = HeldDiscoverySource(label: "held Agent Harbor commands",
-                                   commands: d.commands, rowsFor: commandRows)
+  let harbor = newStandInCommandSource(d.commands, commandRows,
+                                       "held Agent Harbor commands", holdsDiscovery = true)
   (newResultCommandsVM([SearchProvider(newScriptedSearchProvider("files", "Files", fileRows))],
                        harbor), harbor)
 
@@ -454,7 +440,7 @@ suite "the discovery with answers still out":
       let (vm, harbor) = heldFixture()
       vm.setInput("/ah")
       vm.refreshCommands()
-      check harbor.discoveries.len == 2
+      check harbor.heldDiscoveries.len == 2
       let before = vm.revision.val
       harbor.answerDiscovery(0)          # the first discovery's late answer
       check vm.discoveryState == dsLoading
@@ -462,7 +448,7 @@ suite "the discovery with answers still out":
       batch proc() =
         vm.refreshCommands()
         harbor.answerDiscovery(1)        # replaced in this batch
-      check harbor.discoveries.len == 3
+      check harbor.heldDiscoveries.len == 3
       check vm.discoveryState == dsLoading
       check vm.revision.val == before
       harbor.disableExtension("runbook-index")
@@ -596,7 +582,7 @@ suite "the commands listed, over every order of answers, failures and refreshes"
       let (vm, harbor) = heldFixture()
       vm.dispose()
       vm.refreshCommands()
-      check harbor.discoveries.len == 1
+      check harbor.heldDiscoveries.len == 1
       disposeRoot()
 
   type Seen = tuple[commands: int, state: DiscoveryState, typed: QueryKind]
@@ -615,13 +601,13 @@ suite "the commands listed, over every order of answers, failures and refreshes"
       let (vm, harbor) = heldFixture()
       proc step(c: char) =
         case c
-        of 'a': harbor.answerDiscovery(harbor.discoveries.high)
-        of 'f': harbor.failDiscovery(harbor.discoveries.high, "connection refused")
-        of 'o': harbor.answerDiscovery(harbor.discoveries.high - 1)
-        of 'p': harbor.failDiscovery(harbor.discoveries.high - 1, "connection reset")
+        of 'a': harbor.answerDiscovery(harbor.heldDiscoveries.high)
+        of 'f': harbor.failDiscovery(harbor.heldDiscoveries.high, "connection refused")
+        of 'o': harbor.answerDiscovery(harbor.heldDiscoveries.high - 1)
+        of 'p': harbor.failDiscovery(harbor.heldDiscoveries.high - 1, "connection reset")
         of 'r': vm.refreshCommands()
         of 'x': harbor.disableExtension("runbook-index")
-        of 'm': harbor.discoveries[^1][1](missingResult[seq[InputCommand]]("no such surface"))
+        of 'm': harbor.heldDiscoveries[^1](missingResult[seq[InputCommand]]("no such surface"))
         of 'd': vm.dispose()
         else: doAssert false, "unknown step " & c
       var i = 0
