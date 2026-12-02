@@ -29,6 +29,7 @@ build-native:
     nim c {{paths}} tests/test_inbox_item_vm.nim
     nim c {{paths}} tests/test_omnibox_composer_vm.nim
     nim c {{paths}} tests/test_result_commands_vm.nim
+    nim c {{paths}} tests/test_stand_in_sources.nim
     nim c {{paths}} tests/test_suggested_actions_vm.nim
     nim c {{paths}} tests/test_test_runs_vm.nim
     nim c {{paths}} tests/test_trace_opener_vm.nim
@@ -56,6 +57,7 @@ build-js:
     nim js {{paths}} tests/test_inbox_item_vm.nim
     nim js {{paths}} tests/test_omnibox_composer_vm.nim
     nim js {{paths}} tests/test_result_commands_vm.nim
+    nim js {{paths}} tests/test_stand_in_sources.nim
     nim js {{paths}} tests/test_suggested_actions_vm.nim
     nim js {{paths}} tests/test_test_runs_vm.nim
     nim js {{paths}} tests/test_trace_opener_vm.nim
@@ -90,6 +92,7 @@ test-native:
     nim c -r {{paths}} tests/test_inbox_item_vm.nim
     nim c -r {{paths}} tests/test_omnibox_composer_vm.nim
     nim c -r {{paths}} tests/test_result_commands_vm.nim
+    nim c -r {{paths}} tests/test_stand_in_sources.nim
     nim c -r {{paths}} tests/test_suggested_actions_vm.nim
     nim c -r {{paths}} tests/test_test_runs_vm.nim
     nim c -r {{paths}} tests/test_trace_opener_vm.nim
@@ -117,6 +120,7 @@ test-js:
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_inbox_item_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_omnibox_composer_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_result_commands_vm.nim
+    bash tools/nim-js-test-gate.sh {{paths}} tests/test_stand_in_sources.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_suggested_actions_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_test_runs_vm.nim
     bash tools/nim-js-test-gate.sh {{paths}} tests/test_trace_opener_vm.nim
@@ -152,6 +156,7 @@ lint-nim:
     nim check {{paths}} tests/test_inbox_item_vm.nim
     nim check {{paths}} tests/test_omnibox_composer_vm.nim
     nim check {{paths}} tests/test_result_commands_vm.nim
+    nim check {{paths}} tests/test_stand_in_sources.nim
     nim check {{paths}} tests/test_suggested_actions_vm.nim
     nim check {{paths}} tests/test_test_runs_vm.nim
     nim check {{paths}} tests/test_trace_opener_vm.nim

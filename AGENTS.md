@@ -138,6 +138,16 @@ Structure:
   coherent:
   `tests/test_synthetic_layout_project.nim` checks that its parts agree, and
   never mix it with the relay project of the other synthetic sets.
+- `src/nim_agents_isonim_viewmodels/agent_harbor/stand_in_sources.nim`: the
+  stand-in sources a story or a test tunes with parameters instead of
+  writing a source of its own: `StandInDataSource` (a snapshot source that
+  can hold the listing's and the plans' loads until answered, fail them,
+  have no progress stream, keep its raw progress callbacks, and send queued
+  progress events right after it answers the plans) and
+  `StandInCommandSource` (the scripted command source with its discovery
+  held). A held call answered again delivers again (a duplicate delivery
+  a viewmodel has to tolerate). Tests:
+  `tests/test_stand_in_sources.nim`.
 - **Writes.** An operator's action leaves a viewmodel only through
   `AgentHarborDataSource.submitAction`. The prototypes answer it with
   `scripted_actions.nim` `ScriptedActionSource` (and the playback source's
