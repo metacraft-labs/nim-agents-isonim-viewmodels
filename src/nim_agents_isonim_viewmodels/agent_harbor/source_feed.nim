@@ -1,6 +1,7 @@
 ## `SourceFeed[T]`: a viewmodel's subscription to one kind of its source's
 ## events (`AgentHarborDataSource.subscribeProgress`, `subscribeFleetFrames`,
-## `subscribeResumes`, `subscribeRecordings`, `subscribeResets`), so that a
+## `subscribeResumes`, `subscribeRecordings`, `subscribeResets`,
+## `subscribeSessionConnection`), so that a
 ## source, not the host, moves the viewmodel.
 ##
 ## A viewmodel owns one feed per kind it follows. `open` subscribes
@@ -116,6 +117,15 @@ proc openSessionResets*(feed: SourceFeed[StreamReset]; source: AgentHarborDataSo
   feed.open(proc(cb: FeedCallback[StreamReset]): Subscription[StreamReset] =
     source.subscribeSessionResets(sessionId, cb), apply)
 
+proc openSessionConnection*(feed: SourceFeed[SessionConnection];
+                            source: AgentHarborDataSource; sessionId: string;
+                            apply: proc(state: SessionConnection): bool) =
+  ## Follows the changes of `source`'s connection state for session
+  ## `sessionId` alone.
+  if source.isNil: return
+  feed.open(proc(cb: FeedCallback[SessionConnection]): Subscription[SessionConnection] =
+    source.subscribeSessionConnection(sessionId, cb), apply)
+
 proc openProgress*(feed: SourceFeed[ProgressEvent]; source: AgentHarborDataSource;
                    apply: proc(event: ProgressEvent): bool) =
   ## Follows `source`'s initiative progress events.
@@ -152,6 +162,8 @@ type
     resets*: SourceFeed[StreamReset]
     sessionResets*: SourceFeed[StreamReset]
       ## One session's resets (`subscribeSessionResets`).
+    sessionConnection*: SourceFeed[SessionConnection]
+      ## One session's connection state (`subscribeSessionConnection`).
     inbox*: SourceFeed[InboxEvent]
     notices*: SourceFeed[InboxNotice]
 
@@ -162,6 +174,7 @@ proc newSourceFeeds*(): SourceFeeds =
               progress: newSourceFeed[ProgressEvent](),
               resets: newSourceFeed[StreamReset](),
               sessionResets: newSourceFeed[StreamReset](),
+              sessionConnection: newSourceFeed[SessionConnection](),
               inbox: newSourceFeed[InboxEvent](),
               notices: newSourceFeed[InboxNotice]())
 
@@ -174,6 +187,7 @@ proc close*(feeds: SourceFeeds) =
   feeds.progress.close()
   feeds.resets.close()
   feeds.sessionResets.close()
+  feeds.sessionConnection.close()
   feeds.inbox.close()
   feeds.notices.close()
 
@@ -182,4 +196,5 @@ proc lateEvents*(feeds: SourceFeeds): int =
   feeds.frames.lateEvents + feeds.resumes.lateEvents +
     feeds.recordings.lateEvents + feeds.progress.lateEvents +
     feeds.resets.lateEvents + feeds.sessionResets.lateEvents +
+    feeds.sessionConnection.lateEvents +
     feeds.inbox.lateEvents + feeds.notices.lateEvents

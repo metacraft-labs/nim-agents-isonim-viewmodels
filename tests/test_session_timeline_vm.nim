@@ -3,7 +3,8 @@
 ## that cannot be loaded), the lines it publishes and their roles, drill-down
 ## to level 3, the reader's state across new events and restarts, the count
 ## of unseen items, the anchor a host keeps still, the filter, and the
-## invented timelines its static stories show (`synthetic_timelines.nim`).
+## invented timelines its static stories show (`synthetic_timelines.nim`),
+## and the connection badge each source reports for the session.
 ##
 ## The sources are the seam's own -- `TimelineDataSource` (given events,
 ## and frames the test sends through it), `PendingDataSource`,
@@ -1017,3 +1018,122 @@ suite "a reload and the answers still out":
       check vm.readiness.has("activity-test-runs")
       vm.dispose()
       disposeRoot()
+
+# ---------------------------------------------------------------------------
+# The connection badge
+# ---------------------------------------------------------------------------
+
+suite "the connection badge, from the source":
+  # Each case collects what the viewmodel showed and asserts after its
+  # reactive root is disposed.
+
+  test "a source with no connection draws no badge (a playback)":
+    var shown: seq[(SessionConnection, string)]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newPlaybackDataSource(sessionRunScenario(), newTestClock(0))
+      let vm = newSessionTimelineVM(source, JitterSessionId)
+      shown.add (vm.connectionState.val, vm.connection.val)
+      vm.load()
+      shown.add (vm.connectionState.val, vm.connection.val)
+      vm.dispose()
+      disposeRoot()
+    check shown == @[(scNone, ""), (scNone, "")]
+
+  test "a source that never answers is Connecting, one that fails is Connection error, before any load":
+    var pending, failing: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let p = newSessionTimelineVM(newPendingDataSource(), Session)
+      let f = newSessionTimelineVM(newFailingDataSource("refused"), Session)
+      pending.add p.connection.val
+      failing.add f.connection.val
+      p.load()
+      f.load()
+      pending.add p.connection.val
+      failing.add f.connection.val
+      p.dispose()
+      f.dispose()
+      disposeRoot()
+    check pending == @["Connecting", "Connecting"]
+    check failing == @["Connection error", "Connection error"]
+
+  test "the badge follows each state the source reports for its session, and only its own":
+    var seen: seq[string]
+    var states: seq[SessionConnection]
+    var deliveries: seq[seq[ProgressDelivery]]
+    createRoot proc(disposeRoot: proc()) =
+      let source = sourceWith(basics())
+      discard source.setSessionConnection(Session, scConnecting)
+      let vm = newSessionTimelineVM(source, Session)
+      # Tracked: an effect sees every change of the badge.
+      createEffect proc() =
+        seen.add vm.connection.val
+      vm.load()
+      for state in [scConnected, scReconnecting, scConnected, scDisconnected,
+                    scError, scNone]:
+        deliveries.add source.setSessionConnection(Session, state)
+        states.add vm.connectionState.val
+      # Another session's state, and the same state again, move nothing.
+      deliveries.add source.setSessionConnection(Other, scConnected)
+      deliveries.add source.setSessionConnection(Session, scNone)
+      vm.dispose()
+      disposeRoot()
+    check seen == @["Connecting", "Connected", "Reconnecting", "Connected",
+                    "Disconnected", "Connection error", ""]
+    check states == @[scConnected, scReconnecting, scConnected, scDisconnected,
+                      scError, scNone]
+    check deliveries == @[@[pdApplied], @[pdApplied], @[pdApplied], @[pdApplied],
+                          @[pdApplied], @[pdApplied], @[], @[]]
+
+  test "a timeline disposed hears nothing more of its source":
+    var before, after: seq[ProgressDelivery]
+    var subscribed: bool
+    var recorded: SessionConnection
+    createRoot proc(disposeRoot: proc()) =
+      let source = sourceWith(basics())
+      let vm = newSessionTimelineVM(source, Session)
+      before = source.setSessionConnection(Session, scConnected)
+      vm.dispose()
+      subscribed = vm.feeds.sessionConnection.subscribed
+      after = source.setSessionConnection(Session, scReconnecting)
+      recorded = source.sessionConnection(Session)
+      disposeRoot()
+    check before == @[pdApplied]
+    check not subscribed
+    # Nobody left to tell; the source still records the state.
+    check after.len == 0
+    check recorded == scReconnecting
+
+  test "the deprecated host override is shown over the source's state, and released by an empty text":
+    # Writing the badge is deprecated (the compiler warns here): it is kept
+    # so a host that still writes it compiles and draws what it wrote.
+    var shown: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let source = sourceWith(basics())
+      discard source.setSessionConnection(Session, scConnected)
+      let vm = newSessionTimelineVM(source, Session)
+      vm.connection.val = "Reconnecting"
+      shown.add vm.connection.val
+      discard source.setSessionConnection(Session, scDisconnected)
+      shown.add vm.connection.val
+      vm.connection.val = ""
+      shown.add vm.connection.val
+      vm.dispose()
+      disposeRoot()
+    check shown == @["Reconnecting", "Reconnecting", "Disconnected"]
+
+  test "the invented timelines report the badge each static story shows":
+    var shown: seq[(string, string)]
+    for name in SyntheticTimelineNames:
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSyntheticTimelineVM(name)
+        shown.add (name, vm.connection.val)
+        vm.dispose()
+        disposeRoot()
+    for (name, badge) in shown:
+      checkpoint name
+      case name
+      of "loading": check badge == "Connecting"
+      of "error": check badge == "Connection error"
+      of "reading-back": check badge == "Reconnecting"
+      of "failed": check badge == "Disconnected"
+      else: check badge == "Connected"

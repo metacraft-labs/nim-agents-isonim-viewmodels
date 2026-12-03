@@ -82,6 +82,15 @@
 ## `activity`; a session the source does not hold marks nothing), and when
 ## the link spans and the test runs are (`activity-links`,
 ## `activity-test-runs`).
+##
+## **The connection badge** is the source's: the viewmodel reads the
+## source's connection state for its session when it is built
+## (`sessionConnection`) and follows its changes
+## (`subscribeSessionConnection`, `feeds.sessionConnection`), before and
+## apart from `load`, until it is disposed. `connectionState` is the state
+## and `connection.val` the badge's text (`badgeText`): none for a source
+## with no connection, otherwise one of the five words the panel head
+## shows. A host does not set it.
 
 import std/[json, sets, strutils]
 import isonim/core/[signals, computation, owner]
@@ -152,6 +161,13 @@ type
     count*: int              ## a group's items of its kind
     failed*, running*: int   ## a group's failed and running items
 
+  ConnectionBadge* = object
+    ## The text of the panel head's connection badge: `val` reads it
+    ## (tracked). It is the source's state for the session (`badgeText`),
+    ## unless a host wrote one through the deprecated `val=`.
+    shown: Memo[string]
+    hostText: Signal[string]
+
   SessionTimelineVM* = ref object of ViewModel
     source: AgentHarborDataSource
     sessionId*: string
@@ -193,9 +209,12 @@ type
     readingAt*: Signal[string]
       ## The line at the top of the reader's view, set by the host.
     filter*: Signal[string]
-    connection*: Signal[string]
-      ## The connection state a header badge shows ("" for none); a host
-      ## sets it, since this viewmodel's source reports no connection.
+    connectionNow: Signal[SessionConnection]
+      ## The source's state for the session, as last read or delivered.
+    connectionState*: Memo[SessionConnection]
+      ## The source's connection state for the session.
+    connection*: ConnectionBadge
+      ## The badge the panel head shows: `connection.val`, "" for none.
     serverOrigin*: string
       ## The session's server (`https://host[:port]`), whose https trace
       ## links are traces; "" when unknown.
@@ -206,6 +225,28 @@ type
     testRuns: seq[domain_test_runs.TestRunState]
     runFeeds: seq[SourceFeed[TestRunUpdate]]
       ## One per run still active, opened when the runs answer.
+
+proc badgeText*(state: SessionConnection): string =
+  ## The connection badge's text for `state`: "" (no badge) for a source
+  ## with no connection, else the word the panel head shows.
+  case state
+  of scNone: ""
+  of scConnecting: "Connecting"
+  of scConnected: "Connected"
+  of scReconnecting: "Reconnecting"
+  of scDisconnected: "Disconnected"
+  of scError: "Connection error"
+
+proc val*(badge: ConnectionBadge): string =
+  ## Tracked: the badge's text.
+  badge.shown.val
+
+proc `val=`*(badge: ConnectionBadge; text: string) {.deprecated:
+    "the badge is the source's session connection state; report it from the source".} =
+  ## Kept so a host that wrote the badge still compiles: a non-empty `text`
+  ## is shown instead of the source's state, and "" returns the badge to the
+  ## source's.
+  badge.hostText.val = text
 
 proc bump(vm: SessionTimelineVM)
 proc foldHistory(vm: SessionTimelineVM; history: SessionEventHistory)
@@ -236,8 +277,25 @@ proc newSessionTimelineVM*(source: AgentHarborDataSource; sessionId: string;
                       readiness: newReadinessMarks("agent-harbor:"),
                       focus: createSignal(""), follow: createSignal(true),
                       readingAt: createSignal(""), filter: createSignal(""),
-                      connection: createSignal(""))
+                      connectionNow: createSignal(
+                        if source.isNil: scNone
+                        else: source.sessionConnection(sessionId)))
     let target = created
+    let connectionNow = created.connectionNow
+    created.connectionState = createMemo(proc(): SessionConnection =
+      connectionNow.val)
+    let connectionState = created.connectionState
+    let hostText = createSignal("")
+    created.connection = ConnectionBadge(hostText: hostText,
+      shown: createMemo(proc(): string =
+        let written = hostText.val
+        if written.len > 0: written else: badgeText(connectionState.val)))
+    # Read first, then follow: the source delivers changes only.
+    feeds.sessionConnection.openSessionConnection(source, sessionId,
+      proc(state: SessionConnection): bool =
+        # A source delivers changes only; an equal write notifies nobody.
+        connectionNow.val = state
+        true)
     created.history = createSourceLookup[string, SessionEventHistory](
       proc(): Option[string] =
         if target.loaded.val: some(target.sessionId) else: none(string),

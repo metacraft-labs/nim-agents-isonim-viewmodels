@@ -278,3 +278,28 @@ suite "the stand-in command source":
     source.discover("omnibox", proc(a: DataResult[seq[InputCommand]]) = got.add a)
     source.heldDiscoveries[^1](missingResult[seq[InputCommand]]("no such surface"))
     check got.len == 6 and got[5].missing and got[5].error == "no such surface"
+
+suite "the stand-in's session connection":
+  test "a story sets a session's state; it is the query's answer, and a change is delivered once":
+    let source = newStandInDataSource(standInSourceParams())
+    var seen: seq[SessionConnection]
+    let before = source.sessionConnection("s1")
+    let subscription = source.subscribeSessionConnection("s1", proc(
+        answer: DataResult[SessionConnection]): ProgressDelivery =
+      if answer.ok: seen.add answer.value
+      pdApplied)
+    let first = source.setSessionConnection("s1", scConnecting)
+    let again = source.setSessionConnection("s1", scConnecting)
+    let other = source.setSessionConnection("s2", scError)
+    let second = source.setSessionConnection("s1", scConnected)
+    subscription.cancel()
+    let cancelled = source.setSessionConnection("s1", scReconnecting)
+    check before == scNone
+    check first == @[pdApplied]
+    check again.len == 0
+    check other.len == 0
+    check second == @[pdApplied]
+    check cancelled.len == 0
+    check seen == @[scConnecting, scConnected]
+    check source.sessionConnection("s1") == scReconnecting
+    check source.sessionConnection("s2") == scError

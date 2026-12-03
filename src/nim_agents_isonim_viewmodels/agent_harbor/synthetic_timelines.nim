@@ -30,6 +30,13 @@
 ## events, or the pending and failing sources for loading and error), and
 ## `newSyntheticTimelineVM` builds the viewmodel a story shows, loaded, with
 ## the reader's state the fixture names already set.
+##
+## Each source also reports the session's connection state the story's
+## panel head shows (`syntheticConnectionOf`): connecting while the first
+## answer is awaited (`loading`, the pending source), an error when the read
+## failed (`error`, the failing source), reconnecting while the reader
+## catches up on a session that kept running (`reading-back`), disconnected
+## for a session that failed (`failed`), and connected otherwise.
 
 import std/[json, strutils]
 import ./data_source
@@ -273,18 +280,36 @@ proc syntheticTimeline*(name: string): SyntheticTimeline =
   of "empty", "loading", "error", "unresolvable": discard
   else: raise newException(ValueError, "no invented timeline named " & name)
 
+proc syntheticConnectionOf*(name: string): SessionConnection =
+  ## The connection state the static story of invented timeline `name`
+  ## shows (see the module comment).
+  case name
+  of "loading": scConnecting
+  of "error": scError
+  of "reading-back": scReconnecting
+  of "failed": scDisconnected
+  else: scConnected
+
 proc syntheticTimelineSource*(timeline: SyntheticTimeline): AgentHarborDataSource =
   ## A source that serves `timeline`: pending for `loading`, failing for
   ## `error`, one that does not hold the session for `unresolvable`, and its
-  ## events otherwise.
+  ## events otherwise; each reports the session's connection state
+  ## `syntheticConnectionOf` names (the pending and failing sources by what
+  ## they are).
   case timeline.name
   of "loading": newPendingDataSource()
   of "error": newFailingDataSource(TimelineErrorText)
-  of "unresolvable":
-    newSnapshotDataSource(FleetSnapshot(), label = "invented session list")
   else:
-    newTimelineDataSource(@[(timeline.sessionId, timeline.events)],
-                          label = "invented timeline: " & timeline.name)
+    let source =
+      if timeline.name == "unresolvable":
+        newSnapshotDataSource(FleetSnapshot(), label = "invented session list")
+      else:
+        SnapshotDataSource(newTimelineDataSource(
+          @[(timeline.sessionId, timeline.events)],
+          label = "invented timeline: " & timeline.name))
+    discard source.setSessionConnection(timeline.sessionId,
+                                        syntheticConnectionOf(timeline.name))
+    source
 
 proc firstLine(vm: SessionTimelineVM; kind: TimelineLineKind;
                itemKind = ""): TimelineLine =

@@ -671,3 +671,42 @@ suite "SessionTimelineVM over LiveDataSource: a final session's last events (fak
     check drawn
     check lines.filterIt("between: still failing" in it).len == 1
     check streamsOpened() == 0
+
+suite "SessionTimelineVM over LiveDataSource: the connection badge (fake server)":
+  test "the badge follows the session's follow: read once in a final state, then live again":
+    # The fake server, for the reason the header gives: only a session in a
+    # final state that leaves it shows every state of a follow.
+    let base = int64(epochTime() * 1000) - 60_000
+    proc stamped(i: int; event: JsonNode): JsonNode =
+      result = event.copy
+      result["timestamp"] = %(base + i * 1000)
+    let fake = startFakeSession("completed", @[
+      stamped(1, statusEvent("running")),
+      stamped(2, statusEvent("completed"))])
+    defer: fake.stop()
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000)
+    defer: source.close()
+    var badges: seq[string]
+    var readOnce, connectedAgain = false
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newSessionTimelineVM(source, SessionId)
+      createEffect proc() =
+        badges.add vm.connection.val
+      vm.load()
+      readOnce = source.pumpUntil(proc(): bool =
+        vm.state.val == asReady and vm.connectionState.val == scDisconnected)
+      setStatus("running")
+      connectedAgain = source.pumpUntil(proc(): bool =
+        vm.connectionState.val == scConnected)
+      vm.dispose()
+      disposeRoot()
+    source.close()
+    check readOnce
+    check connectedAgain
+    # Not followed, asked, read once; then followed again until its stream
+    # delivered.
+    check badges.len >= 5
+    check badges[0 .. 3] == @["Disconnected", "Connecting", "Disconnected",
+                              "Reconnecting"]
+    check badges[^1] == "Connected"
+    check source.sessionConnection(SessionId) == scDisconnected

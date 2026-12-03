@@ -50,6 +50,9 @@
 ##   (`subscribeSessionResets`); `hmSessionDone` marks a session read once
 ##   in a final state, and a lifecycle frame that says it left that state
 ##   asks the host to follow it live again, from the events held.
+## - `sessionConnection` and `subscribeSessionConnection` report each
+##   followed session's connection state from the follow's messages, as the
+##   native source does (`session_follows.nim`).
 ##
 ## Without them a session's events are the base source's.
 ##
@@ -487,6 +490,29 @@ method subscribeSessionResets*(source: HostFedDataSource; sessionId: string;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
   ## Told when session `sessionId` is read again from its start.
   source.follows.subscribeResets(sessionId, callback)
+
+method sessionConnection*(source: HostFedDataSource;
+                          sessionId: string): SessionConnection =
+  ## The state of the host's connection for session `sessionId`'s events,
+  ## from the follow's messages (`hmConnecting`, `hmConnected`,
+  ## `hmDisconnected`, its count, `hmSessionDone`) and `unfollowSession`;
+  ## `scDisconnected` once closed. With no host requests for sessions, the
+  ## base source's (`scNone`).
+  if source.sessions.follow.isNil:
+    return procCall sessionConnection(AgentHarborDataSource(source), sessionId)
+  source.follows.connection(sessionId)
+
+method subscribeSessionConnection*(source: HostFedDataSource; sessionId: string;
+    callback: FeedCallback[SessionConnection]): Subscription[SessionConnection] =
+  ## Told each time the state of the host's connection for session
+  ## `sessionId` changes, from `deliver`, `loadSessionEvents` and
+  ## `unfollowSession`; `close` tells each subscriber whose session was in
+  ## another state that it is disconnected, and nothing after. With no host
+  ## requests for sessions, the base source's (never sends).
+  if source.sessions.follow.isNil or source.closed:
+    return procCall subscribeSessionConnection(AgentHarborDataSource(source),
+                                               sessionId, callback)
+  source.follows.subscribeConnection(sessionId, callback)
 
 # ---------------------------------------------------------------------------
 # The operator's actions

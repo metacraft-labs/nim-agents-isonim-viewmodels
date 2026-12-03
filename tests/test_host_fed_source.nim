@@ -1021,3 +1021,176 @@ suite "an action's request and answer, as IPC carries them":
         "not json"]:
       expect ValueError:
         discard decodeActionRequest(text)
+
+# ---------------------------------------------------------------------------
+# A followed session's connection (the timeline's badge)
+# ---------------------------------------------------------------------------
+
+proc sessionMessage(kind: HostMessageKind; id: string; follow: int;
+                    text = ""): HostMessage =
+  HostMessage(kind: kind, stream: hsSession, session: id, follow: follow,
+              text: text)
+
+type ConnectionLog = ref object
+  states: seq[SessionConnection]
+
+proc listen(source: HostFedDataSource; id: string;
+            log: ConnectionLog): Subscription[SessionConnection] =
+  source.subscribeSessionConnection(id, proc(
+      answer: DataResult[SessionConnection]): ProgressDelivery =
+    if answer.ok: log.states.add answer.value
+    pdApplied)
+
+suite "a followed session's connection, fed by its host":
+  test "each change of a session's follow reaches that session's subscribers, in order, once":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    let logA, logB = ConnectionLog()
+    var now: seq[SessionConnection]
+    now.add source.sessionConnection(sessionA)                    # not followed
+    let a = source.listen(sessionA, logA)
+    let b = source.listen(sessionB, logB)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    now.add source.sessionConnection(sessionA)                    # asked
+    let follow = asked.follows[0].follow
+    for message in [sessionMessage(hmConnecting, sessionA, follow),
+                    count(sessionA, follow, 1),
+                    sessionMessage(hmConnected, sessionA, follow),
+                    sessionFrame(sessionA, follow, 1)]:
+      discard source.deliver(viaIpc(message))
+    now.add source.sessionConnection(sessionA)                    # delivering
+    for message in [sessionMessage(hmDisconnected, sessionA, follow,
+                                   "the session's stream ended"),
+                    sessionMessage(hmConnecting, sessionA, follow)]:
+      discard source.deliver(viaIpc(message))
+    now.add source.sessionConnection(sessionA)                    # between
+    discard source.deliver(viaIpc(sessionMessage(hmConnected, sessionA, follow)))
+    source.unfollowSession(sessionA)
+    now.add source.sessionConnection(sessionA)                    # unfollowed
+    a.cancel()
+    b.cancel()
+    check now == @[scDisconnected, scConnecting, scConnected, scReconnecting,
+                   scDisconnected]
+    check logA.states == @[scConnecting, scConnected, scReconnecting,
+                           scConnected, scDisconnected]
+    check logB.states.len == 0
+
+  test "a later connection that has not delivered yet is reconnecting":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    let log = ConnectionLog()
+    let subscription = source.listen(sessionA, log)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    let follow = asked.follows[0].follow
+    # The first connection fails before it delivers; the second opens.
+    for message in [sessionMessage(hmConnecting, sessionA, follow),
+                    sessionMessage(hmConnecting, sessionA, follow)]:
+      discard source.deliver(message)
+    subscription.cancel()
+    check log.states == @[scConnecting, scReconnecting]
+    check source.sessionConnection(sessionA) == scReconnecting
+
+  test "a session read once in a final state is disconnected, and reconnecting when it leaves it":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    let log = ConnectionLog()
+    let subscription = source.listen(sessionA, log)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    let follow = asked.follows[0].follow
+    for message in [count(sessionA, follow, 1), sessionFrame(sessionA, follow, 1),
+                    sessionMessage(hmSessionDone, sessionA, follow, "completed")]:
+      discard source.deliver(viaIpc(message))
+    let whenDone = source.sessionConnection(sessionA)
+    discard source.deliver(statusFrame(sessionA, "running", "e2-1"))
+    let whenResumed = source.sessionConnection(sessionA)
+    for message in [sessionMessage(hmConnecting, sessionA, follow),
+                    sessionMessage(hmConnected, sessionA, follow)]:
+      discard source.deliver(viaIpc(message))
+    subscription.cancel()
+    check whenDone == scDisconnected
+    check whenResumed == scReconnecting
+    check log.states == @[scConnecting, scDisconnected, scReconnecting,
+                          scConnected]
+
+  test "a refused session is an error, an unknown one disconnected, and a later load asks again":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    let logA, logB = ConnectionLog()
+    let a = source.listen(sessionA, logA)
+    let b = source.listen(sessionB, logB)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    source.loadSessionEvents(sessionB, Loaded().loadInto)
+    discard source.deliver(HostMessage(kind: hmSessionCount, stream: hsSession,
+      session: sessionA, follow: asked.follows[0].follow,
+      text: "Harbor session event history failed (HTTP 401): unauthorized"))
+    discard source.deliver(HostMessage(kind: hmSessionCount, stream: hsSession,
+      session: sessionB, follow: asked.follows[1].follow, missing: true,
+      text: "Harbor session event history failed (HTTP 404): gone"))
+    let refused = source.sessionConnection(sessionA)
+    let unknown = source.sessionConnection(sessionB)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    a.cancel()
+    b.cancel()
+    check refused == scError
+    check unknown == scDisconnected
+    check logA.states == @[scConnecting, scError, scConnecting]
+    check logB.states == @[scConnecting, scDisconnected]
+
+  test "closing tells each session's subscribers it is disconnected, then nothing more":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    let logA, logB, logC = ConnectionLog()
+    let a = source.listen(sessionA, logA)
+    let b = source.listen(sessionB, logB)
+    let c = source.listen(newId, logC)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    source.loadSessionEvents(sessionB, Loaded().loadInto)
+    discard source.deliver(sessionMessage(hmConnected, sessionB,
+                                          asked.follows[1].follow))
+    source.close()
+    let afterClose = source.sessionConnection(sessionA)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    check logA.states == @[scConnecting, scDisconnected]
+    check logB.states == @[scConnecting, scConnected, scDisconnected]
+    # Never followed: already disconnected, so nothing to say.
+    check logC.states.len == 0
+    check afterClose == scDisconnected
+    # The load after the close answered an error and told nobody anything.
+    check source.sessionConnection(sessionA) == scDisconnected
+    a.cancel()
+    b.cancel()
+    c.cancel()
+
+  test "with no session requests, the window has no session connection (the base source's)":
+    let source = newHostFedDataSource(asker(Asked()))
+    let log = ConnectionLog()
+    let subscription = source.listen(sessionA, log)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    check source.sessionConnection(sessionA) == scNone
+    check subscription.active
+    check log.states.len == 0
+    subscription.cancel()
+
+  test "a timeline's badge follows its session's follow, from before its load":
+    let sessions = SessionsAsked()
+    var badges: seq[string]
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(sessions))
+      let vm = newSessionTimelineVM(source, sessionA)
+      createEffect proc() =
+        badges.add vm.connection.val
+      vm.load()
+      let follow = sessions.follows[0].follow
+      for message in [sessionMessage(hmConnecting, sessionA, follow),
+                      count(sessionA, follow, 1),
+                      sessionMessage(hmConnected, sessionA, follow),
+                      sessionFrame(sessionA, follow, 1),
+                      sessionMessage(hmDisconnected, sessionA, follow, "reset"),
+                      sessionMessage(hmConnecting, sessionA, follow),
+                      sessionMessage(hmConnected, sessionA, follow)]:
+        discard source.deliver(viaIpc(message))
+      vm.dispose()
+      source.close()
+      disposeRoot()
+    check badges == @["Disconnected", "Connecting", "Connected", "Reconnecting",
+                      "Connected"]

@@ -29,6 +29,9 @@
 ##   given raw so a delivery past a cancellation can be staged
 ##   (`keepsProgressCallbacks`, `rawProgressCallbacks`), and send queued
 ##   progress events right after it answers the plans (`sendAfterPlans`).
+##   As a snapshot source, it reports each session's connection state a
+##   story or a test sets (`setSessionConnection`), and delivers each change
+##   to that session's subscribers.
 ## - `StandInCommandSource` (`newStandInCommandSource`): the scripted
 ##   command source with its discovery answers held (`holdsDiscovery`,
 ##   `heldDiscoveries`) until `answerDiscovery` answers one with the

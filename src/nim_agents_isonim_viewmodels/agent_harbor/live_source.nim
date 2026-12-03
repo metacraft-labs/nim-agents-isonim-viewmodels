@@ -43,6 +43,9 @@
 ##   `SessionStreamResetReason` says so (interim, until the server's session
 ##   stream can be resumed). A session the server does not know is
 ##   answered `missing`; a refused history is an error that names it.
+##   `sessionConnection` and `subscribeSessionConnection` report each
+##   session's connection state from its worker's messages
+##   (`session_follows.nim`).
 ## - The operator's actions (CTF-M13): `submitAction` sends each action to
 ##   the route `routeOf` names, through nim-agents'
 ##   `operator_action_requests`, on a worker of its own, so a stop never
@@ -1161,6 +1164,24 @@ method subscribeSessionResets*(source: LiveDataSource; sessionId: string;
   ## Told when session `sessionId` is read again from its start (its stream
   ## reconnected and its count changed).
   source.follows.subscribeResets(sessionId, callback)
+
+method sessionConnection*(source: LiveDataSource;
+                          sessionId: string): SessionConnection =
+  ## The state of the source's connection for session `sessionId`'s events,
+  ## from its worker's messages as `pump()` delivers them, and
+  ## `unfollowSession`; `scDisconnected` once closed.
+  source.follows.connection(sessionId)
+
+method subscribeSessionConnection*(source: LiveDataSource; sessionId: string;
+    callback: FeedCallback[SessionConnection]): Subscription[SessionConnection] =
+  ## Told each time the state of the source's connection for session
+  ## `sessionId` changes, from `pump()`, `loadSessionEvents` and
+  ## `unfollowSession`; `close` tells each subscriber whose session was in
+  ## another state that it is disconnected, and nothing after.
+  if source.closed:
+    return procCall subscribeSessionConnection(AgentHarborDataSource(source),
+                                               sessionId, callback)
+  source.follows.subscribeConnection(sessionId, callback)
 
 # ---------------------------------------------------------------------------
 # The operator's actions

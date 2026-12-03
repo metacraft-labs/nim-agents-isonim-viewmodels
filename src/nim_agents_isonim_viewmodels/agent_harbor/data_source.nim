@@ -57,6 +57,20 @@
 ## falls between its load's answer and its subscription) and cancels when it
 ## is disposed.
 ##
+## **A session's connection.** `sessionConnection` answers the state of the
+## source's connection for one session's events now (`SessionConnection`:
+## none, connecting, connected, reconnecting, disconnected, error), and
+## `subscribeSessionConnection` delivers each change of it, scoped to that
+## session as `subscribeSessionResets` is: the new state, after it changed,
+## never the state the session already had and nothing on subscribing, so a
+## subscriber reads the query first and then subscribes. A source that
+## answers from what it holds (a capture, a playback) has no connection:
+## the base answers `scNone` and its subscription never sends. The sources
+## that follow sessions report their follows; the state sources report what
+## they stand for (the pending source a connection that never delivers, the
+## failing source an error), and the snapshot source what a story or a test
+## sets (`setSessionConnection`).
+##
 ## **Changes and the inbox.** A change's review record (`loadReviewRecord`),
 ## its diff relative to a base (`loadChangeDiff`, the file list; and
 ## `loadFileDiff`, one file's hunks, loaded when a reader opens the file), the
@@ -250,6 +264,28 @@ type
     ## void. A subscriber drops what it folded and loads again.
     atMs*: int64           ## the source's moment after the reset
     reason*: string
+
+  SessionConnection* = enum
+    ## The state of a source's connection for one session's events.
+    scNone = "none"
+      ## The source has no connection for sessions: it answers from what it
+      ## holds (a capture, a playback).
+    scConnecting = "connecting"
+      ## The session's events are asked, and no connection for them has
+      ## delivered yet.
+    scConnected = "connected"
+      ## The current connection has delivered.
+    scReconnecting = "reconnecting"
+      ## A connection ended or failed, or a session read once in a final
+      ## state left it, and the source opens the next: it still follows the
+      ## session.
+    scDisconnected = "disconnected"
+      ## The source does not follow the session: never asked, unfollowed,
+      ## read once in a final state, unknown to the server, or the source is
+      ## closed.
+    scError = "error"
+      ## The source stopped following the session because its events could
+      ## not be read.
 
   ProgressDelivery* = enum
     ## What one delivered event did to its subscriber (for every kind of
@@ -525,6 +561,22 @@ method subscribeSessionResets*(source: AgentHarborDataSource; sessionId: string;
   var none: Subscribers[StreamReset]
   none.subscribe(callback)
 
+method sessionConnection*(source: AgentHarborDataSource;
+                          sessionId: string): SessionConnection {.base.} =
+  ## The state of the source's connection for session `sessionId`'s events
+  ## now. The base has none: `scNone`.
+  scNone
+
+method subscribeSessionConnection*(source: AgentHarborDataSource; sessionId: string;
+    callback: FeedCallback[SessionConnection]): Subscription[SessionConnection] {.base.} =
+  ## Told each time the state of the source's connection for session
+  ## `sessionId` changes: the new state, after the change. Nothing is sent
+  ## on subscribing (read `sessionConnection` first) and never an error
+  ## answer. The base's state never changes, so it never sends; the
+  ## subscription stays active, so a subscriber sees nothing, not an error.
+  var none: Subscribers[SessionConnection]
+  none.subscribe(callback)
+
 method subscribeResets*(source: AgentHarborDataSource;
                         callback: FeedCallback[StreamReset]): Subscription[StreamReset] {.base.} =
   ## Told when the source starts over (a playback source seeking backwards):
@@ -719,6 +771,10 @@ type
     initiatives*: seq[Initiative]
     sessionEvents*: seq[(string, seq[JsonNode])]
     progressSubscribers*: ProgressSubscribers
+    connections: seq[(string, SessionConnection)]
+      ## Each session's connection state a story or a test set
+      ## (`setSessionConnection`); `scNone` for any other.
+    connectionSubscribers: seq[(string, Subscribers[SessionConnection])]
 
   TimelineDataSource* = ref object of SnapshotDataSource
     ## A `SnapshotDataSource` that also has a fleet-frame stream, which sends
@@ -739,6 +795,13 @@ method loadLifecycle*(source: PendingDataSource; done: LifecycleCallback) =
 method loadSessionEvents*(source: PendingDataSource; sessionId: string;
                           done: EventsCallback) =
   discard
+
+method sessionConnection*(source: PendingDataSource;
+                          sessionId: string): SessionConnection =
+  ## A server that never answers: every session's connection is being
+  ## opened and never delivers. It never changes, so the base subscription
+  ## (which never sends) is right.
+  scConnecting
 
 method loadInitiatives*(source: PendingDataSource; done: InitiativesCallback) =
   source.pendingInitiatives.add(done)
@@ -812,6 +875,12 @@ method loadLifecycle*(source: FailingDataSource; done: LifecycleCallback) =
 method loadSessionEvents*(source: FailingDataSource; sessionId: string;
                           done: EventsCallback) =
   done(failure[SessionEventHistory](source.error))
+
+method sessionConnection*(source: FailingDataSource;
+                          sessionId: string): SessionConnection =
+  ## Every read fails: every session's events could not be read. It never
+  ## changes, so the base subscription (which never sends) is right.
+  scError
 
 method loadInitiatives*(source: FailingDataSource; done: InitiativesCallback) =
   done(failure[seq[Initiative]](source.error))
@@ -923,6 +992,47 @@ method loadSessionEvents*(source: SnapshotDataSource; sessionId: string;
       return
   done(missingResult[SessionEventHistory]("no session " & sessionId &
                                           " in " & source.label))
+
+method sessionConnection*(source: SnapshotDataSource;
+                          sessionId: string): SessionConnection =
+  ## The state set for the session (`setSessionConnection`), `scNone` until
+  ## one is.
+  for (id, state) in source.connections:
+    if id == sessionId: return state
+  scNone
+
+method subscribeSessionConnection*(source: SnapshotDataSource; sessionId: string;
+    callback: FeedCallback[SessionConnection]): Subscription[SessionConnection] =
+  ## Accepted; sends the changes `setSessionConnection` makes to the
+  ## session's state.
+  for entry in source.connectionSubscribers.mitems:
+    if entry[0] == sessionId: return entry[1].subscribe(callback)
+  var subscribers: Subscribers[SessionConnection]
+  result = subscribers.subscribe(callback)
+  source.connectionSubscribers.add (sessionId, subscribers)
+
+proc setSessionConnection*(source: SnapshotDataSource; sessionId: string;
+                           state: SessionConnection): seq[ProgressDelivery] =
+  ## Sets the state of the source's connection for session `sessionId`, as
+  ## a story or a test stages it: a later `sessionConnection` answers it
+  ## and, when it changed, it is delivered to that session's active
+  ## subscribers, in subscription order. Returns what it did to each (none
+  ## when it did not change). It never sleeps and reaches no server.
+  var found = false
+  for entry in source.connections.mitems:
+    if entry[0] == sessionId:
+      if entry[1] == state: return
+      entry[1] = state
+      found = true
+  if not found:
+    if state == scNone: return
+    source.connections.add (sessionId, state)
+  # A copy of the session's subscribers: a subscriber that subscribes
+  # during the delivery cannot move the list being delivered to.
+  var subscribers: Subscribers[SessionConnection]
+  for entry in source.connectionSubscribers:
+    if entry[0] == sessionId: subscribers = entry[1]
+  subscribers.broadcast(success(state))
 
 proc newTimelineDataSource*(sessionEvents: seq[(string, seq[JsonNode])];
                             label = "invented timeline"): TimelineDataSource =

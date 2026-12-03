@@ -18,11 +18,20 @@
 ##   is dropped, and only that session's views are told to load again
 ##   (`subscribeResets`); the strip and the other views have their own feed.
 ## - A session in a final state is read once and not followed live: `done`.
+## - Each session's connection state (`connection`, the seam's
+##   `SessionConnection`) follows from the same bookkeeping, and each change
+##   of it is delivered to that session's subscribers
+##   (`subscribeConnection`): `connecting` from the load until a connection
+##   delivers, `connected`, `reconnecting` after a connection ended or
+##   failed (or a session read once in a final state left it) until the
+##   next delivers, `disconnected` for a session not followed or read once
+##   in a final state (and for one the server does not know), `error` for
+##   one whose events could not be read, until it is loaded again.
 ##
 ## The sources own the follows themselves (worker threads, a host's
 ## requests); this is the bookkeeping. Pure: native and JavaScript.
 
-import std/[json, strutils, tables, times]
+import std/[json, sets, strutils, tables, times]
 import nim_agents/agent_harbor/[fleet_fold, fleet_records]
 import ./data_source
 
@@ -74,9 +83,15 @@ type
     waiting: seq[EventsCallback]
       ## Loads waiting for the history to be read.
     connected: bool
+      ## The current connection has delivered.
     error: string
+      ## Why the last connection ended ("" while none has).
     connections: int
       ## The stream connections the follow opened.
+    reconnecting: bool
+      ## A connection ended or failed, a later one was opened before one
+      ## delivered, or the session left a final state: the follow opens the
+      ## next connection. Cleared when a connection delivers.
     final: bool
       ## Read once in a final state, not followed live.
 
@@ -85,6 +100,11 @@ type
     ## (kept apart: a view may subscribe before the session is followed).
     sessions: Table[string, FollowedSession]
     resets: Table[string, Subscribers[StreamReset]]
+    unreadable: HashSet[string]
+      ## Sessions dropped because their events could not be read (a refused
+      ## count), `error` until they are loaded again.
+    connectionSubscribers: Table[string, Subscribers[SessionConnection]]
+      ## Each session's connection subscribers (kept apart, as the resets).
 
   CountOutcome* = object
     ## What a count did: `dropped` when the session could not be read, with
@@ -119,18 +139,51 @@ proc held*(f: SessionFollows; id: string): int =
 proc ids*(f: SessionFollows): seq[string] =
   for id in f.sessions.keys: result.add id
 
+proc connection*(f: SessionFollows; id: string): SessionConnection =
+  ## The state of the connection for session `id`'s events (see the module
+  ## comment).
+  if f.sessions.hasKey(id):
+    let s = f.sessions[id]
+    if s.final: scDisconnected
+    elif s.connected: scConnected
+    elif s.reconnecting: scReconnecting
+    else: scConnecting
+  elif id in f.unreadable: scError
+  else: scDisconnected
+
+proc subscribeConnection*(f: var SessionFollows; id: string;
+    callback: FeedCallback[SessionConnection]): Subscription[SessionConnection] =
+  ## Told each time session `id`'s connection state changes: the new state.
+  f.connectionSubscribers.mgetOrPut(id,
+    Subscribers[SessionConnection]()).subscribe(callback)
+
+proc tell(f: SessionFollows; id: string; before: SessionConnection) =
+  ## Delivers session `id`'s state to its subscribers when it is no longer
+  ## `before`. Delivered through a copy of the subscribers: a subscriber that
+  ## subscribes or loads during the delivery cannot move the table being
+  ## read.
+  let now = f.connection(id)
+  if now == before or not f.connectionSubscribers.hasKey(id): return
+  var subscribers = f.connectionSubscribers[id]
+  discard subscribers.broadcast(success(now))
+
 proc start*(f: var SessionFollows; id: string; done: EventsCallback): bool =
   ## A load of session `id`: true when the session was not followed (the
   ## source starts following it now); its answer waits for the history.
   if f.sessions.hasKey(id):
     f.sessions[id].waiting.add done
     return false
+  let before = f.connection(id)
+  f.unreadable.excl id
   f.sessions[id] = FollowedSession(total: -1, waiting: @[done])
+  f.tell(id, before)
   true
 
 proc stop*(f: var SessionFollows; id: string) =
   ## Forgets session `id`; its loads still waiting are not answered.
+  let before = f.connection(id)
   f.sessions.del(id)
+  f.tell(id, before)
 
 proc count*(f: var SessionFollows; id: string; ok, missing: bool;
             text: string): CountOutcome =
@@ -145,7 +198,11 @@ proc count*(f: var SessionFollows; id: string; ok, missing: bool;
           id & ": " & text)
       else:
         failure[SessionEventHistory](text)
+    let before = f.connection(id)
     f.sessions.del(id)
+    # Unknown to the server: nothing to connect to. Refused: an error.
+    if not missing: f.unreadable.incl id
+    f.tell(id, before)
     return
   try:
     f.sessions[id].total = max(0, parseInt(text))
@@ -198,24 +255,47 @@ proc again*(f: var SessionFollows; id, countText: string) =
 
 proc done*(f: var SessionFollows; id: string) =
   ## Session `id` was read once in a final state and is not followed live.
-  if f.sessions.hasKey(id): f.sessions[id].final = true
+  if not f.sessions.hasKey(id): return
+  let before = f.connection(id)
+  f.sessions[id].final = true
+  f.sessions[id].connected = false
+  f.tell(id, before)
 
 proc resumed*(f: var SessionFollows; id: string) =
-  ## Session `id`, read once in a final state, is followed live again.
-  if f.sessions.hasKey(id): f.sessions[id].final = false
+  ## Session `id`, read once in a final state, is followed live again: it
+  ## reconnects.
+  if not f.sessions.hasKey(id): return
+  let before = f.connection(id)
+  f.sessions[id].final = false
+  f.sessions[id].connected = false
+  f.sessions[id].reconnecting = true
+  f.tell(id, before)
 
 proc connecting*(f: var SessionFollows; id: string) =
-  if f.sessions.hasKey(id): inc f.sessions[id].connections
+  ## A connection for session `id` is being opened: the previous one, if
+  ## any, no longer delivers.
+  if not f.sessions.hasKey(id): return
+  let before = f.connection(id)
+  if f.sessions[id].connections > 0: f.sessions[id].reconnecting = true
+  inc f.sessions[id].connections
+  f.sessions[id].connected = false
+  f.tell(id, before)
 
 proc connected*(f: var SessionFollows; id: string) =
-  if f.sessions.hasKey(id):
-    f.sessions[id].connected = true
-    f.sessions[id].error = ""
+  if not f.sessions.hasKey(id): return
+  let before = f.connection(id)
+  f.sessions[id].connected = true
+  f.sessions[id].reconnecting = false
+  f.sessions[id].error = ""
+  f.tell(id, before)
 
 proc disconnected*(f: var SessionFollows; id, why: string) =
-  if f.sessions.hasKey(id):
-    f.sessions[id].connected = false
-    f.sessions[id].error = why
+  if not f.sessions.hasKey(id): return
+  let before = f.connection(id)
+  f.sessions[id].connected = false
+  f.sessions[id].reconnecting = true
+  f.sessions[id].error = why
+  f.tell(id, before)
 
 proc readyLoads*(f: var SessionFollows):
     seq[tuple[waiting: seq[EventsCallback], history: SessionEventHistory]] =
@@ -233,6 +313,13 @@ proc subscribeResets*(f: var SessionFollows; id: string;
   f.resets.mgetOrPut(id, Subscribers[StreamReset]()).subscribe(callback)
 
 proc clear*(f: var SessionFollows) =
-  ## Forgets every session and every reset subscriber (the source closed).
+  ## Forgets every session and every subscriber (the source closed). Each
+  ## session subscriber whose session was in another state is told first
+  ## that it is disconnected; nothing is delivered after.
+  var before: seq[(string, SessionConnection)]
+  for id in f.connectionSubscribers.keys: before.add (id, f.connection(id))
   f.sessions.clear()
+  f.unreadable.clear()
+  for (id, state) in before: f.tell(id, state)
   f.resets.clear()
+  f.connectionSubscribers.clear()
