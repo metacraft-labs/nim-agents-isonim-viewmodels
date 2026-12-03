@@ -206,6 +206,8 @@ proc newTestRunsVM*(source: AgentHarborDataSource; scope: ReviewScope; runId = "
   ## given (a host that shows another surface over the same tests passes the
   ## same feed and tracker), else a feed of its own. `runId` shows that run
   ## in the header ("" for the session's newest). Nothing loads until `load`.
+  ## A feed of its own is made under the panel's root and ends with the
+  ## panel; a given feed is the host's, which ends it (`close`).
   withViewModel proc(dispose: proc()): TestRunsVM =
     let f = if feed.isNil: newTestRunFeed(source, scope, tracker) else: feed
     let vm = TestRunsVM(feed: f, ownsFeed: feed.isNil, runId: runId,

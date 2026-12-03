@@ -15,8 +15,8 @@
 ## value over the seam (`source_loads.nim`): the platforms, the runs and the
 ## record ask again on each `load`, and the catalogs are a fan-out read for
 ## each answer of the platforms, so an answer for a replaced load, or one
-## that comes after the feed's owner ended, moves nothing, and `state` and
-## `error` are derived from the reads. It subscribes to every run not
+## that comes after the feed ended, moves nothing, and `state` and `error`
+## are derived from the reads. It subscribes to every run not
 ## finished (`subscribeTestRun`, one `SourceFeed` per run, closed by the
 ## next load) and folds each event with nim-agents' `applyTestRunEvent`;
 ## the stream's loss and resumption set `notice`. A reset of the source
@@ -62,6 +62,15 @@
 ## so the reaction ends with the surface. The feed keeps no list of its
 ## readers; the deprecated `listen` is such an effect in a root of its own.
 ##
+## **Lifetime.** The feed owns what it reads in a reactive root of its own,
+## made by `newTestRunFeed` under the owner current then (when there is
+## one). `close` ends that root, and so does the owner's disposal: every
+## read still out, the catalogs' fan-out, the derived `state` and `error`,
+## the subscriptions and the deprecated listeners. An answer that comes
+## after moves nothing, and `load` asks nothing more; the data held at the
+## end stays readable. A feed made with no owner lives until its `close`,
+## so whoever makes it that way closes it.
+##
 ## **Cost of a read.** A panel lists hundreds of tests on several platforms
 ## and asks these rules once per cell, so a read between two changes of the
 ## data must not redo the catalog's merge. The merged catalog (`tests`), its
@@ -72,7 +81,8 @@
 import std/[sets, strutils, tables]
 import isonim/core/[signals, computation]
 from isonim/core/batch import untrack
-from isonim/core/owner import createRoot, runWithOwner
+from isonim/core/owner import createRoot, getOwner, onCleanup, runWithOwner
+from isonim/core/graph import OwnerBase
 import isonim/viewmodel
 import nim_agents/agent_harbor/[operator_actions, review_record]
 import nim_agents/agent_harbor/test_runs
@@ -122,8 +132,17 @@ type
     resets: SourceFeed[StreamReset]
     lost: seq[(string, string)]   ## run id, reason: streams lost and not resumed
     listenRoots: Table[int, proc()]
-      ## The deprecated `listen`'s roots, by id, as their disposals.
+      ## The deprecated `listen`'s roots, by id, as their disposals; made
+      ## under `root`, so they end with it.
     nextListener: int
+    root: OwnerBase
+      ## The feed's own reactive root: its reads, its memos and the
+      ## deprecated listeners live in it.
+    endRoot: proc()
+      ## Disposes `root`: what `close` calls.
+    ended: bool
+      ## `root` was disposed, by `close` or with the owner it was made
+      ## under: nothing loads any more.
     revision*: Signal[int]
       ## Moves whenever the data changes.
     readiness*: ReadinessMarks
@@ -151,15 +170,21 @@ proc foldOffers(feed: TestRunFeed; offers: seq[PlatformOffer])
 proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[PlatformCatalog])
 proc foldRuns(feed: TestRunFeed; runs: seq[TestRunState])
 proc foldRecord(feed: TestRunFeed; review: TaskReview)
+proc closeSubscriptions(feed: TestRunFeed)
+proc buildReads(f: TestRunFeed)
 
 proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
                      tracker: ActionTracker = nil): TestRunFeed =
   ## A feed of the tests of `scope`'s change (its session; its task's plan
   ## for the Verification join, when it names one) over `source`; nothing
-  ## loads until `load`. Its loads live under the current owner (the
-  ## surface's viewmodel that makes it, or the host's root for a feed
-  ## shared by several surfaces) and end with it: an answer that comes
-  ## after moves nothing.
+  ## loads until `load`.
+  ##
+  ## The feed makes a reactive root of its own, under the current owner
+  ## when there is one (the surface's viewmodel that makes it, or the
+  ## host's root for a feed shared by several surfaces), and builds its
+  ## reads in it. `close` ends the root, and so does that owner's
+  ## disposal: an answer that comes after moves nothing. Made with no
+  ## current owner, the feed lives until `close`, which its maker calls.
   let f = TestRunFeed(source: source, scope: scope,
               tracker: (if tracker.isNil: newActionTracker() else: tracker),
               loaded: createSignal(false),
@@ -167,6 +192,20 @@ proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
               resets: newSourceFeed[StreamReset](),
               readiness: newReadinessMarks("agent-harbor:"),
               revision: createSignal(0), memoGeneration: -1)
+  createRoot proc(dispose: proc()) =
+    f.root = getOwner()
+    f.endRoot = dispose
+    # Runs once the root's children (the reads, the memos, the listeners)
+    # are disposed, whoever ends it: `close` or the owner.
+    onCleanup proc() =
+      f.ended = true
+      f.closeSubscriptions()
+      f.listenRoots.clear()
+    f.buildReads()
+  f
+
+proc buildReads(f: TestRunFeed) =
+  ## The feed's async values and derived state, made under its root.
   let loaded = f.loaded
   proc asked(): Option[bool] =
     if loaded.val: some(true) else: none(bool)
@@ -209,7 +248,6 @@ proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
     else: asLoading)
   f.error = createMemo(proc(): string =
     if platformLoad.error.len > 0: platformLoad.error else: runLoad.error)
-  f
 
 proc tracker*(feed: TestRunFeed): ActionTracker = feed.tracker
 proc source*(feed: TestRunFeed): AgentHarborDataSource = feed.source
@@ -222,12 +260,15 @@ proc listen*(feed: TestRunFeed; listener: FeedListener): int {.deprecated:
   ##
   ## Deprecated: a reader of the feed reacts to its data with an effect of
   ## its own over `generation`, which ends with the reader's owner. This is
-  ## that effect, in a root with no owner: it lives until `unlisten`,
-  ## whatever owner was current when it was registered.
+  ## that effect, in a root under the feed's own: it lives until `unlisten`
+  ## or until the feed ends, whatever owner was current when it was
+  ## registered. After the feed ended (its data no longer changes) it
+  ## registers nothing, and `unlisten` ignores the id.
   inc feed.nextListener
   let id = feed.nextListener
+  if feed.ended: return id
   let f = feed
-  runWithOwner(nil, proc() =
+  runWithOwner(feed.root, proc() =
     createRoot proc(dispose: proc()) =
       f.listenRoots[id] = dispose
       var first = true
@@ -350,12 +391,18 @@ proc foldRecord(feed: TestRunFeed; review: TaskReview) =
       feed.verifications.add entry
   feed.changed()
 
-proc close*(feed: TestRunFeed) =
-  ## Cancels every subscription; what a surface's disposal does. The
-  ## source's resets stay unfollowed for good: a later `load` reads again
-  ## but does not follow them.
+proc closeSubscriptions(feed: TestRunFeed) =
   feed.closeRunFeeds()
   feed.resets.close()
+
+proc close*(feed: TestRunFeed) =
+  ## Ends the feed: disposes its root (every read still out, whose answer
+  ## then moves nothing; the catalogs' fan-out; `state` and `error`, which
+  ## keep their values; the deprecated listeners) and cancels every
+  ## subscription. The data held stays readable; `load` asks nothing more.
+  ## What the disposal of a surface that made the feed does, and what the
+  ## owner the feed was made under does when it ends. Idempotent.
+  if not feed.ended: feed.endRoot()
 
 proc restart*(feed: TestRunFeed)
 
@@ -363,7 +410,9 @@ proc load*(feed: TestRunFeed) =
   ## Reads the platforms, their catalogs, the runs and the record; `asLoading`
   ## until the platforms and the runs have answered. A load while one is out
   ## replaces it: an answer for the earlier one moves nothing. Starts the
-  ## readiness marks again.
+  ## readiness marks again. Does nothing once the feed has ended (`close`):
+  ## it asks nothing and clears nothing.
+  if feed.ended: return
   feed.readiness.beginLoad()
   feed.closeRunFeeds()
   feed.offers = @[]
@@ -395,6 +444,8 @@ proc restart*(feed: TestRunFeed) =
 proc refreshRuns*(feed: TestRunFeed) =
   ## Reads the session's runs again (after a confirmed start), keeping the
   ## rest and the state shown; subscribes to every run not finished.
+  ## Nothing once the feed has ended.
+  if feed.ended: return
   feed.runLoad.refresh()
 
 # ---------------------------------------------------------------------------
@@ -642,7 +693,10 @@ proc submit*(feed: TestRunFeed; action: OperatorAction;
              done: proc(entry: TrackedAction) {.closure.} = nil): bool =
   ## Sends `action` through the shared tracker. False, and nothing is sent,
   ## while the same request is still being sent. A confirmed start or
-  ## cancel makes the feed read the session's runs again.
+  ## cancel makes the feed read the session's runs again. After the feed
+  ## ended (`close`) the action is still sent, since the tracker is the
+  ## host's and other surfaces may share it, but its confirmation reads
+  ## nothing.
   let f = feed
   feed.tracker.submit(feed.source, action, proc(entry: TrackedAction) =
     if entry.status == astConfirmed and

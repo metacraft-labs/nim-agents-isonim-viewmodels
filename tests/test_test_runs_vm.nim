@@ -112,6 +112,14 @@ proc heldReads(fixture: string): HeldReads =
 proc release(reads: seq[proc()]) =
   for answer in reads: answer()
 
+type HeldReadsSending = ref object of HeldReads
+  ## `HeldReads` that also sends the operator's actions, through the
+  ## scripted source (its script answers them, or holds them pending).
+
+method submitAction(source: HeldReadsSending; action: OperatorAction;
+                    done: ActionCallback) =
+  source.inner.submitAction(action, done)
+
 let LinuxKey = platformKey(LinuxX86)
 let LinuxArmKey = platformKey(LinuxArm)
 let MacKey = platformKey(MacArm)
@@ -1429,6 +1437,189 @@ suite "the deprecated listen, over an effect":
       check source.playNext()
       check heard == 1
       vm.dispose()
+      disposeRoot()
+
+suite "the feed's own root, ended by close":
+  # The feed's reads, its catalogs' fan-out and its deprecated listeners
+  # live in a root of the feed's own, under the owner current when it was
+  # made (if any); `close`, or that owner's disposal, ends it. Each case
+  # holds reads out across the end and answers them after it.
+
+  test "a feed made outside any owner and closed folds no answer that comes after":
+    check getOwner().isNil
+    let source = heldReads("populated")
+    source.holdPlatforms = true
+    source.holdCatalogs = true
+    source.holdRuns = true
+    source.holdRecord = true
+    let feed = newTestRunFeed(source, testRunsScope())
+    feed.load()
+    check feed.state.val == asLoading
+    check source.platforms.len == 1
+    check source.runReads.len == 1
+    check source.records.len == 1
+    let revision = feed.revision.val
+    feed.close()
+    source.platforms.release()
+    source.runReads.release()
+    source.records.release()
+    check feed.revision.val == revision
+    check feed.offers.len == 0
+    check feed.runs.len == 0
+    check feed.joined.len == 0
+    # The platforms' late answer asks for no catalog.
+    check source.catalogs.len == 0
+    check feed.state.val == asLoading
+
+  test "a close while the catalogs' fan-out is out folds none of the catalogs still out":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldReads("populated")
+      source.holdCatalogs = true
+      let feed = newTestRunFeed(source, testRunsScope())
+      feed.load()
+      check feed.state.val == asReady
+      let offered = feed.offers.len
+      check offered > 1
+      check source.catalogs.len == offered
+      # One catalog answers before the close, the others after it.
+      source.catalogs[0]()
+      check feed.catalogs[0].loaded
+      let tests = feed.tests.len
+      check tests > 0
+      let revision = feed.revision.val
+      feed.close()
+      for i in 1 ..< offered: source.catalogs[i]()
+      check feed.revision.val == revision
+      check feed.catalogs[0].loaded
+      for i in 1 ..< offered: check not feed.catalogs[i].loaded
+      check source.catalogs.len == offered
+      # What was held at the close stays readable.
+      check feed.tests.len == tests
+      disposeRoot()
+
+  test "a second close does nothing, and a listener registered before hears nothing after":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldReads("populated")
+      source.holdRuns = true
+      let feed = newTestRunFeed(source, testRunsScope())
+      var heard = 0
+      let id = feed.listen(proc() = inc heard)
+      feed.load()
+      check source.runReads.len == 1
+      let calls = heard
+      let revision = feed.revision.val
+      feed.close()
+      feed.close()
+      source.runReads.release()
+      check feed.revision.val == revision
+      check feed.runs.len == 0
+      check heard == calls
+      feed.unlisten(id)     # after close: nothing
+      feed.unlisten(id)
+      let late = feed.listen(proc() = inc heard)
+      check late != id
+      feed.unlisten(late)
+      feed.load()           # after close: asks nothing
+      check source.runReads.len == 1
+      check heard == calls
+      # The owner's disposal after the closes ends nothing more.
+      disposeRoot()
+      check feed.revision.val == revision
+
+  test "a panel that owned its feed, disposed with a read out: nothing folds, and a load after asks and clears nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldReads("finished")
+      let vm = newTestRunsVM(source, testRunsScope())
+      vm.load()
+      check vm.state == asReady
+      let feed = vm.feed
+      let runs = feed.runs.len
+      let offers = feed.offers.len
+      check runs > 0
+      check offers > 0
+      source.holdPlatforms = true
+      source.holdRuns = true
+      feed.refreshRuns()
+      check source.runReads.len == 1
+      let revision = feed.revision.val
+      vm.dispose()
+      source.runReads.release()
+      check feed.revision.val == revision
+      feed.load()
+      check source.platforms.len == 0
+      check source.runReads.len == 1
+      check feed.runs.len == runs
+      check feed.offers.len == offers
+      check feed.revision.val == revision
+      check feed.state.val == asReady
+      disposeRoot()
+
+  test "a feed made under a host's root ends with it, its subscriptions cancelled":
+    let source = ScriptedTestRunSource(testRunsFixture("finished"))
+    var feed: TestRunFeed
+    createRoot proc(disposeHost: proc()) =
+      feed = newTestRunFeed(source, testRunsScope())
+      feed.load()
+      check feed.state.val == asReady
+      check source.resetSubscribers.activeCount == 1
+      disposeHost()
+    check source.resetSubscribers.activeCount == 0
+    let runs = feed.runs.len
+    check runs > 0
+    feed.load()
+    check feed.runs.len == runs
+    check feed.state.val == asReady
+    check source.resetSubscribers.activeCount == 0
+
+  test "a start confirmed after the close reads the runs no more, and one pressed after it is still sent":
+    createRoot proc(disposeRoot: proc()) =
+      let source = HeldReadsSending(label: "held reads",
+        inner: ScriptedTestRunSource(testRunsFixture("populated")))
+      source.inner.script.setRule(oaStartTestRun, neverAnswered())
+      let feed = newTestRunFeed(source, testRunsScope())
+      feed.load()
+      check feed.state.val == asReady
+      source.holdRuns = true
+      # Before the close, a confirmed start reads the session's runs again.
+      check feed.submit(feed.runRequest([bound], [LinuxKey]))
+      source.inner.script.settle(0, ok = true)
+      check source.runReads.len == 1
+      var answered = 0
+      check feed.submit(feed.runRequest([depth], [LinuxKey]),
+                        proc(entry: TrackedAction) = inc answered)
+      feed.close()
+      # The tracker is the host's, shared with other surfaces: a start
+      # pressed after the close is still sent.
+      check feed.submit(feed.runRequest([depth], [MacKey]),
+                        proc(entry: TrackedAction) = inc answered)
+      check source.inner.script.record.len == 3
+      let revision = feed.revision.val
+      source.inner.script.settle(0, ok = true)
+      source.inner.script.settle(0, ok = true)
+      check answered == 2
+      # Neither confirmation reads the runs again, and nothing moves.
+      check source.runReads.len == 1
+      check feed.revision.val == revision
+      disposeRoot()
+
+  test "a close ends the deprecated listeners: a revision moved after it calls none":
+    # A closed feed's own data never changes again, so its `revision` (a
+    # public signal) is moved by hand here: the only way to see that the
+    # listeners' roots ended with the close rather than outliving it, and
+    # that a listener registered after the close was never made.
+    createRoot proc(disposeRoot: proc()) =
+      let feed = newTestRunFeed(ScriptedTestRunSource(testRunsFixture("finished")),
+                                testRunsScope())
+      var before, after = 0
+      discard feed.listen(proc() = inc before)
+      feed.load()
+      check before > 0
+      let heard = before
+      feed.close()
+      discard feed.listen(proc() = inc after)
+      feed.revision.val = feed.revision.val + 1
+      check before == heard
+      check after == 0
       disposeRoot()
 
 suite "readiness marks":
