@@ -21,15 +21,18 @@
 ##   `RefusingPostSource` refuses every cursor post, as a server that is down
 ##   would. `HeldReadSource` holds its reads of the inbox the same way, the
 ##   only way to put a stream's resync before the first read's answer.
-## - IsoNim's `TestClock` dates the loading line; the readiness marks run on
-##   `FakeAsyncContext`, so nothing reads wall time.
+##   `HeldPageSource` holds an item page's detail as well, the only way to
+##   time a page's readiness mark the inbox made while its load is out.
+## - nim-everywhere's `FakeAsyncContext` is the inbox's one clock: it counts
+##   the loading line's seconds and times the readiness marks of the inbox
+##   and of the pages it makes, and their heartbeat; nothing reads wall time.
 ##
 ## Expected values are written out by hand from the invented inboxes'
 ## documented order (`synthetic_inbox.nim`), never computed through the
 ## reducer or the cursor rule.
 
 import std/[strutils, unittest]
-import isonim/core/[owner, signals, clock, batch, graph]
+import isonim/core/[owner, signals, batch, graph]
 import isonim/services/readiness
 import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
@@ -86,6 +89,18 @@ method postInboxCursor(source: RefusingPostSource; name: string; post: CursorPos
 method loadInboxRead(source: HeldReadSource; cursorName: string;
                      done: InboxReadCallback) =
   source.reads.add((cursorName, done))
+
+type HeldPageSource = ref object of HeldReadSource
+  heldDetails: seq[(InboxItemRef, ItemDetailCallback)]
+
+method loadInboxItemDetail(source: HeldPageSource; item: InboxItemRef;
+                           done: ItemDetailCallback) =
+  source.heldDetails.add((item, done))
+
+proc answerDetail(source: HeldPageSource; at: int) =
+  ## Answers the held detail at `at` as the source holds it now.
+  let (item, done) = source.heldDetails[at]
+  procCall loadInboxItemDetail(ScriptedActionSource(source), item, done)
 
 proc answerRead(source: HeldReadSource; at: int) =
   ## Answers the read at `at` with the cursor as the source holds it now.
@@ -630,10 +645,12 @@ suite "auto-switch":
 
 suite "load states and restarts":
   test "loading counts its seconds, an error keeps its reason, a degraded server is named":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let clock = newTestClock(0)
       let pending = newPendingDataSource()
-      let loading = newInboxVM(pending, clock = clock)
+      let loading = newInboxVM(pending)
       loading.load()
       check loading.state.val == asLoading
       check loading.notice == InboxLoadingNotice
@@ -1083,3 +1100,136 @@ suite "readiness marks":
       vm.dispose()
       disposeRoot()
     check marks == @[-1'i64, 10, 10, 10, -1, -1]
+
+suite "one clock: nim-everywhere's":
+  test "the loading line, built with no clock, counts its seconds on the installed one, and a view sees each":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var seen: seq[string]
+    var seenAtDispose: int
+    var left = -1
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxVM(newPendingDataSource())
+      createEffect proc() = seen.add vm.notice()
+      vm.load()
+      clock.advance(999)
+      clock.advance(1)
+      clock.advance(2_500)
+      check vm.notice == InboxLoadingNotice & " (3s)"
+      vm.dispose()
+      seenAtDispose = seen.len
+      clock.advance(5_000)
+      left = clock.scheduled.len
+      disposeRoot()
+    check seen == @["", InboxLoadingNotice,
+                    InboxLoadingNotice & " (1s)", InboxLoadingNotice & " (2s)",
+                    InboxLoadingNotice & " (3s)"]
+    check seen.len == seenAtDispose     # no second is counted once disposed
+    check left == 0                     # and nothing is left scheduled
+
+  test "the count stops when the read answers, and a reload counts from 0 again":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      vm.load()
+      clock.advance(2_000)
+      check vm.notice == InboxLoadingNotice & " (2s)"
+      source.answerRead(0)
+      check vm.state.val == asReady
+      check vm.notice == ""
+      clock.advance(3_000)
+      check clock.scheduled.len == 0    # the count's timer ended with the read
+      vm.load()                         # a reload: its own count, from 0
+      check vm.state.val == asLoading
+      check vm.notice == InboxLoadingNotice
+      clock.advance(1_000)
+      check vm.notice == InboxLoadingNotice & " (1s)"
+      check vm.notice(clock.nowMs + 4_000) == InboxLoadingNotice & " (5s)"
+      vm.dispose()
+      disposeRoot()
+
+  test "one installed fake times the inbox's loading line, its mark, and the page it makes":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    var beats: seq[int]
+    var left = -1
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldPageSource)
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      clock.advance(1_500)
+      check vm.notice == InboxLoadingNotice & " (1s)"
+      source.answerRead(0)
+      check vm.readiness.completeAt("inbox") == 1_500
+      clock.advance(500)
+      check vm.next()
+      let page = vm.page
+      check not page.isNil
+      clock.advance(250)
+      check page.readiness.completeAt("inbox-item") == -1   # still out
+      source.answerDetail(0)
+      check page.readiness.completeAt("inbox-item") == 250  # since its load
+      vm.setPagesVisible(true)
+      beats.add page.heartbeats
+      clock.advance(ViewingHeartbeatMs)
+      beats.add page.heartbeats
+      vm.dispose()
+      check page.isDisposed
+      clock.advance(2 * ViewingHeartbeatMs)
+      beats.add page.heartbeats
+      left = clock.scheduled.len
+      disposeRoot()
+    check beats == @[1, 2, 2]
+    check left == 0
+
+  test "the count's timer runs only while the load's read is out: not before load, not on a reread, not after a failure":
+    # Under fake time a cancelled timer stays in `scheduled` until it is due
+    # (`cancelTimer` only marks it), so each "nothing scheduled" below is
+    # read after the fake has run past a second.
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItemSource(HeldReadSource)
+      let vm = newInboxVM(source)
+      clock.advance(2_000)
+      check vm.state.val == asIdle
+      check clock.scheduled.len == 0    # never loaded: no count
+      vm.load()
+      clock.advance(1_500)
+      check vm.notice == InboxLoadingNotice & " (1s)"
+      vm.load()                         # a load while one is out: a count of its own
+      check vm.notice == InboxLoadingNotice
+      clock.advance(600)
+      check vm.notice == InboxLoadingNotice   # 600 ms since the second load
+      clock.advance(400)
+      check vm.notice == InboxLoadingNotice & " (1s)"
+      check source.reads.len == 2
+      source.answerRead(1)
+      check vm.state.val == asReady
+      clock.advance(1_000)
+      check clock.scheduled.len == 0
+      source.resync()                   # a reread: the inbox stays shown
+      check source.reads.len == 3
+      check vm.state.val == asReady
+      clock.advance(2_000)
+      check clock.scheduled.len == 0
+      check vm.notice == ""
+      vm.dispose()
+      let failingSource = threeItemSource(HeldReadSource)
+      let failing = newInboxVM(failingSource)
+      failing.load()
+      clock.advance(1_000)
+      check failing.notice == InboxLoadingNotice & " (1s)"
+      failingSource.reads[0][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check failing.state.val == asError
+      clock.advance(2_000)
+      check clock.scheduled.len == 0
+      check failing.notice == ""
+      failing.dispose()
+      disposeRoot()

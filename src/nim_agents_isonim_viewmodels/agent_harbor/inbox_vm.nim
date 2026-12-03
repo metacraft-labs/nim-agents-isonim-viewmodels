@@ -62,9 +62,18 @@
 ## `pagesVisible` is on (its viewing heartbeat runs only then). With items
 ## waiting but none on screen, the page's place holds a hint
 ## (`wantsItemHint`); the viewmodel never puts an item on screen to fill it.
+##
+## **The clock.** The inbox keeps time on nim-everywhere's time facade
+## (`nim_everywhere/time`), the clock its readiness marks and its pages run
+## on, so a test drives all of them with one installed `FakeAsyncContext`.
+## While the load's read is out, a periodic timer counts the seconds of the
+## loading line (`notice`), so a view over it is redrawn each second; the
+## timer ends when the read answers or fails, when a new load starts its own
+## count, and when the viewmodel is disposed.
 
-import isonim/core/[signals, computation, owner, clock, batch, graph]
+import isonim/core/[signals, computation, owner, batch, graph]
 import isonim/viewmodel
+import nim_everywhere/time
 import ./data_source
 import ./source_feed
 import ./source_loads
@@ -77,6 +86,8 @@ const
   InboxPanelTitle* = "Inbox"
   InboxLoadingNotice* = "Loading the inbox\xE2\x80\xA6"
   InboxErrorTitle* = "Could not load the inbox"
+  LoadingTickMs = 1_000
+    ## How often the loading line counts a second.
 
 type
   InboxReadAsk = object
@@ -89,7 +100,6 @@ type
   InboxVM* = ref object of ViewModel
     source: AgentHarborDataSource
     tracker: ActionTracker
-    clock: ClockBase
     cursorName*: string
     feeds: SourceFeeds
     listener: int
@@ -117,6 +127,10 @@ type
       ## The session of every item the inbox has held, so a step back to an
       ## item that has left still names its session's tab.
     loadStartedMs: int64
+      ## When the load started, on nim-everywhere's monotonic clock.
+    secondsWaited: Signal[int]
+      ## The whole seconds the load's read has been out: 0 at `load`, one
+      ## more on each firing of the loading line's timer.
     moves: int
     showPages*: bool
     pagesVisible: bool
@@ -156,17 +170,17 @@ proc bump(vm: InboxVM)
 proc takeAnswer(vm: InboxVM; ask: InboxReadAsk; read: InboxRead)
 
 proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
-                 tracker: ActionTracker = nil; clock: ClockBase = nil;
-                 showPages = false): InboxVM =
+                 tracker: ActionTracker = nil; showPages = false): InboxVM =
   ## The inbox over `source`, walking the cursor `cursorName`; nothing loads
   ## until `load`. `tracker` is shared with the other viewmodels that send
-  ## actions (a new one when nil); `clock` dates the loading line. The
-  ## pages keep their own time (their heartbeat) on nim-everywhere's clock.
+  ## actions (a new one when nil). The inbox and its pages keep time on
+  ## nim-everywhere's clock (see the module's header).
   withViewModel proc(disposeRoot: proc()): InboxVM =
     let feeds = newSourceFeeds()
     let vm = InboxVM(source: source, cursorName: cursorName, root: getOwner(),
                      tracker: (if tracker.isNil: newActionTracker() else: tracker),
-                     clock: clock, feeds: feeds, showPages: showPages,
+                     feeds: feeds, showPages: showPages,
+                     secondsWaited: createSignal(0),
                      revision: createSignal(0), cursorError: createSignal(""),
                      cursorPending: createSignal(false), fast: newCursor(),
                      reading: createSignal[SourceAnswer[InboxReadAsk]](nil),
@@ -208,6 +222,18 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
     vm.error = createMemo(proc(): string =
       let ask = reading.val
       if ask.isNil or ask.question.reread: "" else: reads.error)
+    # The loading line's count: one periodic timer while the load's read is
+    # out. The effect runs again for each new read (a reload starts a count
+    # of its own) and when `state` leaves `asLoading`; each run's cleanup,
+    # and the viewmodel's disposal, cancel the timer it started.
+    let state = vm.state
+    let seconds = vm.secondsWaited
+    createEffect proc() =
+      discard reading.val
+      if state.val == asLoading:
+        let timer = scheduleEvery(LoadingTickMs, proc() =
+          seconds.val = seconds.val + 1)
+        onCleanup proc() = cancelTimer(timer)
     vm
 
 proc tracker*(vm: InboxVM): ActionTracker = vm.tracker
@@ -228,9 +254,6 @@ proc heldAhead*(vm: InboxVM): CursorAhead =
 
 proc bump(vm: InboxVM) =
   vm.revision.val = vm.revision.val + 1
-
-proc nowMs(vm: InboxVM): int64 =
-  if vm.clock.isNil: 0'i64 else: int64(vm.clock.now)
 
 proc itemOf(vm: InboxVM; r: InboxItemRef): tuple[found: bool, item: InboxItem] =
   let at = vm.snapshot.indexOf(r)
@@ -498,7 +521,8 @@ proc load*(vm: InboxVM) =
     target.readiness.beginLoad()
     target.reading.val = answerOf(InboxReadAsk(cursorName: target.cursorName))
     target.resyncWhileLoading = false
-    target.loadStartedMs = target.nowMs
+    target.loadStartedMs = monotonicNowMs()
+    target.secondsWaited.val = 0
     if target.listener == 0:
       target.listener = target.tracker.listen(proc(entry: TrackedAction) =
         target.noteSettled(entry))
@@ -627,11 +651,15 @@ proc isEmpty*(vm: InboxVM): bool =
 proc notice*(vm: InboxVM; nowMs = -1'i64): string =
   ## Tracked: what the panel centres instead of rows: `Loading the inbox… (Ns)`
   ## with the seconds waited, `Nothing is waiting for you.`; "" when it shows
-  ## rows or an error block (`error` under `InboxErrorTitle`).
+  ## rows or an error block (`error` under `InboxErrorTitle`). The seconds
+  ## move once a second while the load's read is out (the module's header);
+  ## an explicit `nowMs` is a reading of nim-everywhere's monotonic clock
+  ## (`monotonicNowMs`) to count them at instead.
   case vm.state.val
   of asLoading:
-    let now = if nowMs >= 0: nowMs else: vm.nowMs
-    let waited = max(0'i64, now - vm.loadStartedMs) div 1000
+    let waited =
+      if nowMs >= 0: max(0'i64, nowMs - vm.loadStartedMs) div 1000
+      else: int64(vm.secondsWaited.val)
     if waited > 0: InboxLoadingNotice & " (" & $waited & "s)" else: InboxLoadingNotice
   of asReady: (if vm.isEmpty: EmptyInboxText else: "")
   else: ""
