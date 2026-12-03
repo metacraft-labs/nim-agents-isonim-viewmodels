@@ -16,8 +16,12 @@ const
     ## mark, origin and close take room CodeTracer's plain 6em tab does not
     ## have; below 10rem the title would shrink to a few letters, so more
     ## tabs go to the overflow menu instead.
-  TabGapPx* = 4
-    ## The space between two tabs, in web pixels.
+  TabGapPx* = 6
+    ## The space between two tabs, in web pixels: the web front-end's one
+    ## gap between neighbouring controls, 6px (`CONTROL_GAP`, which every
+    ## session tab takes as its `margin-right` in CodeTracer's
+    ## `session_tabs.styl`). A layout that counts any other gap fits a tab
+    ## more or fewer per line than the strip the web draws.
   TabStripButtonsPx* = 56 + 12 + 26 + 2 * 4
     ## The `+N` chip at its widest (a warning mark and two digits, 56px),
     ## its 12px gap from the "+", the "+" (26px), and their margins.
