@@ -45,8 +45,15 @@
 ## viewmodel tells the server the operator is looking at the session's
 ## waiting item: `markViewing` once when it becomes visible, then every
 ## `ViewingHeartbeatMs` on its clock, through the source's `submitAction`;
-## it stops when the page is hidden or the viewmodel disposed. Without a
-## clock it sends only the first.
+## it stops when the page is hidden or the viewmodel disposed.
+##
+## **The clock.** The page keeps time on nim-everywhere's time facade
+## (`nim_everywhere/time`), the clock IsoNim's readiness marks and services
+## run on: the heartbeat is a `scheduleEvery` timer, and a test drives it, the
+## readiness marks and `submit`'s expiry with one installed
+## `FakeAsyncContext`. `submit` judges expiry at the wall-clock moment
+## (Unix milliseconds, the unit of a request's deadline): the installed
+## fake context's `nowMs`, otherwise the host's clock.
 ##
 ## **Secrets.** A sudo password is held on the viewmodel only between
 ## `setPassword` and the answer to the action that carries it, and is never
@@ -62,13 +69,17 @@
 ## `readiness` records when the page is shown (element `inbox-item`), per
 ## load; an item the source does not hold marks nothing.
 
+import std/times
 import isonim/core/[signals, computation, owner, clock, batch]
 import isonim/viewmodel
+import nim_everywhere/time
 import nim_agents/agent_harbor/operator_actions
 import ./data_source
 import ./source_loads
 import ./action_tracker
 
+# `clock` stays exported: the page no longer uses IsoNim's clock, but
+# modules that import this one for `ClockBase` keep compiling.
 export data_source, action_tracker, viewmodel, signals, computation, clock
 
 const
@@ -94,7 +105,6 @@ type
   InboxItemVM* = ref object of ViewModel
     source: AgentHarborDataSource
     tracker: ActionTracker
-    clock: ClockBase
     item*: InboxItemRef
     sessionId*: string
     loaded: Signal[bool]
@@ -107,8 +117,9 @@ type
     password: string
     lastTarget: string
     visible: bool
-    timer: int
-    hasTimer: bool
+    timer: TimerHandle
+      ## The heartbeat's periodic timer while the page is visible (nil
+      ## otherwise).
     heartbeats: int
     revision*: Signal[int]
       ## Moves whenever the data changes the page.
@@ -130,15 +141,14 @@ type
 proc stopHeartbeat(vm: InboxItemVM)
 
 proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
-                     sessionId: string; tracker: ActionTracker = nil;
-                     clock: ClockBase = nil): InboxItemVM =
+                     sessionId: string; tracker: ActionTracker = nil): InboxItemVM =
   ## The page of `item` (of the session `sessionId`) over `source`; nothing
   ## loads until `load`. `tracker` is shared with the other viewmodels that
-  ## send actions (a new one when nil); `clock` drives the viewing heartbeat.
+  ## send actions (a new one when nil). The page keeps time on
+  ## nim-everywhere's clock (see the module's header).
   withViewModel proc(dispose: proc()): InboxItemVM =
     let vm = InboxItemVM(source: source, item: item, sessionId: sessionId,
                          tracker: (if tracker.isNil: newActionTracker() else: tracker),
-                         clock: clock,
                          revision: createSignal(0), loaded: createSignal(false),
                          readiness: newReadinessMarks("agent-harbor:"),
                          text: createSignal(""), choices: createSignal(newSeq[string]()),
@@ -392,8 +402,14 @@ proc setPassword*(vm: InboxItemVM; password: string) =
   vm.password = password
   vm.passwordSet.val = password.len > 0
 
-proc nowMs(vm: InboxItemVM): int64 =
-  if vm.clock.isNil: 0'i64 else: int64(vm.clock.now)
+proc wallNowMs(): int64 =
+  ## The wall-clock moment in Unix milliseconds on nim-everywhere's clock:
+  ## the installed fake context's reading (tests set it to the moment they
+  ## mean), otherwise the host's clock. Not `monotonicNowMs`: a request's
+  ## deadline is a server timestamp, and a monotonic reading is not
+  ## comparable with it. The facade has no wall-clock reading of its own.
+  let fake = currentFakeContext()
+  if not fake.isNil: fake.nowMs else: int64(epochTime() * 1000)
 
 proc send(vm: InboxItemVM; action: OperatorAction): bool =
   ## Hands `action` to the tracker; the password is forgotten once the
@@ -412,10 +428,11 @@ proc submit*(vm: InboxItemVM; nowMs = -1'i64): bool =
   ## after an ended turn, a response to a feedback request. False, and
   ## nothing is sent, when the form is not valid (`validation` says why),
   ## when the page has not loaded, or while the item's last action is still
-  ## submitting. `nowMs` is the moment expiry is judged at (the clock's when
-  ## -1).
+  ## submitting. `nowMs` is the moment expiry is judged at, in Unix
+  ## milliseconds; when -1, the wall-clock moment on the page's clock (the
+  ## installed fake context's, otherwise the host's).
   if vm.state.val != asReady: return false
-  let now = if nowMs >= 0: nowMs else: vm.nowMs
+  let now = if nowMs >= 0: nowMs else: wallNowMs()
   let d = vm.detail
   let answer = Answer(text: vm.text.val, choices: vm.choices.val,
                       decision: vm.decision.val)
@@ -503,21 +520,20 @@ proc beat(vm: InboxItemVM) =
   vm.source.submitAction(markViewing(vm.sessionId, vm.item.server),
                          proc(answer: DataResult[ActionReceipt]) = discard)
 
-proc scheduleBeat(vm: InboxItemVM) =
-  if vm.clock.isNil: return
+proc scheduleBeats(vm: InboxItemVM) =
+  ## Every `ViewingHeartbeatMs` until `stopHeartbeat` cancels it. A periodic
+  ## timer, not a chain of one-shot timers: under fake time a one-shot timer
+  ## armed from a firing counts from the end of the `advance`, not from the
+  ## firing, so a chain would fall behind; `scheduleEvery` keeps the cadence.
   let target = vm
-  vm.timer = vm.clock.schedule(proc() =
-    target.hasTimer = false
-    if not target.visible: return
-    target.beat()
-    target.scheduleBeat(), float64(ViewingHeartbeatMs))
-  vm.hasTimer = true
+  vm.timer = scheduleEvery(ViewingHeartbeatMs, proc() =
+    if target.visible: target.beat())
 
 proc stopHeartbeat(vm: InboxItemVM) =
   vm.visible = false
-  if vm.hasTimer:
-    vm.clock.cancel(vm.timer)
-    vm.hasTimer = false
+  if not vm.timer.isNil:
+    cancelTimer(vm.timer)
+    vm.timer = nil
 
 proc setVisible*(vm: InboxItemVM; visible: bool) =
   ## The host shows or hides the page: visible starts the heartbeat (one at
@@ -526,6 +542,6 @@ proc setVisible*(vm: InboxItemVM; visible: bool) =
   if visible:
     vm.visible = true
     vm.beat()
-    vm.scheduleBeat()
+    vm.scheduleBeats()
   else:
     vm.stopHeartbeat()

@@ -160,8 +160,8 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
                  showPages = false): InboxVM =
   ## The inbox over `source`, walking the cursor `cursorName`; nothing loads
   ## until `load`. `tracker` is shared with the other viewmodels that send
-  ## actions (a new one when nil); `clock` dates the loading line and drives
-  ## the pages' heartbeat.
+  ## actions (a new one when nil); `clock` dates the loading line. The
+  ## pages keep their own time (their heartbeat) on nim-everywhere's clock.
   withViewModel proc(disposeRoot: proc()): InboxVM =
     let feeds = newSourceFeeds()
     let vm = InboxVM(source: source, cursorName: cursorName, root: getOwner(),
@@ -270,7 +270,7 @@ proc syncPage(vm: InboxVM; sessionId: string) =
   let target = vm
   runWithOwner(vm.root, proc() =
     target.currentPage = newInboxItemVM(target.source, r, sessionId,
-                                        target.tracker, target.clock))
+                                        target.tracker))
   vm.currentPage.load()
   if vm.pagesVisible: vm.currentPage.setVisible(true)
 

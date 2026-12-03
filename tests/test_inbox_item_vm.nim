@@ -13,8 +13,11 @@
 ##   leaves `submitAction` to the base: the case the base's "does not
 ##   provide" answer exists for (a source with no way to send an action must
 ##   never show one as sent).
-## - IsoNim's `TestClock` drives the heartbeat, and nim-everywhere's
-##   `FakeAsyncContext` the readiness marks; nothing reads wall time.
+## - nim-everywhere's `FakeAsyncContext` is the page's one clock: it drives
+##   the heartbeat, the readiness marks and `submit`'s expiry. One case reads
+##   the host's wall clock on purpose: it pins `submit`'s default when no
+##   fake clock is installed, the production path, with deadlines a century
+##   apart so no run can fall between them.
 ##
 ## `PendingDataSource` (a production state source: a server that has not
 ## answered yet) holds each load of an item's page, so a test can answer a
@@ -24,7 +27,7 @@
 ## pages (`synthetic_inbox.nim`).
 
 import std/[os, staticos, strutils, unittest]
-import isonim/core/[owner, signals, clock]
+import isonim/core/[owner, signals]
 import isonim/services/readiness
 import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
@@ -36,10 +39,10 @@ method loadInboxItemDetail(source: SeamOnly; item: InboxItemRef;
                            done: ItemDetailCallback) =
   done(success(source.detail))
 
-proc pageOf(name: string; clock: ClockBase = nil;
+proc pageOf(name: string;
             tracker: ActionTracker = nil): (ScriptedActionSource, InboxItemVM) =
   let f = itemFixture(name)
-  let vm = newInboxItemVM(f.source, f.item, f.sessionId, tracker, clock)
+  let vm = newInboxItemVM(f.source, f.item, f.sessionId, tracker)
   vm.load()
   (f.source, vm)
 
@@ -310,16 +313,19 @@ suite "the answer form":
       disposeRoot()
 
   test "an expired feedback request shows the badge, and a submission to it is refused with the message":
+    let clock = newFakeAsyncContext()
+    clock.nowMs = InboxT0
+    clock.install()
+    defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let clock = newTestClock(float64(InboxT0))
-      let (source, expired) = pageOf("feedback-expired", clock)
+      let (source, expired) = pageOf("feedback-expired")
       check expired.isExpired(InboxT0)
       check expired.expiredBadge(InboxT0) == ExpiredBadge
       expired.setText("No, leave it out of the notes.")
       check not expired.submit()
       check expired.validation.val == ExpiredText
       check source.record.len == 0
-      let (_, live) = pageOf("feedback", clock)
+      let (_, live) = pageOf("feedback")
       check live.expiredBadge(InboxT0) == ""
       check live.expiredBadge(InboxT0 + 3_600_000) == ExpiredBadge
       expired.dispose()
@@ -526,9 +532,11 @@ suite "no write reaches anything but the seam":
 
 suite "the viewing heartbeat":
   test "sent while the page is visible, every twenty seconds, and never after it is left":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let clock = newTestClock(0)
-      let (source, vm) = pageOf("question", clock)
+      let (source, vm) = pageOf("question")
       clock.advance(60_000)
       check vm.heartbeats == 0          # not shown yet
       vm.setVisible(true)
@@ -554,10 +562,12 @@ suite "the viewing heartbeat":
       disposeRoot()
 
   test "an inbox's page beats only while the host shows it":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let clock = newTestClock(0)
       let source = ScriptedActionSource(inboxFixture("populated"))
-      let inbox = newInboxVM(source, clock = clock, showPages = true)
+      let inbox = newInboxVM(source, showPages = true)
       inbox.load()
       check inbox.next()
       clock.advance(60_000)
@@ -627,3 +637,110 @@ suite "an agent's approval request (CTF-M13)":
     check sudoDecided
     check source.sent.len == 1
     check source.sent[0].scope == asSudo
+
+proc feedbackDue(expiresAtMs: int64): RecordingSource =
+  ## A source serving one feedback request whose deadline is `expiresAtMs`.
+  RecordingSource(label: "recording", detail: InboxItemDetail(
+    itemId: "item-feedback", sessionId: "s-feedback", kind: ikAsyncFeedback,
+    feedback: FeedbackRequest(id: "fb-1", taskId: "t-1",
+                              feedbackType: ftQuestion,
+                              expiresAtMs: expiresAtMs)))
+
+suite "one clock: nim-everywhere's":
+  test "one fake clock moves a page's readiness marks and its heartbeat":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    let f = itemFixture("question")
+    var detail: InboxItemDetail
+    f.source.loadInboxItemDetail(f.item, proc(answer: DataResult[InboxItemDetail]) =
+      detail = answer.value)
+    var shownAt: int64
+    var beats: seq[int]
+    createRoot proc(disposeRoot: proc()) =
+      let pending = newPendingDataSource()
+      let vm = newInboxItemVM(pending, f.item, f.sessionId)
+      vm.load()
+      clock.advance(15)
+      pending.pendingItemDetails[0](success(detail))
+      shownAt = vm.readiness.completeAt("inbox-item")
+      vm.setVisible(true)
+      beats.add vm.heartbeats
+      clock.advance(ViewingHeartbeatMs - 1)
+      beats.add vm.heartbeats
+      clock.advance(1)
+      beats.add vm.heartbeats
+      clock.advance(2 * ViewingHeartbeatMs)
+      beats.add vm.heartbeats
+      vm.dispose()
+      clock.advance(2 * ViewingHeartbeatMs)
+      beats.add vm.heartbeats
+      disposeRoot()
+    check shownAt == 15
+    check beats == @[1, 1, 2, 4, 4]
+
+  test "an inbox's pages, built with no clock, beat on the installed one":
+    let clock = newFakeAsyncContext()
+    clock.install()
+    defer: clock.uninstall()
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedActionSource(inboxFixture("populated"))
+      let inbox = newInboxVM(source, showPages = true)
+      inbox.load()
+      check inbox.next()
+      inbox.setPagesVisible(true)
+      check inbox.page.heartbeats == 1
+      clock.advance(ViewingHeartbeatMs)
+      check inbox.page.heartbeats == 2
+      inbox.setPagesVisible(false)
+      clock.advance(ViewingHeartbeatMs)
+      check inbox.page.heartbeats == 2
+      inbox.dispose()
+      disposeRoot()
+
+  test "submit without a moment judges expiry at the fake clock's":
+    let clock = newFakeAsyncContext()
+    clock.nowMs = InboxT0
+    clock.install()
+    defer: clock.uninstall()
+    createRoot proc(disposeRoot: proc()) =
+      let (source, expired) = pageOf("feedback-expired")
+      expired.setText("No, leave it out of the notes.")
+      check not expired.submit()
+      check expired.validation.val == ExpiredText
+      check source.record.len == 0
+      let (live, open) = pageOf("feedback")
+      open.setText("Yes, keep it in the release notes.")
+      check open.submit()
+      check open.validation.val == ""
+      check live.record.len == 1
+      expired.dispose()
+      open.dispose()
+      disposeRoot()
+
+  test "with no fake clock installed, submit judges expiry at the host's clock":
+    # The production default, so this case reads the host's wall clock; the
+    # two deadlines are a century apart, so no run can fall between them.
+    check currentFakeContext().isNil
+    let past = feedbackDue(978_307_200_000'i64)      # 2001-01-01T00:00:00Z
+    let future = feedbackDue(4_102_444_800_000'i64)  # 2100-01-01T00:00:00Z
+    var refused, accepted: bool
+    var refusal: string
+    createRoot proc(disposeRoot: proc()) =
+      let late = newInboxItemVM(past, InboxItemRef(id: "item-feedback"), "s-feedback")
+      late.load()
+      late.setText("Keep it.")
+      refused = not late.submit()
+      refusal = late.validation.val
+      let early = newInboxItemVM(future, InboxItemRef(id: "item-feedback"), "s-feedback")
+      early.load()
+      early.setText("Keep it.")
+      accepted = early.submit()
+      late.dispose()
+      early.dispose()
+      disposeRoot()
+    check refused
+    check refusal == ExpiredText
+    check past.sent.len == 0
+    check accepted
+    check future.sent.len == 1
