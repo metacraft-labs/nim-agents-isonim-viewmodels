@@ -57,6 +57,11 @@
 ## The feed holds no presentation state: what the reader sets (the
 ## platforms switched on, filters, open rows) is each surface's.
 ##
+## **Reacting to the data.** A surface that acts when the data changes does
+## so with an effect over `generation` (tracked) made under its own owner,
+## so the reaction ends with the surface. The feed keeps no list of its
+## readers; the deprecated `listen` is such an effect in a root of its own.
+##
 ## **Cost of a read.** A panel lists hundreds of tests on several platforms
 ## and asks these rules once per cell, so a read between two changes of the
 ## data must not redo the catalog's merge. The merged catalog (`tests`), its
@@ -67,6 +72,7 @@
 import std/[sets, strutils, tables]
 import isonim/core/[signals, computation]
 from isonim/core/batch import untrack
+from isonim/core/owner import createRoot, runWithOwner
 import isonim/viewmodel
 import nim_agents/agent_harbor/[operator_actions, review_record]
 import nim_agents/agent_harbor/test_runs
@@ -115,7 +121,8 @@ type
       ## One per run followed; closed by the next `load` and by `close`.
     resets: SourceFeed[StreamReset]
     lost: seq[(string, string)]   ## run id, reason: streams lost and not resumed
-    listeners: seq[(int, FeedListener)]
+    listenRoots: Table[int, proc()]
+      ## The deprecated `listen`'s roots, by id, as their disposals.
     nextListener: int
     revision*: Signal[int]
       ## Moves whenever the data changes.
@@ -207,24 +214,43 @@ proc newTestRunFeed*(source: AgentHarborDataSource; scope: ReviewScope;
 proc tracker*(feed: TestRunFeed): ActionTracker = feed.tracker
 proc source*(feed: TestRunFeed): AgentHarborDataSource = feed.source
 
-proc listen*(feed: TestRunFeed; listener: FeedListener): int =
-  ## Calls `listener` after every change of the feed's data; returns the id
-  ## `unlisten` takes.
+proc listen*(feed: TestRunFeed; listener: FeedListener): int {.deprecated:
+    "make an effect over the feed's `generation` under your own owner".} =
+  ## Calls `listener` after each write or batch that changed the feed's
+  ## data (once for all the changes it made, when it has ended), never on
+  ## registering; returns the id `unlisten` takes.
+  ##
+  ## Deprecated: a reader of the feed reacts to its data with an effect of
+  ## its own over `generation`, which ends with the reader's owner. This is
+  ## that effect, in a root with no owner: it lives until `unlisten`,
+  ## whatever owner was current when it was registered.
   inc feed.nextListener
-  feed.listeners.add (feed.nextListener, listener)
-  feed.nextListener
+  let id = feed.nextListener
+  let f = feed
+  runWithOwner(nil, proc() =
+    createRoot proc(dispose: proc()) =
+      f.listenRoots[id] = dispose
+      var first = true
+      createEffect proc() =
+        # Tracked: `revision` moves exactly when the data changes.
+        discard f.revision.val
+        if first:
+          first = false
+        else:
+          untrack(listener))
+  id
 
-proc unlisten*(feed: TestRunFeed; id: int) =
-  var kept: seq[(int, FeedListener)]
-  for (i, l) in feed.listeners:
-    if i != id: kept.add (i, l)
-  feed.listeners = kept
+proc unlisten*(feed: TestRunFeed; id: int) {.deprecated:
+    "make an effect over the feed's `generation` under your own owner".} =
+  ## Ends the listener `id`; nothing for an id that is not listening.
+  var dispose: proc()
+  if feed.listenRoots.pop(id, dispose): dispose()
 
 proc changed(feed: TestRunFeed) =
+  ## The data changed: every reader of `revision` (the memoized reads, the
+  ## surfaces' effects) runs again once the write or the batch has ended.
   inc feed.generation
   feed.revision.val = feed.revision.val + 1
-  let listeners = feed.listeners
-  for (_, l) in listeners: l()
 
 # ---------------------------------------------------------------------------
 # Loading

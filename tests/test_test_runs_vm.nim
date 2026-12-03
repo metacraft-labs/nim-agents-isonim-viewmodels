@@ -1215,7 +1215,13 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       vm.dispose()
       disposeRoot()
 
-  test "a reload started from inside a catalog's fold settles on the reload's answers":
+  test "a reload started by a listener while a catalog answers settles on the reload's answers":
+    # The listener runs when the batch that folded the first catalog ends:
+    # no longer inside the fold itself (nothing outside the feed runs
+    # there), but still inside that catalog's answer, before the source's
+    # callback returns, so the reload re-enters the catalogs' fan-out
+    # while it is delivering. The next case reaches the same point through
+    # an effect over `generation`, the path that replaces `listen`.
     createRoot proc(disposeRoot: proc()) =
       let expected = testsOver("populated").testCount
       let source = testRunsFixture("populated")
@@ -1235,6 +1241,49 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       vm.dispose()
       disposeRoot()
 
+  test "a reload started by an effect over the feed's data while a catalog answers settles on the reload's answers":
+    # The case above, through the path that replaces `listen`: an effect
+    # of the reader's own over `generation`. It runs when the batch that
+    # folded the first catalog ends, which is still inside that catalog's
+    # answer (the source's callback has not returned), so the reload
+    # re-enters the catalogs' fan-out while it is delivering. The answers
+    # still held for the first load must then fold nothing.
+    createRoot proc(disposeRoot: proc()) =
+      let expected = testsOver("populated").testCount
+      let source = heldReads("populated")
+      source.holdCatalogs = true
+      let vm = newTestRunsVM(source, testRunsScope())
+      let feed = vm.feed
+      var answering = false
+      var reloads = 0
+      var reloadedWhileAnswering = false
+      createEffect proc() =
+        discard feed.generation
+        untrack proc() =
+          if reloads == 0 and feed.catalogs.len > 0 and feed.catalogs[0].loaded:
+            inc reloads
+            reloadedWhileAnswering = answering
+            feed.load()
+      vm.load()
+      let offered = feed.offers.len
+      check offered > 1
+      check source.catalogs.len == offered
+      answering = true
+      source.catalogs[0]()
+      answering = false
+      check reloads == 1
+      check reloadedWhileAnswering
+      check source.catalogs.len == 2 * offered
+      for i in 1 ..< offered: source.catalogs[i]()
+      for c in feed.catalogs: check not c.loaded
+      for i in offered ..< 2 * offered: source.catalogs[i]()
+      check vm.state == asReady
+      check feed.catalogs.len == offered
+      for c in feed.catalogs: check c.loaded
+      check vm.testCount == expected
+      vm.dispose()
+      disposeRoot()
+
   test "a feed loaded again after close follows no resets":
     createRoot proc(disposeRoot: proc()) =
       let source = ScriptedTestRunSource(testRunsFixture("finished"))
@@ -1246,6 +1295,140 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       feed.load()
       check feed.state.val == asReady
       check source.resetSubscribers.activeCount == 0
+      disposeRoot()
+
+proc recordAgainScript(source: ScriptedTestRunSource) =
+  ## The recorded run Shift+open starts on Linux: the depth test fails, its
+  ## trace starts and is created, the run finishes.
+  source.startScript = @[
+    runStartedEvent("", LinuxX86, "reprobuild", "pytest"),
+    testStartedEvent("", LinuxX86, depth),
+    testFinishedEvent("", LinuxX86, depth, "failed", 20),
+    traceStartedEvent("", LinuxX86, depth, "ct-pytest"),
+    traceCreatedEvent("", LinuxX86, depth, SecondTraceId),
+    runFinishedEvent("", LinuxX86)]
+
+suite "the panel follows its feed's data through an effect":
+  # The panel's waiting opens are checked by an effect over the feed's
+  # data, owned by the panel: it runs once a write or a batch that changed
+  # the data has ended, and not after the panel is disposed.
+
+  test "a trace created inside a batch is opened once, when the batch ends":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = testsOver("recorded")
+      let source = vm.scripted
+      source.recordAgainScript()
+      vm.shiftHeld.val = true
+      check vm.open(depth, LinuxKey)
+      check vm.waitingToOpen == 1
+      for _ in 1 .. 3: check source.playNext()
+      batch proc() =
+        check source.playNext()   # trace-started
+        check source.playNext()   # trace-created
+        # Still inside the batch: the effect has not run yet.
+        check vm.waitingToOpen == 1
+        check vm.traceRequests.val == 0
+      check vm.waitingToOpen == 0
+      check vm.traceRequests.val == 1
+      check vm.requestedTrace.val.reference.id == SecondTraceId
+      source.playAll()
+      check vm.traceRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "a panel disposed while an open waits asks nothing when its trace is created":
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedTestRunSource(testRunsFixture("recorded"))
+      let feed = newTestRunFeed(source, testRunsScope())
+      let vm = newTestRunsVM(source, testRunsScope(), feed = feed)
+      let other = newTestRunsVM(source, testRunsScope(), feed = feed)
+      feed.load()
+      source.recordAgainScript()
+      vm.shiftHeld.val = true
+      check vm.open(depth, LinuxKey)
+      check vm.waitingToOpen == 1
+      vm.dispose()
+      # The shared feed is still open: the run's events still reach it.
+      source.playAll()
+      check feed.cellOf(depth, LinuxKey).trace.endsWith(SecondTraceId)
+      check vm.traceRequests.val == 0
+      check other.traceRequests.val == 0
+      other.dispose()
+      feed.close()
+      disposeRoot()
+
+suite "the deprecated listen, over an effect":
+  test "a batch of changes calls a listener once, after it ends":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = testsOver("recorded")
+      let source = vm.scripted
+      let feed = vm.feed
+      source.recordAgainScript()
+      vm.shiftHeld.val = true
+      check vm.open(depth, LinuxKey)
+      var heard = 0
+      var seen = -1
+      let id = feed.listen(proc() =
+        inc heard
+        seen = feed.generation)
+      let before = feed.generation
+      check heard == 0   # never on registering
+      batch proc() =
+        check source.playNext()   # run-started
+        check source.playNext()   # test-started
+        check source.playNext()   # test-finished
+        check heard == 0
+      check heard == 1
+      # Called after the batch: every change of it is folded.
+      check feed.generation > before
+      check seen == feed.generation
+      feed.unlisten(id)
+      vm.dispose()
+      disposeRoot()
+
+  test "a listener hears each event outside a batch, and nothing after unlisten":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = testsOver("recorded")
+      let source = vm.scripted
+      let feed = vm.feed
+      source.recordAgainScript()
+      vm.shiftHeld.val = true
+      check vm.open(depth, LinuxKey)
+      var heard = 0
+      let id = feed.listen(proc() = inc heard)
+      check heard == 0
+      check source.playNext()
+      check heard == 1
+      check source.playNext()
+      check heard == 2
+      feed.unlisten(id)
+      feed.unlisten(id)       # a second time: nothing
+      feed.unlisten(id + 1000) # an id never given: nothing
+      source.playAll()
+      check heard == 2
+      check vm.traceRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "a listener outlives the owner it was registered under, until unlisten":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = testsOver("recorded")
+      let source = vm.scripted
+      let feed = vm.feed
+      source.recordAgainScript()
+      vm.shiftHeld.val = true
+      check vm.open(depth, LinuxKey)
+      var heard = 0
+      var id = 0
+      createRoot proc(disposeInner: proc()) =
+        id = feed.listen(proc() = inc heard)
+        disposeInner()
+      check source.playNext()
+      check heard == 1
+      feed.unlisten(id)
+      check source.playNext()
+      check heard == 1
+      vm.dispose()
       disposeRoot()
 
 suite "readiness marks":

@@ -48,6 +48,7 @@
 
 import std/[sets, strutils, tables]
 import isonim/core/[signals, owner, computation]
+from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/agent_harbor/[test_runs, trace_links]
 import ./data_source
@@ -165,7 +166,6 @@ type
   TestRunsVM* = ref object of ViewModel
     feed: TestRunFeed
     ownsFeed: bool
-    listener: int
     runId*: string
     serverOrigin*: string
     disabled: HashSet[string]
@@ -219,9 +219,15 @@ proc newTestRunsVM*(source: AgentHarborDataSource; scope: ReviewScope; runId = "
       placement: createSignal(PlacementContext()), refusal: createSignal(""),
       requestedTrace: createSignal(TraceRequest()), traceRequests: createSignal(0),
       requestedFile: createSignal(""), fileRequests: createSignal(0))
-    vm.listener = f.listen(proc() = vm.checkPendingOpens())
+    # The opens waiting for their recording are checked by an effect over
+    # the feed's data, the panel's own: it runs once each write or batch
+    # that changed the data has ended, and is disposed with the panel. The
+    # check runs untracked, so neither the request it writes nor the
+    # placement it reads runs the effect again.
+    createEffect proc() =
+      discard f.generation
+      untrack(proc() = vm.checkPendingOpens())
     onCleanup proc() =
-      f.unlisten(vm.listener)
       if vm.ownsFeed: f.close()
     vm
 
@@ -729,7 +735,8 @@ proc open*(vm: TestRunsVM; testId, platform: string; redirected = false): bool =
 
 proc checkPendingOpens(vm: TestRunsVM) =
   ## A recorded run asked for by `open`: once its trace is created, the
-  ## host is asked to open it; a recording not kept ends the wait.
+  ## host is asked to open it; a recording not kept ends the wait. Run by
+  ## `open` and by the panel's effect over the feed's data.
   if vm.pendingOpens.len == 0: return
   var kept: seq[PendingOpen]
   for p in vm.pendingOpens:
