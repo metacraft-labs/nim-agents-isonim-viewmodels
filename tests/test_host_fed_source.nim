@@ -1194,3 +1194,188 @@ suite "a followed session's connection, fed by its host":
       disposeRoot()
     check badges == @["Disconnected", "Connecting", "Connected", "Reconnecting",
                       "Connected"]
+
+# ---------------------------------------------------------------------------
+# Closing ends the subscriptions it held
+# ---------------------------------------------------------------------------
+
+type Counted = ref object
+  calls: int
+  connections: seq[SessionConnection]
+
+proc counting[T](counted: Counted): FeedCallback[T] =
+  result = proc(answer: DataResult[T]): ProgressDelivery =
+    inc counted.calls
+    when T is SessionConnection:
+      if answer.ok: counted.connections.add answer.value
+    pdApplied
+
+suite "closing a window's source ends its subscriptions":
+  test "every handle made before close reads inactive, and nothing reaches it after":
+    let asked = SessionsAsked()
+    let inbox = InboxAsked()
+    let source = newHostFedDataSource(asker(Asked()), inbox = inbox.inboxAsker,
+                                      sessions = sessionAsker(asked))
+    let counted = Counted()
+    let frames = source.subscribeFleetFrames(counting[FleetFrame](counted))
+    let resets = source.subscribeResets(counting[StreamReset](counted))
+    let notices = source.subscribeInboxNotices(counting[InboxNotice](counted))
+    let sessionResets = source.subscribeSessionResets(sessionA,
+      counting[StreamReset](counted))
+    let followed = source.subscribeSessionConnection(sessionA,
+      counting[SessionConnection](counted))
+    let neverFollowed = source.subscribeSessionConnection(newId,
+      counting[SessionConnection](counted))
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    let follow = asked.follows[0].follow
+    # The control: every handle is active while the source is open.
+    let activeBefore = frames.active and resets.active and notices.active and
+      sessionResets.active and followed.active and neverFollowed.active
+    let callsBefore = counted.calls
+    source.close()
+    let callsAtClose = counted.calls
+    let ended = [frames.active, resets.active, notices.active,
+                 sessionResets.active, followed.active, neverFollowed.active]
+    # Every kind of message a host posts, after the close.
+    discard source.deliver(viaIpc(created(newId, "e1-49")))
+    discard source.deliver(viaIpc(resync("e1-50")))
+    discard source.deliver(viaIpc(inboxFrame("changed",
+      """{"reasons":["cursor"],"cursors":[]}""", "e:1")))
+    discard source.deliver(viaIpc(sessionMessage(hmConnected, sessionA, follow)))
+    discard source.deliver(viaIpc(sessionFrame(sessionA, follow, 1)))
+    discard source.tick(nowMs = 2_000_000_000_000)
+    check activeBefore
+    check callsBefore == 1                      # the load's scConnecting
+    # The close told the followed session's subscriber it is disconnected,
+    # once; the never-followed session was already disconnected.
+    check callsAtClose == 2
+    check counted.connections == @[scConnecting, scDisconnected]
+    check ended == [false, false, false, false, false, false]
+    check counted.calls == callsAtClose
+    # Cancelling an ended handle is harmless and leaves it ended.
+    frames.cancel()
+    resets.cancel()
+    notices.cancel()
+    sessionResets.cancel()
+    followed.cancel()
+    neverFollowed.cancel()
+    check not frames.active and not followed.active
+    check counted.calls == callsAtClose
+
+  test "a subscriber that cancels its own handle in the close's delivery is safe":
+    let asked = SessionsAsked()
+    let source = newHostFedDataSource(asker(Asked()), sessions = sessionAsker(asked))
+    var told: seq[SessionConnection]
+    var own: Subscription[SessionConnection]
+    var cancelledInside = false
+    own = source.subscribeSessionConnection(sessionA, proc(
+        answer: DataResult[SessionConnection]): ProgressDelivery =
+      if answer.ok: told.add answer.value
+      if answer.ok and answer.value == scDisconnected:
+        own.cancel()
+        own.cancel()
+        cancelledInside = true
+      pdApplied)
+    let other = source.subscribeSessionConnection(sessionA, proc(
+        answer: DataResult[SessionConnection]): ProgressDelivery =
+      if answer.ok: told.add answer.value
+      pdApplied)
+    source.loadSessionEvents(sessionA, Loaded().loadInto)
+    source.close()
+    let ownEnded = not own.active
+    let otherEnded = not other.active
+    own.cancel()
+    other.cancel()
+    check cancelledInside
+    check told == @[scConnecting, scConnecting, scDisconnected, scDisconnected]
+    check ownEnded
+    # The close ended the other subscriber's handle too, though it never
+    # cancelled it itself.
+    check otherEnded
+    check not own.active and not other.active
+
+  test "a feed over the source reads unsubscribed after close":
+    var before, after, afterOwnClose = true
+    createRoot proc(disposeRoot: proc()) =
+      let source = newHostFedDataSource(asker(Asked()))
+      let feed = newSourceFeed[FleetFrame]()
+      feed.openFleetFrames(source, proc(frame: FleetFrame): bool = true)
+      before = feed.subscribed
+      source.close()
+      after = feed.subscribed
+      feed.close()
+      afterOwnClose = feed.subscribed
+      disposeRoot()
+    check before
+    check not after
+    check not afterOwnClose
+
+  test "a subscription made after close is ended at once and answers nothing":
+    # Both shapes of the source: with every host request (the session and
+    # inbox subscriptions take the source's own paths) and with none (they
+    # fall back to the base source's, which never ends a handle or answers
+    # that the source does not provide the events).
+    let asked = SessionsAsked()
+    let inbox = InboxAsked()
+    let full = newHostFedDataSource(asker(Asked()), inbox = inbox.inboxAsker,
+                                    sessions = sessionAsker(asked))
+    let bare = newHostFedDataSource(asker(Asked()))
+    let counted = Counted()
+    # The control: the same subscriptions, made before the close, are active.
+    var activeBefore = true
+    for source in [full, bare]:
+      let handles = [
+        source.subscribeFleetFrames(counting[FleetFrame](counted)).active,
+        source.subscribeResets(counting[StreamReset](counted)).active,
+        source.subscribeSessionResets(sessionA,
+          counting[StreamReset](counted)).active,
+        source.subscribeSessionConnection(sessionA,
+          counting[SessionConnection](counted)).active]
+      for active in handles: activeBefore = activeBefore and active
+    activeBefore = activeBefore and full.subscribeInboxNotices(
+      counting[InboxNotice](counted)).active
+    let followsBefore = inbox.follows
+    full.close()
+    bare.close()
+    var after: seq[bool]
+    for source in [full, bare]:
+      after.add source.subscribeFleetFrames(counting[FleetFrame](counted)).active
+      after.add source.subscribeResets(counting[StreamReset](counted)).active
+      after.add source.subscribeInboxNotices(counting[InboxNotice](counted)).active
+      after.add source.subscribeSessionResets(sessionA,
+        counting[StreamReset](counted)).active
+      after.add source.subscribeSessionConnection(sessionA,
+        counting[SessionConnection](counted)).active
+    let callsAfterSubscribing = counted.calls
+    discard full.deliver(viaIpc(created(newId, "e1-49")))
+    discard full.deliver(viaIpc(resync("e1-50")))
+    discard full.deliver(viaIpc(inboxFrame("changed",
+      """{"reasons":["cursor"],"cursors":[]}""", "e:1")))
+    discard full.tick(nowMs = 2_000_000_000_000)
+    check activeBefore
+    check followsBefore == 1
+    check after == newSeq[bool](10)
+    # Nothing answered the late subscribers, not even an error, and the host
+    # was not asked to follow the inbox again.
+    check callsAfterSubscribing == 0
+    check counted.calls == 0
+    check inbox.follows == followsBefore
+
+  test "a subscriber that closes the source mid-delivery stops the later ones":
+    # Nothing is delivered after close, including the rest of the delivery
+    # the close happened in.
+    let source = newHostFedDataSource(asker(Asked()))
+    var seen: seq[string]
+    let first = source.subscribeFleetFrames(proc(
+        answer: DataResult[FleetFrame]): ProgressDelivery =
+      seen.add "first"
+      source.close()
+      pdApplied)
+    let second = source.subscribeFleetFrames(proc(
+        answer: DataResult[FleetFrame]): ProgressDelivery =
+      seen.add "second"
+      pdApplied)
+    discard source.deliver(viaIpc(created(newId, "e1-49")))
+    check seen == @["first"]
+    check not first.active and not second.active
+    check second.refused == 1

@@ -461,6 +461,13 @@ proc endedProgressSubscription*(callback: ProgressCallback;
   ## `endedSubscription` for progress events.
   endedSubscription[ProgressEvent](callback, error)
 
+proc closedSubscription*[T](): Subscription[T] =
+  ## An ended subscription that never delivers: what a closed source returns
+  ## to a subscriber that comes after the close. It reads `active == false`
+  ## at once and, unlike `endedSubscription`, answers nothing, since nothing
+  ## is delivered after a source closes. The source does not hold it.
+  Subscription[T](cancelled: true)
+
 proc prune[T](subscribers: var Subscribers[T]) =
   var kept: seq[Subscription[T]]
   for subscription in subscribers.subscriptions:
@@ -475,6 +482,17 @@ proc subscribe*[T](subscribers: var Subscribers[T];
   subscribers.prune()
   result = newSubscription[T](callback)
   subscribers.subscriptions.add result
+
+proc endAll*[T](subscribers: var Subscribers[T]) =
+  ## Ends every subscription held and forgets them: what a source does to
+  ## its subscribers when it closes. Each handle then reads `active == false`
+  ## (its stream ended), and nothing delivered through it reaches its
+  ## subscriber; a later `cancel` on it does nothing, since `cancel` is
+  ## idempotent. Safe inside a delivery: `deliver` has already taken the
+  ## callback it is calling.
+  for subscription in subscribers.subscriptions:
+    subscription.cancel()
+  subscribers.subscriptions = @[]
 
 proc activeCount*[T](subscribers: Subscribers[T]): int =
   ## The subscriptions still active.

@@ -313,13 +313,19 @@ proc subscribeResets*(f: var SessionFollows; id: string;
   f.resets.mgetOrPut(id, Subscribers[StreamReset]()).subscribe(callback)
 
 proc clear*(f: var SessionFollows) =
-  ## Forgets every session and every subscriber (the source closed). Each
-  ## session subscriber whose session was in another state is told first
-  ## that it is disconnected; nothing is delivered after.
+  ## Forgets every session and ends every subscription (the source closed).
+  ## Each session subscriber whose session was in another state is told
+  ## first that it is disconnected; nothing is delivered after, and every
+  ## handle reads inactive.
   var before: seq[(string, SessionConnection)]
   for id in f.connectionSubscribers.keys: before.add (id, f.connection(id))
   f.sessions.clear()
   f.unreadable.clear()
   for (id, state) in before: f.tell(id, state)
+  # Each subscription is ended, not only forgotten, so its handle reads
+  # inactive; a subscriber that cancelled its own in the delivery above is
+  # ended twice, which `cancel` allows.
+  for subscribers in f.resets.mvalues: subscribers.endAll()
+  for subscribers in f.connectionSubscribers.mvalues: subscribers.endAll()
   f.resets.clear()
   f.connectionSubscribers.clear()

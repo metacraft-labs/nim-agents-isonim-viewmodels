@@ -74,8 +74,9 @@
 ## connection that delivered a frame resets the wait.
 ##
 ## **Closing.** `close()` returns at once: it tells the workers to stop and
-## drops the subscribers, and nothing is delivered after it. A worker inside
-## a blocking read leaves at that read's deadline (the feed's
+## ends every subscription (each handle then reads inactive), and nothing is
+## delivered after it; a subscription made after it is ended at once. A
+## worker inside a blocking read leaves at that read's deadline (the feed's
 ## `readTimeoutMs`, a load's control deadline); the source keeps it, and its
 ## channel, until it has, and joins it then.
 ##
@@ -987,8 +988,10 @@ proc pump*(source: LiveDataSource): int =
   if not source.closed: source.joinEndedSessions()
 
 proc close*(source: LiveDataSource) =
-  ## Stops the source: nothing is delivered after it returns, and waiting
-  ## loads are never answered. It does not wait for a worker's blocking read.
+  ## Stops the source: nothing is delivered after it returns, every
+  ## subscription it held is ended (each handle reads inactive), as is every
+  ## one made after it, and waiting loads are never answered. It does not
+  ## wait for a worker's blocking read.
   if source.closed: return
   source.closed = true
   source.shared.stop.store(true)
@@ -997,9 +1000,11 @@ proc close*(source: LiveDataSource) =
   source.pendingPosts.clear()
   source.pendingActions.clear()
   source.refusedActions = @[]
-  source.frameSubscribers = Subscribers[FleetFrame]()
-  source.resetSubscribers = Subscribers[StreamReset]()
-  source.noticeSubscribers = Subscribers[InboxNotice]()
+  # Ending, not just dropping, the subscriptions: a subscriber's handle then
+  # reads inactive, so it can tell a closed source from a quiet one.
+  source.frameSubscribers.endAll()
+  source.resetSubscribers.endAll()
+  source.noticeSubscribers.endAll()
   source.follows.clear()
   var streams = source.streams
   var halts: seq[ptr Atomic[bool]]
@@ -1032,10 +1037,14 @@ method loadFleet*(source: LiveDataSource; done: FleetCallback) =
 
 method subscribeFleetFrames*(source: LiveDataSource;
     callback: FeedCallback[FleetFrame]): Subscription[FleetFrame] =
+  ## The fleet's frames, from `pump()`; once closed, an ended handle.
+  if source.closed: return closedSubscription[FleetFrame]()
   source.frameSubscribers.subscribe(callback)
 
 method subscribeResets*(source: LiveDataSource;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
+  ## Told when the source starts over; once closed, an ended handle.
+  if source.closed: return closedSubscription[StreamReset]()
   source.resetSubscribers.subscribe(callback)
 
 # ---------------------------------------------------------------------------
@@ -1091,7 +1100,9 @@ method postInboxCursor*(source: LiveDataSource; name: string;
 
 method subscribeInboxNotices*(source: LiveDataSource;
     callback: FeedCallback[InboxNotice]): Subscription[InboxNotice] =
-  ## Starts the inbox stream with its first subscriber.
+  ## Starts the inbox stream with its first subscriber; once closed, an
+  ## ended handle.
+  if source.closed: return closedSubscription[InboxNotice]()
   source.startInboxStream()
   source.noticeSubscribers.subscribe(callback)
 
@@ -1162,7 +1173,8 @@ proc followedLive*(source: LiveDataSource; sessionId: string): bool =
 method subscribeSessionResets*(source: LiveDataSource; sessionId: string;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
   ## Told when session `sessionId` is read again from its start (its stream
-  ## reconnected and its count changed).
+  ## reconnected and its count changed); once closed, an ended handle.
+  if source.closed: return closedSubscription[StreamReset]()
   source.follows.subscribeResets(sessionId, callback)
 
 method sessionConnection*(source: LiveDataSource;
@@ -1177,10 +1189,9 @@ method subscribeSessionConnection*(source: LiveDataSource; sessionId: string;
   ## Told each time the state of the source's connection for session
   ## `sessionId` changes, from `pump()`, `loadSessionEvents` and
   ## `unfollowSession`; `close` tells each subscriber whose session was in
-  ## another state that it is disconnected, and nothing after.
-  if source.closed:
-    return procCall subscribeSessionConnection(AgentHarborDataSource(source),
-                                               sessionId, callback)
+  ## another state that it is disconnected, and nothing after. Once closed,
+  ## an ended handle.
+  if source.closed: return closedSubscription[SessionConnection]()
   source.follows.subscribeConnection(sessionId, callback)
 
 # ---------------------------------------------------------------------------

@@ -10,8 +10,8 @@
 ## closure records its failure in a global and the case still reports OK, so
 ## each case collects what it saw and asserts afterwards.
 ##
-## When no `ah` binary is available every case is skipped with the reason
-## printed. Native only.
+## When no `ah` binary is available every case that needs a server is
+## skipped with the reason printed. Native only.
 
 import std/[monotimes, net, os, sequtils, strutils, times, unittest]
 import isonim/core/[owner, signals]
@@ -60,6 +60,12 @@ proc createSession(server: RealServer): string =
   created.sessionIds[0]
 
 let binary = serverBinary()
+
+proc counting[T](calls: ref int): FeedCallback[T] =
+  ## A subscriber that only counts what reaches it.
+  result = proc(answer: DataResult[T]): ProgressDelivery =
+    inc calls[]
+    pdUnchanged
 
 template needsServer(body: untyped) =
   if binary.len == 0:
@@ -331,3 +337,64 @@ suite "LiveDataSource":
       check closeMs < 500
       check source.stopped
       sub.cancel()
+
+  test "closing ends every subscription it held (no server needed)":
+    # The address has no server: the workers keep failing to connect, which
+    # is all this case needs; it never waits on them.
+    let source = newLiveDataSource("http://127.0.0.1:" & $freePort().int,
+      apiKeyAuth(apiKey), readTimeoutMs = 1000, minBackoffMs = 50,
+      maxBackoffMs = 200)
+    let calls = new int
+    var connections: seq[SessionConnection]
+    let frames = source.subscribeFleetFrames(counting[FleetFrame](calls))
+    let resets = source.subscribeResets(counting[StreamReset](calls))
+    let notices = source.subscribeInboxNotices(counting[InboxNotice](calls))
+    let sessionResets = source.subscribeSessionResets("s1",
+      counting[StreamReset](calls))
+    let connection = source.subscribeSessionConnection("s1", proc(
+        answer: DataResult[SessionConnection]): ProgressDelivery =
+      inc calls[]
+      if answer.ok: connections.add answer.value
+      pdApplied)
+    source.loadSessionEvents("s1", proc(a: DataResult[SessionEventHistory]) =
+      inc calls[])
+    let activeBefore = frames.active and resets.active and notices.active and
+      sessionResets.active and connection.active
+    source.close()
+    let callsAtClose = calls[]
+    let ended = [frames.active, resets.active, notices.active,
+                 sessionResets.active, connection.active]
+    let pumped = source.pump()
+    frames.cancel()
+    resets.cancel()
+    notices.cancel()
+    sessionResets.cancel()
+    connection.cancel()
+    check activeBefore
+    check ended == [false, false, false, false, false]
+    check connections.len > 0 and connections[^1] == scDisconnected
+    check pumped == 0
+    check calls[] == callsAtClose
+    check not connection.active
+
+  test "a subscription made after close is ended at once and answers nothing (no server needed)":
+    let source = newLiveDataSource("http://127.0.0.1:" & $freePort().int,
+      apiKeyAuth(apiKey), readTimeoutMs = 1000, minBackoffMs = 50,
+      maxBackoffMs = 200)
+    let calls = new int
+    # The control: a subscription made while the source is open is active.
+    let before = source.subscribeFleetFrames(counting[FleetFrame](calls))
+    let activeBefore = before.active
+    source.close()
+    let after = [
+      source.subscribeFleetFrames(counting[FleetFrame](calls)).active,
+      source.subscribeResets(counting[StreamReset](calls)).active,
+      source.subscribeInboxNotices(counting[InboxNotice](calls)).active,
+      source.subscribeSessionResets("s1", counting[StreamReset](calls)).active,
+      source.subscribeSessionConnection("s1",
+        counting[SessionConnection](calls)).active]
+    let pumped = source.pump()
+    check activeBefore
+    check after == [false, false, false, false, false]
+    check pumped == 0
+    check calls[] == 0

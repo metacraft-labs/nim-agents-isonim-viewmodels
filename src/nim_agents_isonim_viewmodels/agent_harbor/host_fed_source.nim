@@ -352,8 +352,10 @@ proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
   true
 
 proc close*(source: HostFedDataSource) =
-  ## Stops the source: nothing is delivered after it returns, waiting loads
-  ## are never answered, and nothing more is asked of the host.
+  ## Stops the source: nothing is delivered after it returns, every
+  ## subscription it held is ended (each handle reads inactive), as is every
+  ## one made after it, waiting loads are never answered, and nothing more
+  ## is asked of the host.
   if source.closed: return
   source.closed = true
   source.pendingLoads.clear()
@@ -361,9 +363,11 @@ proc close*(source: HostFedDataSource) =
   source.pendingPosts.clear()
   source.pendingActions.clear()
   source.refusedActions = @[]
-  source.frameSubscribers = Subscribers[FleetFrame]()
-  source.resetSubscribers = Subscribers[StreamReset]()
-  source.noticeSubscribers = Subscribers[InboxNotice]()
+  # Ending, not just dropping, the subscriptions: a subscriber's handle then
+  # reads inactive, so it can tell a closed source from a quiet one.
+  source.frameSubscribers.endAll()
+  source.resetSubscribers.endAll()
+  source.noticeSubscribers.endAll()
   source.follows.clear()
   var follows: seq[(string, int)]
   for id, follow in source.followIds: follows.add (id, follow)
@@ -383,10 +387,14 @@ method loadFleet*(source: HostFedDataSource; done: FleetCallback) =
 
 method subscribeFleetFrames*(source: HostFedDataSource;
     callback: FeedCallback[FleetFrame]): Subscription[FleetFrame] =
+  ## The fleet's frames, from `deliver`; once closed, an ended handle.
+  if source.closed: return closedSubscription[FleetFrame]()
   source.frameSubscribers.subscribe(callback)
 
 method subscribeResets*(source: HostFedDataSource;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
+  ## Told when the source starts over; once closed, an ended handle.
+  if source.closed: return closedSubscription[StreamReset]()
   source.resetSubscribers.subscribe(callback)
 
 proc tick*(source: HostFedDataSource; nowMs = nowMs()): bool =
@@ -437,9 +445,11 @@ method postInboxCursor*(source: HostFedDataSource; name: string;
 method subscribeInboxNotices*(source: HostFedDataSource;
     callback: FeedCallback[InboxNotice]): Subscription[InboxNotice] =
   ## Asks the host to follow the inbox stream with the first subscriber.
+  ## Once closed, an ended handle that answers nothing.
+  if source.closed: return closedSubscription[InboxNotice]()
   if source.inbox.follow.isNil:
     return procCall subscribeInboxNotices(AgentHarborDataSource(source), callback)
-  if not source.following and not source.closed:
+  if not source.following:
     source.following = true
     source.inbox.follow()
   source.noticeSubscribers.subscribe(callback)
@@ -488,7 +498,9 @@ proc followedLive*(source: HostFedDataSource; sessionId: string): bool =
 
 method subscribeSessionResets*(source: HostFedDataSource; sessionId: string;
     callback: FeedCallback[StreamReset]): Subscription[StreamReset] =
-  ## Told when session `sessionId` is read again from its start.
+  ## Told when session `sessionId` is read again from its start; once
+  ## closed, an ended handle.
+  if source.closed: return closedSubscription[StreamReset]()
   source.follows.subscribeResets(sessionId, callback)
 
 method sessionConnection*(source: HostFedDataSource;
@@ -507,9 +519,11 @@ method subscribeSessionConnection*(source: HostFedDataSource; sessionId: string;
   ## Told each time the state of the host's connection for session
   ## `sessionId` changes, from `deliver`, `loadSessionEvents` and
   ## `unfollowSession`; `close` tells each subscriber whose session was in
-  ## another state that it is disconnected, and nothing after. With no host
-  ## requests for sessions, the base source's (never sends).
-  if source.sessions.follow.isNil or source.closed:
+  ## another state that it is disconnected, and nothing after; once closed,
+  ## an ended handle. With no host requests for sessions, the base source's
+  ## (never sends).
+  if source.closed: return closedSubscription[SessionConnection]()
+  if source.sessions.follow.isNil:
     return procCall subscribeSessionConnection(AgentHarborDataSource(source),
                                                sessionId, callback)
   source.follows.subscribeConnection(sessionId, callback)
