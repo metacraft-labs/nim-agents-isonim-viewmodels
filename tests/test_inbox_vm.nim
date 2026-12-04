@@ -23,6 +23,12 @@
 ##   only way to put a stream's resync before the first read's answer.
 ##   `HeldPageSource` holds an item page's detail as well, the only way to
 ##   time a page's readiness mark the inbox made while its load is out.
+## - The settled-actions cases hold the source's answers with its own
+##   script (`neverAnswered`, then `script.settle`), the only way to put an
+##   answer, the inbox event it causes and other actions' answers inside
+##   one batch. The tracker's own cases also use `FailingDataSource`, which
+##   answers every action at once and keeps nothing, so thousands of
+##   actions can be sent without the source growing.
 ## - nim-everywhere's `FakeAsyncContext` is the inbox's one clock: it counts
 ##   the loading line's seconds and times the readiness marks of the inbox
 ##   and of the pages it makes, and their heartbeat; nothing reads wall time.
@@ -1233,3 +1239,376 @@ suite "one clock: nim-everywhere's":
       check failing.notice == ""
       failing.dispose()
       disposeRoot()
+
+suite "settled actions, through an effect":
+  # The inbox notes the operator's own confirmed answers from an effect of
+  # its own over the shared tracker's `settled`, with a cursor, made under
+  # its root; the tracker keeps no list of its readers. The answers are held
+  # (`neverAnswered`) and confirmed by the test, so a batch can hold an
+  # answer, the inbox event it causes and other actions' answers together.
+
+  test "the operator's own answer confirmed inside a batch moves the inbox on when the batch ends":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      vm.setAutoSwitch(true)
+      check vm.next()
+      check vm.current.val.id == P
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      check vm.page.choosePermission("allow_once")
+      check vm.current.val.id == P
+      batch proc() =
+        source.script.settle(0, ok = true)
+        discard source.sendInbox(resolvedEvent(P, [Q, E, L, F]))
+        # Nothing reacts inside the batch.
+        check vm.current.val.id == P
+        check vm.focusRequests.val == 0
+      check vm.ids == @[Q, E, L, F]
+      check vm.current.val.id == Q
+      check vm.focusRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "an answer and a heartbeat confirmed in one batch: the answer is still seen":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      vm.setAutoSwitch(true)
+      check vm.next()
+      check vm.current.val.id == P
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      check vm.page.choosePermission("allow_once")
+      check vm.tracker.submit(source, markViewing(sessionIdOf(1)))
+      discard source.sendInbox(resolvedEvent(P, [Q, E, L, F]))
+      check vm.current.val.id == P      # the answer is not confirmed yet
+      batch proc() =
+        source.script.settle(0, ok = true)   # the answer
+        source.script.settle(0, ok = true)   # then the heartbeat
+      check vm.current.val.id == Q
+      check vm.focusRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "a disposed inbox over a shared tracker moves nothing, and leaves the tracker's readers as they were":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let tracker = newActionTracker()
+      let readers = tracker.settled.observers.len
+      let vm = newInboxVM(source, tracker = tracker, showPages = true)
+      check tracker.settled.observers.len == readers + 1
+      vm.load()
+      vm.setAutoSwitch(true)
+      check vm.next()
+      check vm.current.val.id == P
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      check vm.page.choosePermission("allow_once")
+      let moves = vm.moveCount
+      let tabs = vm.requests.val
+      vm.dispose()
+      check tracker.settled.observers.len == readers
+      let late = tracker.settledCursor()
+      source.script.settle(0, ok = true)
+      discard source.sendInbox(resolvedEvent(P, [Q, E, L, F]))
+      # The tracker still records the answer; the inbox does nothing with it.
+      let taken = late.take()
+      check taken.len == 1
+      check taken[0].status == astConfirmed
+      check vm.current.val.id == P
+      check vm.focusRequests.val == 0
+      check vm.moveCount == moves
+      check vm.requests.val == tabs
+      disposeRoot()
+
+  test "an effect with a cursor sees every move of a batch, in order, once, after it":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      source.script.setRule(oaSetPriority, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      let cursor = tracker.settledCursor()
+      var seen: seq[(string, ActionStatus)]
+      var runs = 0
+      createEffect proc() =
+        inc runs
+        for entry in cursor.take(): seen.add (entry.target, entry.status)
+      check runs == 1
+      check seen.len == 0
+      batch proc() =
+        check tracker.submit(source, viewing)
+        check tracker.submit(source, priority)
+        source.script.settle(0, ok = true)        # the heartbeat, confirmed
+        check tracker.submit(source, viewing)     # its target again
+        source.script.settle(0, ok = false, reason = "busy")   # the priority
+        check runs == 1
+        check seen.len == 0
+      check runs == 2
+      check seen == @[(viewing.targetOf, astSubmitting),
+                      (priority.targetOf, astSubmitting),
+                      (viewing.targetOf, astConfirmed),
+                      (viewing.targetOf, astSubmitting),
+                      (priority.targetOf, astFailed)]
+      check tracker.settled.val.number == 5
+      check tracker.settled.val.entry.target == priority.targetOf
+      # A cursor made after a move does not see it; forgetting moves nothing.
+      let late = tracker.settledCursor()
+      check late.take().len == 0
+      tracker.forget(priority.targetOf)
+      tracker.clearSettled()
+      check runs == 2
+      check late.take().len == 0
+      # Outside a batch, each move runs the effect at once.
+      source.script.settle(0, ok = true)
+      check runs == 3
+      check seen[^1] == (viewing.targetOf, astConfirmed)
+      let last = late.take()
+      check last.len == 1
+      check last[0].target == viewing.targetOf
+      check last[0].status == astConfirmed
+      disposeRoot()
+
+  test "the deprecated listen hears each move at once outside a batch, and a batch's after it, in order":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      var heard: seq[ActionStatus]
+      let id = tracker.listen(proc(entry: TrackedAction) =
+        check entry.target == viewing.targetOf
+        heard.add entry.status)
+      check heard.len == 0               # never on registering
+      check tracker.submit(source, viewing)
+      check heard == @[astSubmitting]
+      source.script.settle(0, ok = true)
+      check heard == @[astSubmitting, astConfirmed]
+      batch proc() =
+        check tracker.submit(source, viewing)
+        source.script.settle(0, ok = false, reason = "gone")
+        check heard.len == 2             # nothing inside the batch
+      check heard == @[astSubmitting, astConfirmed, astSubmitting, astFailed]
+      tracker.unlisten(id)
+      tracker.unlisten(id)               # a second time: nothing
+      tracker.unlisten(id + 1000)        # an id never given: nothing
+      check tracker.submit(source, viewing)
+      source.script.settle(0, ok = true)
+      check heard.len == 4
+      disposeRoot()
+
+  test "a deprecated listener outlives the owner it was registered under, until unlisten":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      var heard = 0
+      var id = 0
+      createRoot proc(disposeInner: proc()) =
+        id = tracker.listen(proc(entry: TrackedAction) = inc heard)
+        disposeInner()
+      check tracker.submit(source, viewing)
+      check heard == 1
+      tracker.unlisten(id)
+      source.script.settle(0, ok = true)
+      check heard == 1
+      disposeRoot()
+
+suite "settled actions: cursors, and effects that submit":
+  # The tracker's cursors and the effects that take through them, over a
+  # source that answers every action at once with a failure and keeps
+  # nothing (`newFailingDataSource`), or one whose answers are held
+  # (`neverAnswered`). Each `submit` to the failing source makes two moves:
+  # sent, then failed.
+
+  test "two cursors made at different moves each take what they have not taken":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let early = tracker.settledCursor()
+      check tracker.submit(failing, viewing)
+      let late = tracker.settledCursor()
+      check late.take().len == 0
+      check tracker.submit(failing, viewing)
+      var statuses: seq[ActionStatus]
+      for entry in early.take(): statuses.add entry.status
+      check statuses == @[astSubmitting, astFailed, astSubmitting, astFailed]
+      check late.take().len == 2
+      check early.take().len == 0
+      check late.take().len == 0
+      check tracker.settled.val.number == 4
+      disposeRoot()
+
+  test "a second take in one run returns nothing, and a take outside an effect makes no reader":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let readers = tracker.settled.observers.len
+      let outside = tracker.settledCursor()
+      check outside.take().len == 0
+      check tracker.settled.observers.len == readers
+      let cursor = tracker.settledCursor()
+      var runs: seq[(int, int)]
+      createEffect proc() =
+        let first = cursor.take()
+        let second = cursor.take()
+        runs.add (first.len, second.len)
+      check runs == @[(0, 0)]
+      check tracker.submit(failing, viewing)
+      check runs == @[(0, 0), (1, 0), (1, 0)]
+      check outside.take().len == 2
+      disposeRoot()
+
+  test "a move made by the effect that takes is taken on its next run, before the write returns":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      let cursor = tracker.settledCursor()
+      var taken: seq[(string, ActionStatus)]
+      var resent = false
+      var runs = 0
+      createEffect proc() =
+        inc runs
+        for entry in cursor.take():
+          taken.add (entry.target, entry.status)
+          if entry.status == astFailed and entry.target == viewing.targetOf and
+              not resent:
+            resent = true
+            check tracker.submit(failing, priority)
+      check tracker.submit(failing, viewing)
+      check taken == @[(viewing.targetOf, astSubmitting),
+                       (viewing.targetOf, astFailed),
+                       (priority.targetOf, astSubmitting),
+                       (priority.targetOf, astFailed)]
+      check runs <= 5
+      let settledRuns = runs
+      check tracker.submit(failing, viewing)
+      check taken.len == 6
+      check runs <= settledRuns + 2
+      disposeRoot()
+
+  test "followSettled hands over each write's or batch's moves, never none, until its owner ends":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      let readers = tracker.settled.observers.len
+      var calls: seq[seq[ActionStatus]]
+      let elsewhere = createSignal(0)
+      createRoot proc(disposeInner: proc()) =
+        tracker.followSettled(proc(moves: seq[TrackedAction]) =
+          discard elsewhere.val             # read untracked: no reader made
+          var statuses: seq[ActionStatus]
+          for entry in moves: statuses.add entry.status
+          calls.add statuses)
+        check calls.len == 0                # never on being made
+        check tracker.submit(failing, viewing)
+        check calls == @[@[astSubmitting], @[astFailed]]
+        check elsewhere.observers.len == 0
+        batch proc() =
+          check tracker.submit(failing, viewing)
+          check tracker.submit(failing, priority)
+        check calls.len == 3
+        check calls[2] == @[astSubmitting, astFailed, astSubmitting, astFailed]
+        tracker.forget(viewing.targetOf)    # no move: no call
+        check calls.len == 3
+        disposeInner()
+      check tracker.settled.observers.len == readers
+      check tracker.submit(failing, viewing)
+      check calls.len == 3
+      disposeRoot()
+
+  test "an effect that reads revision and takes runs once per move, the move in hand":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let cursor = tracker.settledCursor()
+      var runs: seq[(int, int)]
+      createEffect proc() =
+        let revision = tracker.revision.val
+        runs.add (revision, cursor.take().len)
+      check runs == @[(0, 0)]
+      check tracker.submit(source, viewing)
+      check runs == @[(0, 0), (1, 1)]
+      source.script.settle(0, ok = true)
+      check runs == @[(0, 0), (1, 1), (2, 1)]
+      disposeRoot()
+
+  test "an effect that submits does not run again when actions move later":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      var runs = 0
+      createEffect proc() =
+        inc runs
+        if runs == 1:
+          check tracker.submit(failing, priority)
+      check runs == 1
+      check tracker.submit(source, viewing)
+      check not tracker.submit(source, viewing)   # refused: still in flight
+      source.script.settle(0, ok = true)
+      tracker.forget(viewing.targetOf)
+      check tracker.submit(failing, priority)
+      tracker.clearSettled()
+      check runs == 1
+      disposeRoot()
+
+  when not defined(js):
+    # Whether a move was freed is read from the native allocator
+    # (`getOccupiedMem`). On JavaScript the collector frees unreachable
+    # objects at a time of its own choosing and the page cannot ask for a
+    # collection, so the same claim is not observable there; it rests on
+    # the same graph: a disposed effect drops its function (isonim's
+    # `cleanNode`), and with it the cursor `followSettled` gave it alone.
+    # The disposed inbox stays referenced to the end of the case, as a host
+    # that keeps a disposed viewmodel would hold it: the cursor must not be
+    # reachable from the viewmodel's own closures.
+    test "taken moves are freed: an idle cursor holds the moves after it, a disposed inbox still held none":
+      createRoot proc(disposeRoot: proc()) =
+        let failing = newFailingDataSource("gone")
+        let tracker = newActionTracker()
+        let viewing = markViewing(sessionIdOf(1))
+        proc grownBy(beats: int): int =
+          let before = getOccupiedMem()
+          for i in 0 ..< beats:
+            doAssert tracker.submit(failing, viewing)
+          getOccupiedMem() - before
+        const beats = 2000
+        discard grownBy(200)                 # the allocator's own warm-up
+        # The control: a cursor nobody takes holds every move made after it.
+        var idle = tracker.settledCursor()
+        let held = grownBy(beats)
+        check held >= beats * 2 * sizeof(TrackedAction)
+        check idle.take().len == beats * 2
+        idle = nil
+        # Live readers take every move; a disposed inbox (still referenced)
+        # and an ended listener have ended their cursors. None of them holds
+        # a move.
+        let live = newInboxVM(populated(), tracker = tracker)
+        let gone = newInboxVM(populated(), tracker = tracker)
+        gone.dispose()
+        var heard = 0
+        discard tracker.listen(proc(entry: TrackedAction) = inc heard)
+        let ended = tracker.listen(proc(entry: TrackedAction) = discard)
+        tracker.unlisten(ended)
+        let after = grownBy(beats)
+        checkpoint "grown with an idle cursor: " & $held & " bytes; with the readers above: " & $after
+        check heard == beats * 2
+        check after < held div 8
+        check gone.moveCount == 0
+        live.dispose()
+        disposeRoot()

@@ -34,7 +34,11 @@
 ##   host), and stops at the end of the inbox. The move is decided once, when
 ##   the item leaves: a move not made then (auto-switch off, the operator
 ##   typing, the end of the inbox) is dropped, never made later on some other
-##   change.
+##   change. The confirmations are taken from the tracker's `settled` by an
+##   effect of the viewmodel's own (a `SettledCursor`), made when it is built
+##   and disposed with it: it runs once each write or batch that moved an
+##   action has ended, with every move of it, so an answer confirmed inside
+##   a batch moves the inbox on when the batch ends.
 ##
 ## What the data puts in (the snapshot, the cursor, the operator's own
 ## answer awaiting auto-switch, the item pages) is cleared on `restart`; what the reader
@@ -102,7 +106,6 @@ type
     tracker: ActionTracker
     cursorName*: string
     feeds: SourceFeeds
-    listener: int
     snapshot: InboxSnapshot
     fast: ref FastCursor
       ## The cursor as this viewmodel holds it: the item on screen, the
@@ -168,6 +171,7 @@ proc newCursor(): ref FastCursor =
 
 proc bump(vm: InboxVM)
 proc takeAnswer(vm: InboxVM; ask: InboxReadAsk; read: InboxRead)
+proc noteSettled(vm: InboxVM; entry: TrackedAction)
 
 proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
                  tracker: ActionTracker = nil; showPages = false): InboxVM =
@@ -191,11 +195,20 @@ proc newInboxVM*(source: AgentHarborDataSource; cursorName = "default";
                      focusRequests: createSignal(0))
     onCleanup proc() =
       feeds.close()
-      vm.tracker.unlisten(vm.listener)
       if not vm.currentPage.isNil:
         vm.currentPage.dispose()
         vm.currentPage = nil
     let target = vm
+    # The tracker's moves, taken by an effect of the inbox's own
+    # (`followSettled`): it runs once each write or batch that moved an
+    # action has ended, with every move of it in order, and is disposed with
+    # the inbox. Each move is noted untracked, so neither the screen it reads
+    # nor the step it may make runs the effect again. Before `load` nothing
+    # is on screen, so a move notes nothing. The cursor is the effect's
+    # alone, not in this constructor's closures, which the viewmodel keeps:
+    # a disposed inbox a host still holds keeps none of the later moves.
+    vm.tracker.followSettled(proc(moves: seq[TrackedAction]) =
+      for entry in moves: target.noteSettled(entry))
     # Each read is a new `SourceAnswer`, never yielded again, so the chained
     # load drops an older read's answer even inside the batch that asked a
     # newer one (`createChainedLoad`'s precondition).
@@ -523,9 +536,6 @@ proc load*(vm: InboxVM) =
     target.resyncWhileLoading = false
     target.loadStartedMs = monotonicNowMs()
     target.secondsWaited.val = 0
-    if target.listener == 0:
-      target.listener = target.tracker.listen(proc(entry: TrackedAction) =
-        target.noteSettled(entry))
     target.feeds.inbox.openInbox(target.source, proc(event: InboxEvent): bool =
       target.applyEvent(event))
     target.feeds.notices.openNotices(target.source, proc(notice: InboxNotice): bool =
