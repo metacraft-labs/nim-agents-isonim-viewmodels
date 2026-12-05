@@ -15,14 +15,18 @@
 ##   against; this source is the one every story uses.
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state
 ##   sources: a server that does not answer, and one that fails.
-## - `HeldPostSource` is that source with its cursor answers held back until
-##   the test releases them: a server that has not answered yet, which is
-##   the only way to show that a press does not wait for its answer.
-##   `RefusingPostSource` refuses every cursor post, as a server that is down
-##   would. `HeldReadSource` holds its reads of the inbox the same way, the
-##   only way to put a stream's resync before the first read's answer.
-##   `HeldPageSource` holds an item page's detail as well, the only way to
-##   time a page's readiness mark the inbox made while its load is out.
+## - The package's stand-in source (`stand_in_sources.nim`, through
+##   `threeItems`), standing in front of that scripted source, holds its
+##   cursor answers back until the test releases them (`slCursorPost`): a
+##   server that has not answered yet, which is the only way to show that a
+##   press does not wait for its answer. Failing them (`failing`), it
+##   refuses every cursor post, as a server that is down would. It holds the
+##   reads of the inbox the same way (`slInboxRead`), the only way to put a
+##   stream's resync before the first read's answer, and an item page's
+##   detail as well (`slItemDetail`), the only way to time a page's
+##   readiness mark the inbox made while its load is out. Each held call is
+##   answered with the scripted source's answer at the moment it is
+##   released.
 ## - The settled-actions cases hold the source's answers with its own
 ##   script (`neverAnswered`, then `script.settle`), the only way to put an
 ##   answer, the inbox event it causes and other actions' answers inside
@@ -57,72 +61,41 @@ proc firstItems(n: int): InboxSnapshot =
 proc populated(): ScriptedActionSource =
   ScriptedActionSource(inboxFixture("populated"))
 
-type
-  HeldPost = object
-    name: string
-    post: CursorPost
-    done: CursorAnswerCallback
-
-  HeldPostSource = ref object of ScriptedActionSource
-    held: seq[HeldPost]
-
-  RefusingPostSource = ref object of ScriptedActionSource
-
-  HeldReadSource = ref object of ScriptedActionSource
-    reads: seq[(string, InboxReadCallback)]
-
-method postInboxCursor(source: HeldPostSource; name: string; post: CursorPost;
-                       done: CursorAnswerCallback) =
-  source.held.add HeldPost(name: name, post: post, done: done)
-
-proc release(source: HeldPostSource) =
-  ## Answers the held posts in the order they were sent, as the server would.
-  let held = source.held
-  source.held = @[]
-  for h in held:
-    procCall postInboxCursor(ScriptedActionSource(source), h.name, h.post, h.done)
-
-proc releaseFirst(source: HeldPostSource) =
-  ## Answers the oldest held post alone.
-  let h = source.held[0]
-  source.held.delete(0)
-  procCall postInboxCursor(ScriptedActionSource(source), h.name, h.post, h.done)
-
-method postInboxCursor(source: RefusingPostSource; name: string; post: CursorPost;
-                       done: CursorAnswerCallback) =
-  done(failure[CursorAnswer]("POST /api/v1/inbox/cursors/" & name & " answered 503"))
-
-method loadInboxRead(source: HeldReadSource; cursorName: string;
-                     done: InboxReadCallback) =
-  source.reads.add((cursorName, done))
-
-type HeldPageSource = ref object of HeldReadSource
-  heldDetails: seq[(InboxItemRef, ItemDetailCallback)]
-
-method loadInboxItemDetail(source: HeldPageSource; item: InboxItemRef;
-                           done: ItemDetailCallback) =
-  source.heldDetails.add((item, done))
-
-proc answerDetail(source: HeldPageSource; at: int) =
-  ## Answers the held detail at `at` as the source holds it now.
-  let (item, done) = source.heldDetails[at]
-  procCall loadInboxItemDetail(ScriptedActionSource(source), item, done)
-
-proc answerRead(source: HeldReadSource; at: int) =
-  ## Answers the read at `at` with the cursor as the source holds it now.
-  let (name, done) = source.reads[at]
-  procCall loadInboxRead(ScriptedActionSource(source), name, done)
-
 proc resync(source: ScriptedActionSource) =
   ## The stream's first frame after it connects, as every server sends it.
   discard source.noticeSubscribers.broadcast(
     success(InboxNotice(kind: inResync)))
 
-proc threeItemSource[T: ScriptedActionSource](kind: typedesc[T]): T =
+proc threeItems(holding: set[StandInLoad] = {}; failing: set[StandInLoad] = {};
+                failure = ""): StandInDataSource =
+  ## The populated inbox's first three items in a scripted source, behind the
+  ## stand-in source holding or failing the loads asked.
   let base = ScriptedActionSource(inboxSource(firstItems(3), inboxDetails(),
                                               "three items"))
-  result = T(label: base.label, effects: true, script: newActionScript(),
-             inbox: base.inbox, details: base.details)
+  let scripted = ScriptedActionSource(label: base.label, effects: true,
+    script: newActionScript(), inbox: base.inbox, details: base.details)
+  newStandInDataSource(standInSourceParams(label = base.label, over = scripted,
+    holding = holding, failing = failing, failure = failure))
+
+proc inner(source: StandInDataSource): ScriptedActionSource =
+  ## The scripted source the stand-in stands in front of.
+  ScriptedActionSource(source.over)
+
+proc resync(source: StandInDataSource) = source.inner.resync()
+
+proc resetSubscribers(source: StandInDataSource): var Subscribers[StreamReset] =
+  source.inner.resetSubscribers
+
+proc setCursor(source: StandInDataSource; name: string; cursor: InboxCursor) =
+  source.inner.setCursor(name, cursor)
+
+proc answerRead(source: StandInDataSource; at: int) =
+  ## Answers the read at `at` with the cursor as the source holds it now.
+  source.heldInboxReads.release(at)
+
+proc answerDetail(source: StandInDataSource; at: int) =
+  ## Answers the held detail at `at` as the source holds it now.
+  source.heldItemDetails.release(at)
 
 const
   P = PermissionItem
@@ -361,16 +334,16 @@ suite "Previous and Next over a fixture cursor":
 suite "a resync before the first read answers":
   test "the inbox is read again once the load lands, and the targets wait for that read":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       check vm.state.val == asLoading
-      check source.reads.len == 1
+      check source.heldInboxReads.len == 1
       source.resync()              # the stream connected before the read answered
-      check source.reads.len == 1  # nothing is read while loading
+      check source.heldInboxReads.len == 1  # nothing is read while loading
       source.answerRead(0)
       check vm.state.val == asReady
-      check source.reads.len == 2  # the read the resync asked for
+      check source.heldInboxReads.len == 2  # the read the resync asked for
       check not vm.heldAhead.known # a press now waits for it
       source.answerRead(1)
       check vm.heldAhead.known
@@ -380,12 +353,12 @@ suite "a resync before the first read answers":
 
   test "without a resync, the load's read is the only one":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
       check vm.state.val == asReady
-      check source.reads.len == 1
+      check source.heldInboxReads.len == 1
       check vm.heldAhead.known
       vm.dispose()
       disposeRoot()
@@ -393,7 +366,7 @@ suite "a resync before the first read answers":
 suite "a press never waits on the server":
   test "Next and Prev switch before the source answers; a press past the targets held waits":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldPostSource)
+      let source = threeItems(holding = {slCursorPost})
       let vm = newInboxVM(source)
       vm.load()
       # Three presses switch at once, with nothing answered.
@@ -406,7 +379,7 @@ suite "a press never waits on the server":
       check vm.current.val.id == P
       check not vm.cursorPending.val
       check vm.inFlight == 3
-      check source.held.len == 3
+      check source.heldCursorPosts.pending == 3
       # The fourth goes beyond the three targets the read held: it waits.
       check vm.next()
       check vm.cursorPending.val
@@ -414,14 +387,14 @@ suite "a press never waits on the server":
       check vm.inFlight == 4
       # The posts went out in the order pressed, each with the item switched
       # to, and the waiting one with none.
-      check source.held[0].post.landedOn == P
-      check source.held[1].post.landedOn == Q
-      check source.held[2].post.landedOn == P
-      check source.held[3].post.landedOn == ""
-      check source.held[0].post.direction == pdNext
+      check source.heldCursorPosts.request(0).post.landedOn == P
+      check source.heldCursorPosts.request(1).post.landedOn == Q
+      check source.heldCursorPosts.request(2).post.landedOn == P
+      check source.heldCursorPosts.request(3).post.landedOn == ""
+      check source.heldCursorPosts.request(0).post.direction == pdNext
       # The server answers: the waiting press lands where the server put it
       # (from P, the top excluding P is Q).
-      source.release()
+      source.heldCursorPosts.releasePending()
       check not vm.cursorPending.val
       check vm.inFlight == 0
       check vm.current.val.id == Q
@@ -452,7 +425,8 @@ suite "a press never waits on the server":
 
   test "a refused post releases the press, says why, and leaves the screen where it went":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(RefusingPostSource)
+      let source = threeItems(failing = {slCursorPost},
+        failure = "POST /api/v1/inbox/cursors/default answered 503")
       let vm = newInboxVM(source)
       vm.load()
       check vm.next()
@@ -739,7 +713,7 @@ suite "reads and presses with answers still out":
 
   test "a read answered after the inbox was disposed moves nothing":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       let before = vm.revision.val
@@ -754,7 +728,7 @@ suite "reads and presses with answers still out":
       source.answerRead(1)
       check other.count == 3
       source.resync()
-      check source.reads.len == 3
+      check source.heldInboxReads.len == 3
       let shown = other.revision.val
       other.dispose()
       source.answerRead(2)
@@ -763,7 +737,7 @@ suite "reads and presses with answers still out":
 
   test "a post answered after the inbox was disposed moves nothing":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldPostSource)
+      let source = threeItems(holding = {slCursorPost})
       let vm = newInboxVM(source, showPages = true)
       vm.load()
       check vm.next()
@@ -774,7 +748,7 @@ suite "reads and presses with answers still out":
       check vm.current.val.id == P
       let before = vm.revision.val
       vm.dispose()
-      source.release()             # the waiting press's answer would move it
+      source.heldCursorPosts.releasePending()             # the waiting press's answer would move it
       check vm.current.val.id == P
       check vm.revision.val == before
       check vm.page.isNil
@@ -782,7 +756,7 @@ suite "reads and presses with answers still out":
 
   test "a post answered after a second load still reconciles its press":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldPostSource)
+      let source = threeItems(holding = {slCursorPost})
       let vm = newInboxVM(source)
       vm.load()
       check vm.next()
@@ -792,7 +766,7 @@ suite "reads and presses with answers still out":
       check vm.inFlight == 4
       vm.load()                    # the host loads again: the cursor stays
       check vm.state.val == asReady
-      source.release()
+      source.heldCursorPosts.releasePending()
       check vm.inFlight == 0
       check not vm.cursorPending.val
       check vm.current.val.id == Q # where the server put the waiting press
@@ -811,19 +785,19 @@ suite "reads and presses with answers still out":
       check vm.inFlight == 1
       let shown = vm.current.val
       let requests = vm.requests.val
-      check source.held.len == 5
-      for _ in 1 .. 4: source.releaseFirst()   # the posts sent before it
+      check source.heldCursorPosts.pending == 5
+      for _ in 1 .. 4: source.heldCursorPosts.releaseNext()   # the posts sent before it
       check vm.inFlight == 1
       check vm.current.val == shown
       check vm.requests.val == requests
-      source.release()
+      source.heldCursorPosts.releasePending()
       check vm.inFlight == 0
       vm.dispose()
       disposeRoot()
 
   test "rereads asked inside one batch send one read, when the batch ends":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
@@ -831,9 +805,9 @@ suite "reads and presses with answers still out":
       batch proc() =
         source.resync()
         source.resync()
-        check source.reads.len == 1  # nothing is sent inside the batch
+        check source.heldInboxReads.len == 1  # nothing is sent inside the batch
         check vm.state.val == asReady
-      check source.reads.len == 2
+      check source.heldInboxReads.len == 2
       source.answerRead(1)
       check vm.heldAhead.known
       # A load in a batch is sent when the batch ends too, after its feeds
@@ -841,8 +815,8 @@ suite "reads and presses with answers still out":
       batch proc() =
         vm.load()
         check vm.state.val == asLoading
-        check source.reads.len == 2
-      check source.reads.len == 3
+        check source.heldInboxReads.len == 2
+      check source.heldInboxReads.len == 3
       source.answerRead(2)
       check vm.state.val == asReady
       vm.dispose()
@@ -850,31 +824,31 @@ suite "reads and presses with answers still out":
 
   test "an older read's answer delivered in the batch that asks a newer one writes nothing":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
       source.resync()
-      check source.reads.len == 2
+      check source.heldInboxReads.len == 2
       # A newer reread and the older one's answer, in one batch.
       let before = vm.revision.val
       batch proc() =
         source.resync()
         source.answerRead(1)
       check vm.revision.val == before
-      check source.reads.len == 3
+      check source.heldInboxReads.len == 3
       source.answerRead(2)
       check vm.revision.val > before
       # A restart and an older reread's answer, in one batch.
       source.resync()
-      check source.reads.len == 4
+      check source.heldInboxReads.len == 4
       batch proc() =
         discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
         source.answerRead(3)
       check vm.state.val == asLoading
       check vm.count == 0
       check vm.current.val.isNone
-      check source.reads.len == 5
+      check source.heldInboxReads.len == 5
       source.answerRead(4)
       check vm.state.val == asReady
       check vm.count == 3
@@ -903,15 +877,15 @@ suite "reads and presses with answers still out":
 
   test "a failed reload or reread, then an older read's answer, writes nothing":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
       # A reread fails while an older one is still out.
       source.resync()
       source.resync()
-      check source.reads.len == 3
-      source.reads[2][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check source.heldInboxReads.len == 3
+      source.heldInboxReads[2](failure[InboxRead]("GET /api/v1/inbox answered 503"))
       check vm.state.val == asReady
       check vm.cursorError.val == "GET /api/v1/inbox answered 503"
       let shown = vm.revision.val
@@ -919,10 +893,10 @@ suite "reads and presses with answers still out":
       check vm.revision.val == shown
       # The reload fails while a reread is still out.
       source.resync()
-      check source.reads.len == 4
+      check source.heldInboxReads.len == 4
       discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
-      check source.reads.len == 5
-      source.reads[4][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      check source.heldInboxReads.len == 5
+      source.heldInboxReads[4](failure[InboxRead]("GET /api/v1/inbox answered 503"))
       check vm.state.val == asError
       check vm.error.val == "GET /api/v1/inbox answered 503"
       source.answerRead(3)
@@ -977,7 +951,7 @@ suite "reads and presses: batches, reloads and restarts together":
 
   test "a resync after a load inside one batch still reads the inbox again":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
@@ -985,11 +959,11 @@ suite "reads and presses: batches, reloads and restarts together":
       batch proc() =
         vm.load()
         source.resync()            # the load's read may predate the stream
-      check source.reads.len == 2
+      check source.heldInboxReads.len == 2
       check vm.state.val == asLoading
       source.answerRead(1)
       check vm.state.val == asReady
-      check source.reads.len == 3  # the reread the resync asked for
+      check source.heldInboxReads.len == 3  # the reread the resync asked for
       check not vm.heldAhead.known
       source.answerRead(2)
       check vm.state.val == asReady
@@ -999,16 +973,16 @@ suite "reads and presses: batches, reloads and restarts together":
 
   test "a load after a reread inside one batch is the load's read":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       source.answerRead(0)
       batch proc() =
         source.resync()
         vm.load()
-      check source.reads.len == 2
+      check source.heldInboxReads.len == 2
       check vm.state.val == asLoading
-      source.reads[1][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      source.heldInboxReads[1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
       check vm.state.val == asError
       check vm.error.val == "GET /api/v1/inbox answered 503"
       check vm.cursorError.val == ""
@@ -1017,7 +991,7 @@ suite "reads and presses: batches, reloads and restarts together":
 
   test "posts still out across a load and then a restart move nothing":
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldPostSource)
+      let source = threeItems(holding = {slCursorPost})
       let vm = newInboxVM(source)
       vm.load()
       check vm.next()
@@ -1036,8 +1010,8 @@ suite "reads and presses: batches, reloads and restarts together":
       # nothing; only the last is reconciled.
       check vm.next()
       check vm.inFlight == 1
-      check source.held.len == 5
-      source.release()
+      check source.heldCursorPosts.pending == 5
+      source.heldCursorPosts.releasePending()
       check vm.inFlight == 0
       check not vm.cursorPending.val
       check vm.cursorError.val == ""
@@ -1081,7 +1055,7 @@ suite "readiness marks":
     defer: clock.uninstall()
     var marks: seq[int64]
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       clock.advance(10)
@@ -1097,10 +1071,10 @@ suite "readiness marks":
       # read mark nothing.
       discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
       discard source.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
-      check source.reads.len == 4
+      check source.heldInboxReads.len == 4
       source.answerRead(2)                           # the replaced load's
       marks.add vm.readiness.completeAt("inbox")     # -1
-      source.reads[3][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      source.heldInboxReads[3](failure[InboxRead]("GET /api/v1/inbox answered 503"))
       marks.add vm.readiness.completeAt("inbox")     # -1: failed
       check vm.state.val == asError
       vm.dispose()
@@ -1139,7 +1113,7 @@ suite "one clock: nim-everywhere's":
     clock.install()
     defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       vm.load()
       clock.advance(2_000)
@@ -1165,7 +1139,7 @@ suite "one clock: nim-everywhere's":
     var beats: seq[int]
     var left = -1
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldPageSource)
+      let source = threeItems(holding = {slInboxRead, slItemDetail})
       let vm = newInboxVM(source, showPages = true)
       vm.load()
       clock.advance(1_500)
@@ -1201,7 +1175,7 @@ suite "one clock: nim-everywhere's":
     clock.install()
     defer: clock.uninstall()
     createRoot proc(disposeRoot: proc()) =
-      let source = threeItemSource(HeldReadSource)
+      let source = threeItems(holding = {slInboxRead})
       let vm = newInboxVM(source)
       clock.advance(2_000)
       check vm.state.val == asIdle
@@ -1215,24 +1189,24 @@ suite "one clock: nim-everywhere's":
       check vm.notice == InboxLoadingNotice   # 600 ms since the second load
       clock.advance(400)
       check vm.notice == InboxLoadingNotice & " (1s)"
-      check source.reads.len == 2
+      check source.heldInboxReads.len == 2
       source.answerRead(1)
       check vm.state.val == asReady
       clock.advance(1_000)
       check clock.scheduled.len == 0
       source.resync()                   # a reread: the inbox stays shown
-      check source.reads.len == 3
+      check source.heldInboxReads.len == 3
       check vm.state.val == asReady
       clock.advance(2_000)
       check clock.scheduled.len == 0
       check vm.notice == ""
       vm.dispose()
-      let failingSource = threeItemSource(HeldReadSource)
+      let failingSource = threeItems(holding = {slInboxRead})
       let failing = newInboxVM(failingSource)
       failing.load()
       clock.advance(1_000)
       check failing.notice == InboxLoadingNotice & " (1s)"
-      failingSource.reads[0][1](failure[InboxRead]("GET /api/v1/inbox answered 503"))
+      failingSource.heldInboxReads[0](failure[InboxRead]("GET /api/v1/inbox answered 503"))
       check failing.state.val == asError
       clock.advance(2_000)
       check clock.scheduled.len == 0

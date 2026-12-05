@@ -10,15 +10,16 @@
 ## and frames the test sends through it), `PendingDataSource`,
 ## `FailingDataSource`, `PlaybackDataSource` over the synthetic
 ## `session-run` scenario on IsoNim's `TestClock`, and `TraceLinkSource`
-## (below) -- with one test double, justified here: `HeldAnswers` serves
-## a `TraceLinkSource`'s session, link spans and test runs, but keeps each
+## (below) -- and the package's stand-in source (`stand_in_sources.nim`,
+## through `heldAnswers` below), standing in front of a `TraceLinkSource`:
+## it serves that source's session, link spans and test runs, but keeps each
 ## load the test asks it to hold until the test answers it. It is a server
 ## whose history, link-span or test-run read answers late, after the
-## timeline loaded again, which no source of the seam shows: the scripted
-## sources answer while they are called, `PendingDataSource` never answers
-## the history, and `HostFedDataSource` serves no link spans or test runs.
-## Each held answer is the inner source's own answer, so only its timing is
-## invented. Expected lines are written out by hand from the events each
+## timeline loaded again, which no other source of the seam shows: the
+## scripted sources answer while they are called, `PendingDataSource` never
+## answers the history, and `HostFedDataSource` serves no link spans or test
+## runs. Each held answer is the inner source's own answer, so only its
+## timing is invented. Expected lines are written out by hand from the events each
 ## test sends, never computed through the fold.
 
 import std/[json, sequtils, sets, strutils, unittest]
@@ -784,48 +785,31 @@ suite "the session's test runs":
 # A reload and the answers still out for the previous one
 # ---------------------------------------------------------------------------
 
-type HeldAnswers = ref object of AgentHarborDataSource
-  ## A `TraceLinkSource` whose history, link-span and test-run loads are
-  ## held while their flag is set (see the module documentation).
-  inner: TraceLinkSource
-  holdHistory, holdLinks, holdRuns: bool
-  histories: seq[EventsCallback]
-  linkLoads: seq[LinkSpansCallback]
-  runLoads: seq[SessionTestRunsCallback]
+proc inner(source: StandInDataSource): TraceLinkSource =
+  ## The trace-link source the stand-in stands in front of.
+  TraceLinkSource(source.over)
 
-method loadSessionEvents(source: HeldAnswers; sessionId: string; done: EventsCallback) =
-  if source.holdHistory: source.histories.add done
-  else: source.inner.loadSessionEvents(sessionId, done)
-
-method loadLinkSpans(source: HeldAnswers; sessionId: string; done: LinkSpansCallback) =
-  if source.holdLinks: source.linkLoads.add done
-  else: source.inner.loadLinkSpans(sessionId, done)
-
-method loadSessionTestRuns(source: HeldAnswers; sessionId: string;
-                           done: SessionTestRunsCallback) =
-  if source.holdRuns: source.runLoads.add done
-  else: source.inner.loadSessionTestRuns(sessionId, done)
-
-method subscribeTestRun(source: HeldAnswers; id: string;
-                        callback: FeedCallback[TestRunUpdate]): Subscription[TestRunUpdate] =
-  source.inner.subscribeTestRun(id, callback)
-
-proc heldAnswers(holdLinks, holdRuns: bool): HeldAnswers =
-  ## The `file-links` story, with the run `run-9` still active.
+proc heldAnswers(holdLinks, holdRuns: bool): StandInDataSource =
+  ## The `file-links` story, with the run `run-9` still active, behind the
+  ## stand-in source holding its link-span and test-run loads as asked (its
+  ## history load is held once a test adds it to `holding`).
   let inner = traceLinkFixture("file-links")
   var run = newTestRunState("run-9", @[LinuxX86], @["reprobuild"], relayTests()[0 .. 1])
   run.startedMs = 8_000
   run.foldEvents([runStartedEvent("run-9", LinuxX86, "reprobuild", "pytest")])
   inner.runs.add run
-  HeldAnswers(inner: inner, label: "held answers", holdLinks: holdLinks,
-              holdRuns: holdRuns)
+  var holding: set[StandInLoad]
+  if holdLinks: holding.incl slLinkSpans
+  if holdRuns: holding.incl slSessionTestRuns
+  newStandInDataSource(standInSourceParams(label = "held answers", over = inner,
+                                           holding = holding))
 
-proc answerLinks(source: HeldAnswers; i: int) =
+proc answerLinks(source: StandInDataSource; i: int) =
   ## The inner source's answer to the `i`th link-span load held.
-  source.inner.loadLinkSpans(TestRunsSessionId, source.linkLoads[i])
+  source.heldLinkSpans.release(i)
 
-proc answerRuns(source: HeldAnswers; i: int) =
-  source.inner.loadSessionTestRuns(TestRunsSessionId, source.runLoads[i])
+proc answerRuns(source: StandInDataSource; i: int) =
+  source.heldSessionTestRuns.release(i)
 
 proc runLine(vm: SessionTimelineVM): TimelineLine =
   for line in vm.lines:
@@ -834,7 +818,7 @@ proc runLine(vm: SessionTimelineVM): TimelineLine =
 proc hasFileLinks(vm: SessionTimelineVM): bool =
   "file" in vm.agentLine.linkKinds
 
-proc followers(source: HeldAnswers; test = 0): seq[ProgressDelivery] =
+proc followers(source: StandInDataSource; test = 0): seq[ProgressDelivery] =
   ## What each subscription to `run-9` did with the `test`th test passing.
   ## The source keeps the event, so a later load of the runs shows it.
   source.inner.sendEvent(testFinishedEvent("run-9", LinuxX86, relayTests()[test].id, "passed", 9))
@@ -848,12 +832,12 @@ suite "a reload and the answers still out":
       let source = heldAnswers(holdLinks = false, holdRuns = true)
       let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
       vm.load()
-      check source.runLoads.len == 1
+      check source.heldSessionTestRuns.len == 1
       batch proc() =
         vm.load()
         source.answerRuns(0)
       check vm.state.val == asReady
-      check source.runLoads.len == 2
+      check source.heldSessionTestRuns.len == 2
       check vm.runLine.id.len == 0
       check source.followers == newSeq[ProgressDelivery]()
       source.answerRuns(1)
@@ -868,13 +852,13 @@ suite "a reload and the answers still out":
       let source = heldAnswers(holdLinks = true, holdRuns = false)
       let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
       vm.load()
-      check source.linkLoads.len == 1
+      check source.heldLinkSpans.len == 1
       check not vm.hasFileLinks
       batch proc() =
         vm.load()
         source.answerLinks(0)
       check vm.state.val == asReady
-      check source.linkLoads.len == 2
+      check source.heldLinkSpans.len == 2
       check not vm.hasFileLinks
       source.answerLinks(1)
       check vm.hasFileLinks
@@ -892,7 +876,7 @@ suite "a reload and the answers still out":
         let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
         vm.load()
         check vm.state.val == asReady
-        source.holdHistory = true
+        source.holding.incl slSessionEvents
         if inBatch:
           batch proc() =
             vm.load()
@@ -906,10 +890,10 @@ suite "a reload and the answers still out":
         check vm.runLine.id.len == 0
         check not vm.hasFileLinks
         check source.followers == newSeq[ProgressDelivery]()
-        check source.histories.len == 1
-        source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+        check source.heldSessionEvents.len == 1
+        source.inner.loadSessionEvents(TestRunsSessionId, source.heldSessionEvents[0])
         check vm.state.val == asReady
-        check source.runLoads.len == 2 and source.linkLoads.len == 2
+        check source.heldSessionTestRuns.len == 2 and source.heldLinkSpans.len == 2
         source.answerRuns(1)
         source.answerLinks(1)
         check vm.runLine.text == "Running 2 tests on 1 platform: 1 passed"
@@ -925,7 +909,7 @@ suite "a reload and the answers still out":
           let source = heldAnswers(holdLinks = true, holdRuns = true)
           let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
           vm.load()
-          source.holdHistory = true
+          source.holding.incl slSessionEvents
           if inBatch:
             batch proc() =
               vm.load()
@@ -936,7 +920,7 @@ suite "a reload and the answers still out":
           let answer =
             if missing: missingResult[SessionEventHistory]("gone")
             else: failure[SessionEventHistory]("the server is down")
-          source.histories[0](answer)
+          source.heldSessionEvents[0](answer)
           if not inBatch:
             # After the failure, the first load's answers arrive.
             source.answerRuns(0)
@@ -949,7 +933,7 @@ suite "a reload and the answers still out":
           check source.followers == newSeq[ProgressDelivery]()
           # Nothing more was asked: the failed history has no answer to
           # chain on.
-          check source.runLoads.len == 1 and source.linkLoads.len == 1
+          check source.heldSessionTestRuns.len == 1 and source.heldLinkSpans.len == 1
           vm.dispose()
           disposeRoot()
 
@@ -973,23 +957,23 @@ suite "a reload and the answers still out":
     for inBatch in [true, false]:
       createRoot proc(disposeRoot: proc()) =
         let source = heldAnswers(holdLinks = false, holdRuns = false)
-        source.holdHistory = true
+        source.holding.incl slSessionEvents
         let vm = newSessionTimelineVM(source, TestRunsSessionId, serverOrigin = TestRunsServer)
         vm.load()
-        check source.histories.len == 1
+        check source.heldSessionEvents.len == 1
         let revision = vm.revision.val
         if inBatch:
           batch proc() =
             vm.load()
-            source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+            source.inner.loadSessionEvents(TestRunsSessionId, source.heldSessionEvents[0])
         else:
           vm.load()
-          source.inner.loadSessionEvents(TestRunsSessionId, source.histories[0])
+          source.inner.loadSessionEvents(TestRunsSessionId, source.heldSessionEvents[0])
         check vm.state.val == asLoading
         check vm.revision.val == revision
-        check source.histories.len == 2
+        check source.heldSessionEvents.len == 2
         check vm.runLine.id.len == 0
-        source.inner.loadSessionEvents(TestRunsSessionId, source.histories[1])
+        source.inner.loadSessionEvents(TestRunsSessionId, source.heldSessionEvents[1])
         check vm.state.val == asReady
         check vm.revision.val > revision
         check vm.hasFileLinks

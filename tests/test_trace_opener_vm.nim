@@ -10,8 +10,9 @@
 ##   production source for trace links: opening a trace starts a replay
 ##   host, which the prototypes may not do, so every press is answered from
 ##   its script (per trace for replays and downloads) and recorded.
-## - `NoActions` leaves `submitAction` to the seam's base: a source with no
-##   way to send an action, which must never show a trace replaying.
+## - The package's stand-in source (`stand_in_sources.nim`) with no way to
+##   send an action (`noActions`, the seam's base answer): a source that
+##   must never show a trace replaying.
 ##
 ## Expected values are written out by hand from the invented links
 ## (`synthetic_test_runs.nim`).
@@ -20,8 +21,6 @@ import std/[strutils, unittest]
 import isonim/core/[owner, signals]
 import nim_agents/agent_harbor/trace_links
 import nim_agents_isonim_viewmodels
-
-type NoActions = ref object of AgentHarborDataSource
 
 proc ah(id: string; query = ""): TraceReference =
   let text = AgentHarborTracePrefix & id & (if query.len > 0: "?" & query else: "")
@@ -107,7 +106,8 @@ suite "loading a trace Agent Harbor holds":
 
   test "a source without actions shows the trace unavailable, never replaying":
     createRoot proc(disposeRoot: proc()) =
-      let source = NoActions(label: "reads only")
+      let source = newStandInDataSource(standInSourceParams(label = "reads only",
+                                                            noActions = true))
       let vm = newTraceOpenerVM(source)
       let trace = ah(OneTraceId)
       vm.load(trace)

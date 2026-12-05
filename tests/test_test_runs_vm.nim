@@ -12,24 +12,26 @@
 ##   and the prototypes may not write to a server, so every story reads and
 ##   writes through it. Its record is what the write tests read, and its
 ##   `startScript` and `sendUpdate` are the run's event stream.
-## - `NoActions` serves the same reads and leaves `submitAction` to the
-##   seam's base: a source with no way to send an action, which must never
-##   show a press as sent.
+## - The package's stand-in source (`stand_in_sources.nim`), standing in
+##   front of the scripted source, for what that source cannot stage:
+##   - with no way to send an action (`noActions`, the seam's base answer):
+##     a source that must never show a press as sent;
+##   - holding the platforms and runs from its second load on (`heldReload`),
+##     as a slow server would: the only way to observe the feed between a
+##     `load` clearing its data and the first answer, which a synchronous
+##     source never leaves room for;
+##   - holding its platform, catalog, run and record reads while each is in
+##     `holding` (`heldReads`), every held read answered when the test says
+##     with the scripted source's own answer at that time: a server whose
+##     reads answer late and out of order, so that an answer for a replaced
+##     load, one delivered inside the batch of a reload, and one after the
+##     panel was disposed can be delivered on demand. No other seam source
+##     does that for test runs: the scripted and fixture sources answer
+##     while called, `PendingDataSource` never answers, and the host-fed and
+##     live sources serve no test runs. It can also fail the runs read alone
+##     (`failing`), which the scripted source's one error (every test-run
+##     read) cannot.
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
-## - `HeldReload` serves the scripted source's first load and holds the
-##   answers of every later one, as a slow server would: the only way to
-##   observe the feed between a `load` clearing its data and the first
-##   answer, which a synchronous source never leaves room for.
-## - `HeldReads` is the scripted source with its platform, catalog, run and
-##   record reads each held while its flag is set, every held read answered
-##   when the test says with the scripted source's own answer at that time:
-##   a server whose reads answer late and out of order, so that an answer
-##   for a replaced load, one delivered inside the batch of a reload, and
-##   one after the panel was disposed can be delivered on demand. No seam
-##   source does that for test runs: the scripted and fixture sources answer
-##   while called, `PendingDataSource` never answers, and the host-fed and
-##   live sources serve no test runs. It can also fail the runs read alone,
-##   which the scripted source's one error (every test-run read) cannot.
 ##
 ## Expected values are written out by hand from the invented runs
 ## (`synthetic_test_runs.nim`), never computed through the reducer. The
@@ -44,81 +46,44 @@ import nim_agents_isonim_viewmodels
 
 const Dot = " \xC2\xB7 "
 
-type NoActions = ref object of AgentHarborDataSource
-  inner: ScriptedTestRunSource
+proc inner(source: StandInDataSource): ScriptedTestRunSource =
+  ## The scripted source the stand-in stands in front of.
+  ScriptedTestRunSource(source.over)
 
-method loadTestPlatforms(source: NoActions; done: TestPlatformsCallback) =
-  source.inner.loadTestPlatforms(done)
-method loadTestCatalog(source: NoActions; change: string; platform: seq[string];
-                       done: TestCatalogCallback) =
-  source.inner.loadTestCatalog(change, platform, done)
-method loadSessionTestRuns(source: NoActions; sessionId: string;
-                           done: SessionTestRunsCallback) =
-  source.inner.loadSessionTestRuns(sessionId, done)
+proc noActions(inner: ScriptedTestRunSource): StandInDataSource =
+  ## `inner`'s reads, and no way to send an action.
+  newStandInDataSource(standInSourceParams(label = "reads only", over = inner,
+                                           noActions = true))
 
-type HeldReload = ref object of AgentHarborDataSource
-  inner: ScriptedTestRunSource
-  loads: int
+proc heldReload(inner: ScriptedTestRunSource): StandInDataSource =
+  ## `inner`'s reads, with no way to send an action; `holdLater` holds its
+  ## platforms and runs from then on, never answered.
+  newStandInDataSource(standInSourceParams(label = "held reload", over = inner,
+                                           noActions = true))
 
-method loadTestPlatforms(source: HeldReload; done: TestPlatformsCallback) =
-  inc source.loads
-  if source.loads == 1: source.inner.loadTestPlatforms(done)
-method loadTestCatalog(source: HeldReload; change: string; platform: seq[string];
-                       done: TestCatalogCallback) =
-  source.inner.loadTestCatalog(change, platform, done)
-method loadSessionTestRuns(source: HeldReload; sessionId: string;
-                           done: SessionTestRunsCallback) =
-  if source.loads <= 1: source.inner.loadSessionTestRuns(sessionId, done)
+proc holdLater(source: StandInDataSource) =
+  source.holding = {slTestPlatforms, slSessionTestRuns}
 
-type HeldReads = ref object of AgentHarborDataSource
-  inner: ScriptedTestRunSource
-  holdPlatforms, holdCatalogs, holdRuns, holdRecord: bool
-  platforms, catalogs, runReads, records: seq[proc()]
-    ## The held reads, in the order asked; each answers with the scripted
-    ## source's answer when it is called.
-  runsError: string
-    ## When set, a runs read fails with it (the platforms and catalogs
-    ## still answer), read when the read answers.
+proc heldReads(fixture: string; sending = false): StandInDataSource =
+  ## The scripted source's reads, each held while its load is in `holding`
+  ## (nothing at first); it sends the operator's actions through the
+  ## scripted source (its script answers them, or holds them pending) only
+  ## when `sending`.
+  newStandInDataSource(standInSourceParams(label = "held reads",
+    over = ScriptedTestRunSource(testRunsFixture(fixture)), noActions = not sending))
 
-method loadTestPlatforms(source: HeldReads; done: TestPlatformsCallback) =
-  let inner = source.inner
-  if source.holdPlatforms: source.platforms.add proc() = inner.loadTestPlatforms(done)
-  else: inner.loadTestPlatforms(done)
-method loadTestCatalog(source: HeldReads; change: string; platform: seq[string];
-                       done: TestCatalogCallback) =
-  let inner = source.inner
-  if source.holdCatalogs:
-    source.catalogs.add proc() = inner.loadTestCatalog(change, platform, done)
-  else: inner.loadTestCatalog(change, platform, done)
-method loadSessionTestRuns(source: HeldReads; sessionId: string;
-                           done: SessionTestRunsCallback) =
-  let inner = source.inner
-  let answer = proc() =
-    if source.runsError.len > 0: done(failure[seq[TestRunState]](source.runsError))
-    else: inner.loadSessionTestRuns(sessionId, done)
-  if source.holdRuns: source.runReads.add answer
-  else: answer()
-method loadReviewRecord(source: HeldReads; scope: ReviewScope; done: ReviewCallback) =
-  let inner = source.inner
-  if source.holdRecord: source.records.add proc() = inner.loadReviewRecord(scope, done)
-  else: inner.loadReviewRecord(scope, done)
-method subscribeTestRun(source: HeldReads; id: string;
-                        callback: FeedCallback[TestRunUpdate]): Subscription[TestRunUpdate] =
-  source.inner.subscribeTestRun(id, callback)
+proc release[T](held: HeldCalls[T]) =
+  ## Every read held so far, in order, each answered with the scripted
+  ## source's answer now (one answered before is delivered again).
+  for at in 0 .. held.high: held.release(at)
 
-proc heldReads(fixture: string): HeldReads =
-  HeldReads(label: "held reads", inner: ScriptedTestRunSource(testRunsFixture(fixture)))
-
-proc release(reads: seq[proc()]) =
-  for answer in reads: answer()
-
-type HeldReadsSending = ref object of HeldReads
-  ## `HeldReads` that also sends the operator's actions, through the
-  ## scripted source (its script answers them, or holds them pending).
-
-method submitAction(source: HeldReadsSending; action: OperatorAction;
-                    done: ActionCallback) =
-  source.inner.submitAction(action, done)
+proc failRuns(source: StandInDataSource; reason: string) =
+  ## A runs read fails with `reason` (`""`: answers again), read when the
+  ## read answers; the platforms and catalogs still answer.
+  if reason.len > 0:
+    source.failure = reason
+    source.failing.incl slSessionTestRuns
+  else: source.failing.excl slSessionTestRuns
 
 let LinuxKey = platformKey(LinuxX86)
 let LinuxArmKey = platformKey(LinuxArm)
@@ -651,7 +616,7 @@ suite "the open control and the requests a press builds":
   test "a press on a source without actions shows failed, never sent":
     createRoot proc(disposeRoot: proc()) =
       let inner = ScriptedTestRunSource(testRunsFixture("populated"))
-      let source = NoActions(label: "reads only", inner: inner)
+      let source = noActions(inner)
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asReady
@@ -990,7 +955,7 @@ suite "a long catalog: a read between two changes builds no row":
 
   test "a load clears the rows before its first answer":
     createRoot proc(disposeRoot: proc()) =
-      let source = HeldReload(inner: ScriptedTestRunSource(testRunsFixture("long")))
+      let source = heldReload(ScriptedTestRunSource(testRunsFixture("long")))
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asReady
@@ -998,6 +963,7 @@ suite "a long catalog: a read between two changes builds no row":
       let rows = vm.focusables
       check rows.len == 320
       check vm.feed.testOf(rows[0]).name.len > 0
+      source.holdLater()
       vm.load()   # held: no answer yet
       check vm.state == asLoading
       check vm.testCount == 0
@@ -1017,20 +983,20 @@ suite "a reload and the answers still out":
   test "a read answered after the panel was disposed moves nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("running")
-      source.holdPlatforms = true
-      source.holdCatalogs = true
-      source.holdRuns = true
-      source.holdRecord = true
+      source.holding.incl slTestPlatforms
+      source.holding.incl slTestCatalog
+      source.holding.incl slSessionTestRuns
+      source.holding.incl slReviewRecord
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asLoading
       let feed = vm.feed
       let revision = feed.revision.val
       vm.dispose()
-      source.holdCatalogs = false
-      source.platforms.release()
-      source.runReads.release()
-      source.records.release()
+      source.holding.excl slTestCatalog
+      source.heldTestPlatforms.release()
+      source.heldSessionTestRuns.release()
+      source.heldReviewRecords.release()
       check feed.revision.val == revision
       check feed.offers.len == 0
       check feed.runs.len == 0
@@ -1042,26 +1008,26 @@ suite "a reload and the answers still out":
   test "a catalog asked for a replaced load folds nothing, inside the reload's batch or after it":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdCatalogs = true
+      source.holding.incl slTestCatalog
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asReady
-      let first = source.catalogs.len
+      let first = source.heldTestCatalogs.len
       check first == vm.feed.offers.len
       check first > 1
       check vm.testCount == 0
       batch proc() =
         vm.load()
-        source.catalogs[0]()          # the first load's, in the reload's batch
+        source.heldTestCatalogs.release(0)          # the first load's, in the reload's batch
       check vm.state == asReady
-      check source.catalogs.len == 2 * first
+      check source.heldTestCatalogs.len == 2 * first
       check not vm.feed.catalogs[0].loaded
       check vm.testCount == 0
-      for i in 1 ..< first: source.catalogs[i]()   # the first load's, after it
+      for i in 1 ..< first: source.heldTestCatalogs.release(i)   # the first load's, after it
       for c in vm.feed.catalogs: check not c.loaded
       check vm.testCount == 0
       # The reload's own catalogs fold.
-      for i in first ..< 2 * first: source.catalogs[i]()
+      for i in first ..< 2 * first: source.heldTestCatalogs.release(i)
       for c in vm.feed.catalogs: check c.loaded
       check vm.testCount == testsOver("populated").testCount
       vm.dispose()
@@ -1070,16 +1036,16 @@ suite "a reload and the answers still out":
   test "an older fan's outcomes after a new fan has started fold nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdCatalogs = true
+      source.holding.incl slTestCatalog
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
-      let first = source.catalogs.len
+      let first = source.heldTestCatalogs.len
       vm.load()                       # a new fan, held too
-      check source.catalogs.len == 2 * first
-      source.catalogs[first]()        # the new fan's first outcome
+      check source.heldTestCatalogs.len == 2 * first
+      source.heldTestCatalogs.release(first)        # the new fan's first outcome
       check vm.feed.catalogs[0].loaded
       let revision = vm.feed.revision.val
-      for i in 0 ..< first: source.catalogs[i]()   # every outcome of the old fan
+      for i in 0 ..< first: source.heldTestCatalogs.release(i)   # every outcome of the old fan
       check vm.feed.revision.val == revision
       for i in 1 ..< first: check not vm.feed.catalogs[i].loaded
       vm.dispose()
@@ -1107,22 +1073,22 @@ suite "a reload and the answers still out":
   test "an older runs answer, in the reload's batch or after it, folds nothing and follows nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("running")
-      source.holdRuns = true
+      source.holding.incl slSessionTestRuns
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asLoading
       batch proc() =
         vm.load()
-        source.runReads[0]()          # the first load's, in the reload's batch
+        source.heldSessionTestRuns.release(0)          # the first load's, in the reload's batch
       check vm.state == asLoading
       check vm.feed.runs.len == 0
       vm.load()
-      source.runReads[1]()            # the second load's, after the third
+      source.heldSessionTestRuns.release(1)            # the second load's, after the third
       check vm.state == asLoading
       check vm.feed.runs.len == 0
       check source.inner.sendEvent(testFinishedEvent("run-2", LinuxX86, running,
                                                      "passed", 9)).len == 0
-      source.runReads[2]()
+      source.heldSessionTestRuns.release(2)
       check vm.state == asReady
       check vm.feed.runs.len == 2
       check source.inner.sendEvent(testFinishedEvent("run-2", LinuxX86, running,
@@ -1133,26 +1099,26 @@ suite "a reload and the answers still out":
   test "a failed reload, then an older answer, folds nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("running")
-      source.holdCatalogs = true
-      source.holdRecord = true
+      source.holding.incl slTestCatalog
+      source.holding.incl slReviewRecord
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asReady
       source.inner.testRunsError = "the fleet cannot be reached"
-      source.holdCatalogs = false
+      source.holding.excl slTestCatalog
       vm.load()
       check vm.state == asError
       check vm.error == "the fleet cannot be reached"
       let revision = vm.feed.revision.val
       source.inner.testRunsError = ""
-      check source.records.len == 2
-      source.catalogs.release()       # the first load's catalogs
-      source.records[0]()             # the first load's record
+      check source.heldReviewRecords.len == 2
+      source.heldTestCatalogs.release()       # the first load's catalogs
+      source.heldReviewRecords.release(0)             # the first load's record
       check vm.feed.revision.val == revision
       check vm.feed.catalogs.len == 0
       check vm.feed.joined.len == 0
       check vm.state == asError
-      source.records[1]()             # the failed load's own record still joins
+      source.heldReviewRecords.release(1)             # the failed load's own record still joins
       check vm.feed.joined.len > 0
       vm.dispose()
       disposeRoot()
@@ -1164,12 +1130,12 @@ suite "a reload and the answers still out":
       vm.load()
       let headline = vm.headline
       check headline.len > 0
-      source.holdRuns = true
+      source.holding.incl slSessionTestRuns
       source.inner.runs.add runningRun()
       vm.feed.refreshRuns()
       check vm.state == asReady
       check vm.headline == headline
-      source.runReads[0]()
+      source.heldSessionTestRuns.release(0)
       check vm.feed.runs.len == 2
       check vm.headline == RunningHeadline
       vm.dispose()
@@ -1184,15 +1150,15 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
   test "a catalog answered after the panel was disposed folds nothing":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdCatalogs = true
+      source.holding.incl slTestCatalog
       let vm = newTestRunsVM(source, testRunsScope())
       vm.load()
       check vm.state == asReady
-      check source.catalogs.len > 1
+      check source.heldTestCatalogs.len > 1
       let feed = vm.feed
       let revision = feed.revision.val
       vm.dispose()
-      source.catalogs.release()
+      source.heldTestCatalogs.release()
       check feed.revision.val == revision
       for c in feed.catalogs: check not c.loaded
       disposeRoot()
@@ -1200,7 +1166,7 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
   test "a failed runs read moves no revision, and a reread that answers shows the panel ready":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("finished")
-      source.holdRuns = true
+      source.holding.incl slSessionTestRuns
       let vm = newTestRunsVM(source, testRunsScope())
       var heard = 0
       discard vm.feed.listen(proc() = inc heard)
@@ -1208,15 +1174,15 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       check vm.state == asLoading
       let revision = vm.feed.revision.val
       let calls = heard
-      source.runsError = "the runs cannot be read"
-      source.runReads[0]()
+      source.failRuns("the runs cannot be read")
+      source.heldSessionTestRuns.release(0)
       check vm.state == asError
       check vm.error == "the runs cannot be read"
       check vm.feed.revision.val == revision
       check heard == calls
-      source.runsError = ""
+      source.failRuns("")
       vm.feed.refreshRuns()
-      source.runReads[1]()
+      source.heldSessionTestRuns.release(1)
       check vm.state == asReady
       check vm.error == ""
       check vm.feed.runs.len == 1
@@ -1259,7 +1225,7 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
     createRoot proc(disposeRoot: proc()) =
       let expected = testsOver("populated").testCount
       let source = heldReads("populated")
-      source.holdCatalogs = true
+      source.holding.incl slTestCatalog
       let vm = newTestRunsVM(source, testRunsScope())
       let feed = vm.feed
       var answering = false
@@ -1275,16 +1241,16 @@ suite "answers out at a disposal, a failed runs read, a closed feed":
       vm.load()
       let offered = feed.offers.len
       check offered > 1
-      check source.catalogs.len == offered
+      check source.heldTestCatalogs.len == offered
       answering = true
-      source.catalogs[0]()
+      source.heldTestCatalogs.release(0)
       answering = false
       check reloads == 1
       check reloadedWhileAnswering
-      check source.catalogs.len == 2 * offered
-      for i in 1 ..< offered: source.catalogs[i]()
+      check source.heldTestCatalogs.len == 2 * offered
+      for i in 1 ..< offered: source.heldTestCatalogs.release(i)
       for c in feed.catalogs: check not c.loaded
-      for i in offered ..< 2 * offered: source.catalogs[i]()
+      for i in offered ..< 2 * offered: source.heldTestCatalogs.release(i)
       check vm.state == asReady
       check feed.catalogs.len == offered
       for c in feed.catalogs: check c.loaded
@@ -1448,51 +1414,51 @@ suite "the feed's own root, ended by close":
   test "a feed made outside any owner and closed folds no answer that comes after":
     check getOwner().isNil
     let source = heldReads("populated")
-    source.holdPlatforms = true
-    source.holdCatalogs = true
-    source.holdRuns = true
-    source.holdRecord = true
+    source.holding.incl slTestPlatforms
+    source.holding.incl slTestCatalog
+    source.holding.incl slSessionTestRuns
+    source.holding.incl slReviewRecord
     let feed = newTestRunFeed(source, testRunsScope())
     feed.load()
     check feed.state.val == asLoading
-    check source.platforms.len == 1
-    check source.runReads.len == 1
-    check source.records.len == 1
+    check source.heldTestPlatforms.len == 1
+    check source.heldSessionTestRuns.len == 1
+    check source.heldReviewRecords.len == 1
     let revision = feed.revision.val
     feed.close()
-    source.platforms.release()
-    source.runReads.release()
-    source.records.release()
+    source.heldTestPlatforms.release()
+    source.heldSessionTestRuns.release()
+    source.heldReviewRecords.release()
     check feed.revision.val == revision
     check feed.offers.len == 0
     check feed.runs.len == 0
     check feed.joined.len == 0
     # The platforms' late answer asks for no catalog.
-    check source.catalogs.len == 0
+    check source.heldTestCatalogs.len == 0
     check feed.state.val == asLoading
 
   test "a close while the catalogs' fan-out is out folds none of the catalogs still out":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdCatalogs = true
+      source.holding.incl slTestCatalog
       let feed = newTestRunFeed(source, testRunsScope())
       feed.load()
       check feed.state.val == asReady
       let offered = feed.offers.len
       check offered > 1
-      check source.catalogs.len == offered
+      check source.heldTestCatalogs.len == offered
       # One catalog answers before the close, the others after it.
-      source.catalogs[0]()
+      source.heldTestCatalogs.release(0)
       check feed.catalogs[0].loaded
       let tests = feed.tests.len
       check tests > 0
       let revision = feed.revision.val
       feed.close()
-      for i in 1 ..< offered: source.catalogs[i]()
+      for i in 1 ..< offered: source.heldTestCatalogs.release(i)
       check feed.revision.val == revision
       check feed.catalogs[0].loaded
       for i in 1 ..< offered: check not feed.catalogs[i].loaded
-      check source.catalogs.len == offered
+      check source.heldTestCatalogs.len == offered
       # What was held at the close stays readable.
       check feed.tests.len == tests
       disposeRoot()
@@ -1500,17 +1466,17 @@ suite "the feed's own root, ended by close":
   test "a second close does nothing, and a listener registered before hears nothing after":
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdRuns = true
+      source.holding.incl slSessionTestRuns
       let feed = newTestRunFeed(source, testRunsScope())
       var heard = 0
       let id = feed.listen(proc() = inc heard)
       feed.load()
-      check source.runReads.len == 1
+      check source.heldSessionTestRuns.len == 1
       let calls = heard
       let revision = feed.revision.val
       feed.close()
       feed.close()
-      source.runReads.release()
+      source.heldSessionTestRuns.release()
       check feed.revision.val == revision
       check feed.runs.len == 0
       check heard == calls
@@ -1520,7 +1486,7 @@ suite "the feed's own root, ended by close":
       check late != id
       feed.unlisten(late)
       feed.load()           # after close: asks nothing
-      check source.runReads.len == 1
+      check source.heldSessionTestRuns.len == 1
       check heard == calls
       # The owner's disposal after the closes ends nothing more.
       disposeRoot()
@@ -1537,17 +1503,17 @@ suite "the feed's own root, ended by close":
       let offers = feed.offers.len
       check runs > 0
       check offers > 0
-      source.holdPlatforms = true
-      source.holdRuns = true
+      source.holding.incl slTestPlatforms
+      source.holding.incl slSessionTestRuns
       feed.refreshRuns()
-      check source.runReads.len == 1
+      check source.heldSessionTestRuns.len == 1
       let revision = feed.revision.val
       vm.dispose()
-      source.runReads.release()
+      source.heldSessionTestRuns.release()
       check feed.revision.val == revision
       feed.load()
-      check source.platforms.len == 0
-      check source.runReads.len == 1
+      check source.heldTestPlatforms.len == 0
+      check source.heldSessionTestRuns.len == 1
       check feed.runs.len == runs
       check feed.offers.len == offers
       check feed.revision.val == revision
@@ -1573,17 +1539,16 @@ suite "the feed's own root, ended by close":
 
   test "a start confirmed after the close reads the runs no more, and one pressed after it is still sent":
     createRoot proc(disposeRoot: proc()) =
-      let source = HeldReadsSending(label: "held reads",
-        inner: ScriptedTestRunSource(testRunsFixture("populated")))
+      let source = heldReads("populated", sending = true)
       source.inner.script.setRule(oaStartTestRun, neverAnswered())
       let feed = newTestRunFeed(source, testRunsScope())
       feed.load()
       check feed.state.val == asReady
-      source.holdRuns = true
+      source.holding.incl slSessionTestRuns
       # Before the close, a confirmed start reads the session's runs again.
       check feed.submit(feed.runRequest([bound], [LinuxKey]))
       source.inner.script.settle(0, ok = true)
-      check source.runReads.len == 1
+      check source.heldSessionTestRuns.len == 1
       var answered = 0
       check feed.submit(feed.runRequest([depth], [LinuxKey]),
                         proc(entry: TrackedAction) = inc answered)
@@ -1598,7 +1563,7 @@ suite "the feed's own root, ended by close":
       source.inner.script.settle(0, ok = true)
       check answered == 2
       # Neither confirmation reads the runs again, and nothing moves.
-      check source.runReads.len == 1
+      check source.heldSessionTestRuns.len == 1
       check feed.revision.val == revision
       disposeRoot()
 
@@ -1630,38 +1595,38 @@ suite "readiness marks":
     var marks: seq[int64]
     createRoot proc(disposeRoot: proc()) =
       let source = heldReads("populated")
-      source.holdPlatforms = true
-      source.holdCatalogs = true
-      source.holdRuns = true
-      source.holdRecord = true
+      source.holding.incl slTestPlatforms
+      source.holding.incl slTestCatalog
+      source.holding.incl slSessionTestRuns
+      source.holding.incl slReviewRecord
       let vm = newTestRunsVM(source, testRunsScope())
       check vm.readiness == vm.feed.readiness
       vm.load()
       clock.advance(10)
       marks.add vm.readiness.completeAt("test-platforms")   # -1: not yet
-      source.platforms[0]()
+      source.heldTestPlatforms.release(0)
       marks.add vm.readiness.completeAt("test-platforms")   # 10
       marks.add vm.readiness.firstAt("test-catalogs")       # -1: none yet
       clock.advance(5)
-      source.catalogs[0]()
+      source.heldTestCatalogs.release(0)
       marks.add vm.readiness.firstAt("test-catalogs")       # 15
       marks.add vm.readiness.completeAt("test-catalogs")    # -1: one of several
-      source.catalogs.release()   # the first again: dropped, already answered
+      source.heldTestCatalogs.release()   # the first again: dropped, already answered
       marks.add vm.readiness.completeAt("test-catalogs")    # 15
       clock.advance(5)
-      source.runReads[0]()
-      source.records[0]()
+      source.heldSessionTestRuns.release(0)
+      source.heldReviewRecords.release(0)
       marks.add vm.readiness.completeAt("test-runs")        # 20
       marks.add vm.readiness.completeAt("test-record")      # 20
       # A reload starts them again; a replaced load's answer and a failure
       # mark nothing.
       vm.load()
       vm.load()
-      source.platforms[1]()       # the replaced load's
+      source.heldTestPlatforms.release(1)       # the replaced load's
       marks.add vm.readiness.completeAt("test-platforms")   # -1
       source.inner.testRunsError = "the fleet cannot be reached"
-      source.platforms[2]()
-      source.runReads[2]()
+      source.heldTestPlatforms.release(2)
+      source.heldSessionTestRuns.release(2)
       marks.add vm.readiness.completeAt("test-platforms")   # -1: failed
       marks.add vm.readiness.completeAt("test-runs")        # -1: failed
       vm.dispose()

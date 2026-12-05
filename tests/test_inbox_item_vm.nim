@@ -9,10 +9,17 @@
 ##   the prototypes may not write to an Agent Harbor server, so every press
 ##   goes to this scripted seam, which answers from its script and records
 ##   what it received. Its record is what these tests read.
-## - `SeamOnly` is an `AgentHarborDataSource` that serves one item's page and
-##   leaves `submitAction` to the base: the case the base's "does not
-##   provide" answer exists for (a source with no way to send an action must
-##   never show one as sent).
+## - The package's stand-in source (`stand_in_sources.nim`) in front of the
+##   scripted source, serving its item's page with no way to send an action
+##   (`noActions`): the case the base's "does not provide" answer exists for
+##   (a source with no way to send an action must never show one as sent).
+## - `RecordingSource` (kept, not the stand-in) serves one page and keeps
+##   every action it is sent, typed, answering each at once: the approval
+##   cases read the sent action's fields (its scope), and the feedback cases
+##   build a page the fixtures do not hold. The stand-in sends actions
+##   through the source it stands in front of, and the scripted source keeps
+##   each action as text only (`record`), so neither holds the typed action
+##   these checks read.
 ## - nim-everywhere's `FakeAsyncContext` is the page's one clock: it drives
 ##   the heartbeat, the readiness marks and `submit`'s expiry. One case reads
 ##   the host's wall clock on purpose: it pins `submit`'s default when no
@@ -31,13 +38,6 @@ import isonim/core/[owner, signals]
 import isonim/services/readiness
 import nim_everywhere/fake_time
 import nim_agents_isonim_viewmodels
-
-type SeamOnly = ref object of AgentHarborDataSource
-  detail: InboxItemDetail
-
-method loadInboxItemDetail(source: SeamOnly; item: InboxItemRef;
-                           done: ItemDetailCallback) =
-  done(success(source.detail))
 
 proc pageOf(name: string;
             tracker: ActionTracker = nil): (ScriptedActionSource, InboxItemVM) =
@@ -438,10 +438,9 @@ suite "no write reaches anything but the seam":
   test "a source without actions answers that it does not provide them, and the page shows the press failed":
     createRoot proc(disposeRoot: proc()) =
       let f = itemFixture("question")
-      var detail: InboxItemDetail
-      for d in f.source.details:
-        if d.itemId == f.item.id: detail = d
-      let source = SeamOnly(label: "no actions", detail: detail)
+      let source = newStandInDataSource(standInSourceParams(label = "no actions",
+                                                            over = f.source,
+                                                            noActions = true))
       let vm = newInboxItemVM(source, f.item, f.sessionId)
       vm.load()
       vm.setText("Keep it.")

@@ -13,10 +13,12 @@
 ##   subscribes to every kind the source sends and writes down each delivery,
 ##   so the order and multiplicity of deliveries can be compared with the
 ##   scenario's own entries.
-## - `LoadsOnlySource` is a `SnapshotDataSource` that leaves every new
-##   `subscribe…` method to the base: a server that answers loads and has no
-##   streams, which is the case the base methods' "does not provide" answer
-##   exists for and which no production source in this repo is any more.
+## - `loadsOnly` is the package's stand-in source (`stand_in_sources.nim`)
+##   over a listing and its plans, which leaves every `subscribe…` method but
+##   the progress stream to the seam's base: a server that answers loads and
+##   has no streams, which is the case the base methods' "does not provide"
+##   answer exists for and which no production source in this repo is any
+##   more.
 ##
 ## Everything else is production code: the playback source, the scenarios
 ## and the viewmodels over them. The expected viewmodel states at each named
@@ -1162,7 +1164,11 @@ suite "the viewmodels at each named moment":
 # The seam's subscriptions
 # ---------------------------------------------------------------------------
 
-type LoadsOnlySource = ref object of SnapshotDataSource
+proc loadsOnly(scenario: PlaybackScenario): StandInDataSource =
+  ## The scenario's first listing and its plans, answered at once, with no
+  ## stream but the progress events.
+  newStandInDataSource(standInSourceParams(label = "loads only",
+    snapshot = scenario.first, initiatives = scenario.initiatives))
 
 suite "the session activity timeline at each named moment":
   test "session-run: the jitter session's timeline, stepping forward and after seeking back":
@@ -1414,8 +1420,7 @@ suite "the viewmodels follow a source through the seam":
   test "a source that only answers loads leaves the viewmodels as loaded":
     createRoot proc(disposeRoot: proc()) =
       let scenario = frontEndsScenario()
-      let source = LoadsOnlySource(label: "loads only", snapshot: scenario.first,
-                                   initiatives: scenario.initiatives)
+      let source = loadsOnly(scenario)
       let v = viewsOver(source, RouteCache)
       check v.fleet.state.val == asReady
       check v.fleet.counts.listed == 4
@@ -1443,8 +1448,7 @@ suite "the viewmodels follow a source through the seam":
     # counts it, with no second load of the initiatives.
     createRoot proc(disposeRoot: proc()) =
       let scenario = frontEndsScenario()
-      let source = LoadsOnlySource(label: "loads only", snapshot: scenario.first,
-                                   initiatives: scenario.initiatives)
+      let source = loadsOnly(scenario)
       let panel = newInitiativesVM(source)
       panel.load()
       proc ids(row: InitiativeRow): seq[string] =
