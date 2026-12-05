@@ -2,8 +2,11 @@
 ## parameter does to the answers, held calls answered in any order (and
 ## again, as a duplicate delivery), a stream with no events or with events
 ## sent right after the plans, raw callbacks kept past a cancellation, the
-## command source's held discovery, and a viewmodel over a stand-in whose
-## answers come on fake time.
+## command source's held discovery, a viewmodel over a stand-in whose
+## answers come on fake time, and a stand-in in front of another source:
+## its answers and streams, held calls released with that source's answer
+## at the moment of release (or the load's failure then), what each held
+## call asked, and no way to send an action.
 ##
 ## No mocks: the stand-ins are the package's own sources for stories and
 ## tests, exercised here through the seam's methods and through a real
@@ -224,6 +227,143 @@ suite "the stand-in data source":
       check list.revision.val == before
       check list.rows.len == 1
       disposeRoot()
+
+suite "the stand-in in front of another source":
+  proc scriptedInbox(): ScriptedActionSource =
+    ScriptedActionSource(inboxFixture("populated"))
+
+  proc next(): CursorPost = CursorPost(direction: pdNext, expectedVersion: -1)
+
+  test "what it does not hold is the other source's: its answers, streams and writes":
+    let scripted = scriptedInbox()
+    let source = newStandInDataSource(standInSourceParams(label = "in front",
+                                                          over = scripted))
+    var read: DataResult[InboxRead]
+    source.loadInboxRead("default", proc(answer: DataResult[InboxRead]) = read = answer)
+    check read.ok
+    check read.value.snapshot.items.len == scripted.inbox.items.len
+    check read.value.snapshot.items.len > 0
+    # The notice stream is the scripted source's: a post through the
+    # stand-in moves the scripted cursor and its notice reaches the
+    # subscriber.
+    var notices = 0
+    let subscription = source.subscribeInboxNotices(
+      proc(answer: DataResult[InboxNotice]): ProgressDelivery =
+        inc notices
+        pdApplied)
+    check subscription.active
+    var moved: DataResult[CursorAnswer]
+    source.postInboxCursor("default", next(),
+                           proc(answer: DataResult[CursorAnswer]) = moved = answer)
+    check moved.ok and moved.value.hasItem
+    check notices == 1
+    check scripted.cursorOf("default").current.id == moved.value.item.id
+    # A write goes to the scripted source, which records it.
+    var receipt: DataResult[ActionReceipt]
+    source.submitAction(OperatorAction(kind: oaMarkViewing, itemId: "item-1"),
+                        proc(answer: DataResult[ActionReceipt]) = receipt = answer)
+    check receipt.ok
+    check scripted.record.len == 1
+    # The reset stream is the scripted source's too, and only that one: a
+    # reset it sends reaches the stand-in's reset subscriber and not a
+    # session's reset subscriber, which no scripted reset concerns.
+    var resets, sessionResets = 0
+    let resetSub = source.subscribeResets(
+      proc(answer: DataResult[StreamReset]): ProgressDelivery =
+        if answer.ok: inc resets
+        pdApplied)
+    let sessionResetSub = source.subscribeSessionResets("s1",
+      proc(answer: DataResult[StreamReset]): ProgressDelivery =
+        inc sessionResets
+        pdApplied)
+    check resetSub.active
+    discard scripted.resetSubscribers.broadcast(success(StreamReset(reason: "test")))
+    check resets == 1
+    check sessionResets == 0
+    resetSub.cancel()
+    sessionResetSub.cancel()
+    subscription.cancel()
+
+  test "held posts keep what they asked; released in order with the source's answer then":
+    let scripted = scriptedInbox()
+    let source = newStandInDataSource(standInSourceParams(over = scripted,
+                                                          holding = {slCursorPost}))
+    var answers: seq[string]
+    for i in 0 .. 2:
+      var post = next()
+      post.landedOn = "landed-" & $i
+      source.postInboxCursor("default", post,
+        proc(answer: DataResult[CursorAnswer]) = answers.add answer.value.item.id)
+    check answers.len == 0
+    check source.heldCursorPosts.len == 3 and source.heldCursorPosts.pending == 3
+    check source.heldCursorPosts.request(1).load == slCursorPost
+    check source.heldCursorPosts.request(1).cursorName == "default"
+    check source.heldCursorPosts.request(1).post.landedOn == "landed-1"
+    check source.heldCursorPosts.request(2).post.direction == pdNext
+    # Nothing moved the scripted cursor yet: a held post is not sent.
+    check scripted.cursorOf("default").visited.len == 0
+    source.heldCursorPosts.releaseNext()
+    check answers.len == 1 and source.heldCursorPosts.pending == 2
+    let first = answers[0]
+    check scripted.cursorOf("default").current.id == first
+    source.heldCursorPosts.releasePending()
+    check answers.len == 3 and source.heldCursorPosts.pending == 0
+    check answers[1] != first   # each answered by the cursor as it stood then
+    source.heldCursorPosts.releasePending()   # nothing left: nothing again
+    check answers.len == 3
+
+  test "a released call answers as the source is now, or with the load's failure then":
+    let scripted = scriptedInbox()
+    let source = newStandInDataSource(standInSourceParams(over = scripted,
+      holding = {slItemDetail}, failure = "the page cannot be read"))
+    let item = InboxItemRef(id: scripted.details[0].itemId)
+    var pages: seq[DataResult[InboxItemDetail]]
+    for _ in 0 .. 1:
+      source.loadInboxItemDetail(item, proc(answer: DataResult[InboxItemDetail]) =
+        pages.add answer)
+    check source.heldItemDetails.request(0).item == item
+    scripted.details[0].prompt = "changed since the call"
+    source.heldItemDetails.release(0)
+    check pages.len == 1 and pages[0].ok
+    check pages[0].value.prompt == "changed since the call"
+    source.failing.incl slItemDetail
+    source.heldItemDetails.release(1)
+    check pages.len == 2 and not pages[1].ok
+    check pages[1].error == "the page cannot be read"
+    # Released again: a duplicate delivery, as `answer` passes on.
+    source.failing.excl slItemDetail
+    source.heldItemDetails.release(1)
+    check pages.len == 3 and pages[2].ok
+
+  test "with no way to send an action it answers the seam's base, in its own label":
+    let scripted = scriptedInbox()
+    let source = newStandInDataSource(standInSourceParams(label = "reads only",
+      over = scripted, noActions = true))
+    var receipt: DataResult[ActionReceipt]
+    source.submitAction(OperatorAction(kind: oaMarkViewing, itemId: "item-1"),
+                        proc(answer: DataResult[ActionReceipt]) = receipt = answer)
+    check not receipt.ok
+    check receipt.error == "the data source 'reads only' does not provide operator actions"
+    check scripted.record.len == 0
+
+  test "without another source a held history is released with its own answer":
+    let source = newStandInDataSource(standInSourceParams(label = "own data",
+                                                          holding = {slSessionEvents}))
+    var history: seq[DataResult[SessionEventHistory]]
+    source.loadSessionEvents("s9", proc(answer: DataResult[SessionEventHistory]) =
+      history.add answer)
+    check history.len == 0
+    check source.heldSessionEvents.request(0).sessionId == "s9"
+    source.heldSessionEvents.release(0)
+    check history.len == 1 and not history[0].ok and history[0].missing
+    check history[0].error == "no session s9 in own data"
+
+  test "a call held with `hold` alone has no source to release it":
+    var held: HeldCalls[int]
+    held.hold(proc(answer: DataResult[int]) = discard)
+    expect ValueError:
+      held.release(0)
+    check held.pending == 1
 
 suite "the stand-in command source":
   const Body = """{"commands": [
