@@ -44,6 +44,15 @@
 ## shows and started again with each of its loads. So one load asks the
 ## source once, one subscription follows its frames, and a frame folds into
 ## one set of sessions that both read.
+##
+## **The listing is a `FleetListing`** (`fleet_listing.nim`): the panel made
+## over a source makes its own, in its own root, and ends it with itself;
+## made over a listing (`newInitiativesVM(listing)`), it reads the one a host
+## made for every surface it composes over that source (the tab strips, the
+## fleet list), and leaves it to the host. Either way the listing loads the
+## sessions, follows their frames, resumes and resets, and hands each to the
+## panel, which folds them into its own sessions; `feeds.frames`,
+## `feeds.resumes` and `feeds.resets` are the listing's.
 
 import std/strutils
 import isonim/core/[signals, computation, owner, batch]
@@ -53,8 +62,10 @@ import ./progress_feed
 import ./source_feed
 import ./source_loads
 import ./session_items
+import ./fleet_listing
 
-export data_source, progress_feed, session_items, viewmodel, signals, computation
+export data_source, progress_feed, session_items, viewmodel, signals, computation,
+  fleet_listing
 
 type
   InitiativeRow* = object
@@ -95,8 +106,11 @@ type
     folded: seq[string]
     expanded: seq[string]
     loaded: Signal[bool]
-      ## True from the first `load`: both loads' questions are asked.
-    listing: AsyncValue[FleetSnapshot]
+      ## True from the first `load`: the initiatives' question is asked.
+    fleet: FleetListing
+      ## The listing the sessions come from: the panel's own, or a host's.
+    reader: ListingReader
+      ## The panel as one of the listing's readers.
     plans: AsyncValue[seq[Initiative]]
     readiness*: ReadinessMarks
       ## Per `load`: `initiatives` (the rows) and `initiative-sessions`
@@ -108,6 +122,8 @@ type
       ## Composing viewmodels' elements, recorded with each listing answer
       ## shown (`markSessionsShown`).
     feeds: SourceFeeds
+      ## The listing's frames, resumes and resets, and the panel's own
+      ## progress feed (`readerFeeds`).
     progressState*: Signal[AsyncState]
       ## The progress feed: `asIdle` before `load`, `asReady` while subscribed,
       ## `asError` when the source does not provide progress events.
@@ -119,13 +135,41 @@ proc sessionsChanged(vm: InitiativesVM) =
   vm.sessionsRevision.val = vm.sessionsRevision.val + 1
   vm.revision.val = vm.revision.val + 1
 
-proc newInitiativesVM*(source: AgentHarborDataSource;
-                       policy = tabStripSessionPolicy()): InitiativesVM =
+proc applyFleetFrame*(vm: InitiativesVM; frame: FleetFrame): bool
+proc resume*(vm: InitiativesVM; event: ResumeEvent): bool
+proc startOver(vm: InitiativesVM)
+proc loadOwn(vm: InitiativesVM)
+
+proc listingReaderOf(vm: InitiativesVM): ListingReader =
+  ## The panel as a reader of its listing. A procedure of its own, so the
+  ## hooks' closures hold the panel and nothing else of its constructor.
+  let target = vm
+  newListingReader(
+    answered = proc(snapshot: FleetSnapshot) =
+      target.directory = initSessionDirectory(snapshot.sessions)
+      target.nowMs = snapshot.capturedAtMs
+      target.sessionsChanged()
+      # Shown in the same step for every viewmodel that composes the
+      # panel and reads these sessions.
+      for (marks, element) in target.sessionMarks:
+        marks.markComplete(element),
+    failed = nil,   # a listing failure leaves the sessions as counts only
+    frame = proc(frame: FleetFrame): bool = target.applyFleetFrame(frame),
+    resumed = proc(event: ResumeEvent): bool = target.resume(event),
+    reset = proc() =
+      target.startOver()
+      target.loadOwn(),
+    marks = vm.readiness, element = "initiative-sessions")
+
+proc buildInitiativesVM(source: AgentHarborDataSource; given: FleetListing;
+                        policy: SessionPolicy): InitiativesVM =
   withViewModel proc(dispose: proc()): InitiativesVM =
-    let feeds = newSourceFeeds()
-    # Disposing the viewmodel's root unsubscribes it from its source.
-    onCleanup proc() = feeds.close()
-    let vm = InitiativesVM(source: source, policy: policy,
+    # Over a source, the panel's own listing, made in its root so it ends
+    # with the panel; over a listing, the host's, which it never ends.
+    let fleet = if given.isNil: newFleetListing(source) else: given
+    let own = newSourceFeeds()
+    let feeds = fleet.readerFeeds(own)
+    let vm = InitiativesVM(source: fleet.source, policy: policy, fleet: fleet,
                            directory: initSessionDirectory(),
                            revision: createSignal(0),
                            sessionsRevision: createSignal(0),
@@ -134,24 +178,16 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
                            readiness: newReadinessMarks("agent-harbor:"),
                            feeds: feeds, progressState: feeds.progress.state,
                            progressError: feeds.progress.error)
+    vm.reader = vm.listingReaderOf()
+    let reader = vm.reader
+    # Disposing the viewmodel's root unsubscribes it from its source and
+    # takes it off its listing's readers; the listing goes on for the others.
+    onCleanup proc() =
+      own.close()
+      fleet.leave(reader)
     let target = vm
     proc asked(): Option[AgentHarborDataSource] =
       if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
-    # The listing first, as the panel always asked: its sessions give the
-    # initiatives' rows their states.
-    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
-      asked,
-      proc(source: AgentHarborDataSource; done: FleetCallback) =
-        source.loadFleet(done),
-      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
-        target.directory = initSessionDirectory(snapshot.sessions)
-        target.nowMs = snapshot.capturedAtMs
-        target.sessionsChanged()
-        # Shown in the same step for every viewmodel that composes the
-        # panel and reads these sessions.
-        for (marks, element) in target.sessionMarks:
-          marks.markComplete(element),
-      vm.readiness, "initiative-sessions")
     vm.plans = createSourceLoad[AgentHarborDataSource, seq[Initiative]](
       asked,
       proc(source: AgentHarborDataSource; done: InitiativesCallback) =
@@ -166,6 +202,23 @@ proc newInitiativesVM*(source: AgentHarborDataSource;
     vm.state = createMemo(proc(): AsyncState = asyncStateOf(plans.status))
     vm.error = createMemo(proc(): string = plans.error)
     vm
+
+proc newInitiativesVM*(source: AgentHarborDataSource;
+                       policy = tabStripSessionPolicy()): InitiativesVM =
+  ## The panel over `source`, with a listing of its own that ends with it.
+  ## Nothing loads until `load`.
+  buildInitiativesVM(source, nil, policy)
+
+proc newInitiativesVM*(listing: FleetListing;
+                       policy = tabStripSessionPolicy()): InitiativesVM =
+  ## The panel over a host's `listing` (and its source), shared with the
+  ## other surfaces the host composes over it; the host ends the listing.
+  ## Nothing loads until `load`.
+  buildInitiativesVM(listing.source, listing, policy)
+
+proc listing*(vm: InitiativesVM): FleetListing =
+  ## The listing the panel's sessions come from.
+  vm.fleet
 
 proc sourceLabel*(vm: InitiativesVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -227,31 +280,39 @@ proc markSessionsShown*(vm: InitiativesVM; marks: ReadinessMarks; element: strin
 
 proc restart*(vm: InitiativesVM)
 
-proc load*(vm: InitiativesVM) =
-  ## Ready once the initiatives answer; the sessions fill in when the listing
-  ## answers (a listing failure leaves the sessions as counts only). Subscribes
-  ## to the source's progress events first, replacing an earlier subscription,
-  ## so no event falls between the answer and the subscription. A load
-  ## while one is out replaces it, and starts its readiness marks again
-  ## (with those of `markSessionsShown`).
+proc beginOwn(vm: InitiativesVM) =
+  ## Starts the readiness marks (with those of `markSessionsShown`) and
+  ## subscribes to the progress events, replacing an earlier subscription,
+  ## so no event falls between the answer and the subscription.
   vm.readiness.beginLoad()
   for shown in vm.sessionMarks:
     if shown.marks != vm.readiness: shown.marks.beginLoad()
   let target = vm
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
-  vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
-    target.applyFleetFrame(frame))
-  vm.feeds.resumes.openResumes(vm.source, proc(event: ResumeEvent): bool =
-    target.resume(event))
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restart()
-    true)
+
+proc askPlans(vm: InitiativesVM) =
   if untrack(proc(): bool = vm.loaded.val):
-    vm.listing.refresh(pending = true)
     vm.plans.refresh(pending = true)
   else:
     vm.loaded.val = true
+
+proc loadOwn(vm: InitiativesVM) =
+  ## Everything a load does but the listing's part (after a source's reset,
+  ## the listing asks once for all its readers).
+  vm.beginOwn()
+  vm.askPlans()
+
+proc load*(vm: InitiativesVM) =
+  ## Ready once the initiatives answer; the sessions fill in when the listing
+  ## answers (a listing failure leaves the sessions as counts only). The
+  ## listing's part first, as the panel always asked: its first load joins
+  ## the listing's latest answer or load, a later one asks again (see
+  ## `fleet_listing.nim`). A load while one is out replaces it, and starts
+  ## its readiness marks again (with those of `markSessionsShown`).
+  vm.beginOwn()
+  vm.fleet.join(vm.reader)
+  vm.askPlans()
 
 proc progressText*(progress: MilestoneFileProgress): string =
   let s = progress.summary
@@ -359,13 +420,18 @@ proc summaryText*(vm: InitiativesVM): string =
     parts.add $unattached & " in no initiative"
   parts.join(" \xC2\xB7 ")
 
-proc restart*(vm: InitiativesVM) =
-  ## Starts over, as after a source's reset: the initiatives, their sessions
-  ## and the selection are dropped with the data they came from; folded and
-  ## expanded nodes are the reader's and stay. Then the panel loads again.
+proc startOver(vm: InitiativesVM) =
   vm.initiatives = @[]
   vm.directory = initSessionDirectory()
   vm.nowMs = 0
   vm.selectedId.val = ""
   vm.sessionsChanged()
+
+proc restart*(vm: InitiativesVM) =
+  ## Starts over, as after a source's reset: the initiatives, their sessions
+  ## and the selection are dropped with the data they came from; folded and
+  ## expanded nodes are the reader's and stay. Then the panel loads again.
+  ## (A source's reset reaches the panel through its listing, which starts
+  ## every reader over and then asks once.)
+  vm.startOver()
   vm.load()

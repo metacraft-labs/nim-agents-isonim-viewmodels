@@ -47,6 +47,17 @@
 ## directory, so a session is a tab or listed, never both. Closing a tab
 ## returns its session to the list and stops nothing; a removed session
 ## leaves whichever it was in; a reset keeps the opened tabs.
+##
+## **The listing is a `FleetListing`** (`fleet_listing.nim`). Made over a
+## source, the strip makes its own, in its own root, and ends it with
+## itself; made over a listing (`newSessionTabStripVM(listing, …)`), it reads
+## the one a host made for every surface it composes over that source (the
+## initiative tab bar, the fleet list, the control center), and leaves it to
+## the host. The listing asks the source, follows its frames, resumes and
+## resets and hands each to the strip, which folds them into its own
+## directory (its closes and moves stay its own); `feeds.frames`,
+## `feeds.resumes` and `feeds.resets` are the listing's. `state` and `error`
+## are the listing's load, `asIdle` until the strip's own first `load`.
 
 import std/[algorithm, sequtils, strutils, tables]
 import isonim/core/[signals, computation, owner, batch]
@@ -56,9 +67,10 @@ import ./session_items
 import ./source_feed
 import ./source_loads
 import ./tab_layout
+import ./fleet_listing
 
 export data_source, session_items, source_feed, tab_layout, viewmodel, signals,
-  computation
+  computation, fleet_listing
 
 type
   TabStripMode* = enum
@@ -137,13 +149,19 @@ type
     activeTabExtra*: int
       ## How much wider than `tabMinWidth` the active tab is drawn.
     loaded: Signal[bool]
-      ## True from the first `load`: both loads' questions are asked.
+      ## True from the first `load`: the initiatives' question is asked and
+      ## the strip reads its listing.
     plans: AsyncValue[seq[Initiative]]
-    listing: AsyncValue[FleetSnapshot]
+    shared: FleetListing
+      ## The listing the sessions come from: the strip's own, or a host's.
+    reader: ListingReader
+      ## The strip as one of the listing's readers.
     readiness*: ReadinessMarks
       ## Per `load`: `session-tabs` (the listing's sessions) and
       ## `session-tab-groups` (the initiatives' titles) are shown.
     feeds: SourceFeeds
+      ## The listing's frames, resumes and resets, and the strip's own
+      ## progress feed (`readerFeeds`).
 
 # ---------------------------------------------------------------------------
 # The viewmodel
@@ -151,20 +169,42 @@ type
 
 proc bump(vm: SessionTabStripVM)
 proc keepActiveATab(vm: SessionTabStripVM)
+proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool
+proc resume*(vm: SessionTabStripVM; event: ResumeEvent): bool
+proc startOver(vm: SessionTabStripVM)
+proc loadOwn(vm: SessionTabStripVM)
 
-proc newSessionTabStripVM*(source: AgentHarborDataSource;
-                           mode = tsmSingleLine;
-                           policy = tabStripSessionPolicy();
-                           tabs = tsEveryListed): SessionTabStripVM =
-  ## Nothing is loaded until `load`. `tabs` says which listed sessions are
-  ## tabs; the product passes `tsOpenedOnly`.
+proc listingReaderOf(vm: SessionTabStripVM): ListingReader =
+  ## The strip as a reader of its listing. A procedure of its own, so the
+  ## hooks' closures hold the strip and nothing else of its constructor.
+  let target = vm
+  newListingReader(
+    answered = proc(snapshot: FleetSnapshot) =
+      target.nowMs = snapshot.capturedAtMs
+      target.directory.replaceAll(snapshot.sessions)
+      target.loadedCount = target.directory.len
+      target.serverTotal = max(snapshot.total, target.loadedCount)
+      target.keepActiveATab()
+      target.bump(),
+    failed = nil,   # the failure is the listing's `state` and `error`
+    frame = proc(frame: FleetFrame): bool = target.applyFleetFrame(frame),
+    resumed = proc(event: ResumeEvent): bool = target.resume(event),
+    reset = proc() =
+      target.startOver()
+      target.loadOwn(),
+    marks = vm.readiness, element = "session-tabs")
+
+proc buildSessionTabStripVM(source: AgentHarborDataSource; given: FleetListing;
+                            mode: TabStripMode; policy: SessionPolicy;
+                            tabs: TabsRule): SessionTabStripVM =
   withViewModel proc(dispose: proc()): SessionTabStripVM =
-    let feeds = newSourceFeeds()
-    # Disposing the viewmodel's root unsubscribes it from its source.
-    onCleanup proc() = feeds.close()
+    # Over a source, the strip's own listing, made in its root so it ends
+    # with the strip; over a listing, the host's, which it never ends.
+    let shared = if given.isNil: newFleetListing(source) else: given
+    let own = newSourceFeeds()
     let vm = SessionTabStripVM(
-      source: source, directory: initSessionDirectory(), policy: policy,
-      tabsRule: tabs, feeds: feeds,
+      source: shared.source, directory: initSessionDirectory(), policy: policy,
+      tabsRule: tabs, feeds: shared.readerFeeds(own), shared: shared,
       initiativeTitles: initTable[string, string](),
       revision: createSignal(0), mode: createSignal(mode),
       activeId: createSignal(""), focusedPlan: createSignal(""),
@@ -174,6 +214,13 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
       tabGap: TabGapPx, tabControlsWidth: TabStripButtonsPx,
       activeTabExtra: ActiveTabExtraPx, loaded: createSignal(false),
       readiness: newReadinessMarks("agent-harbor:"))
+    vm.reader = vm.listingReaderOf()
+    let reader = vm.reader
+    # Disposing the viewmodel's root unsubscribes it from its source and
+    # takes it off its listing's readers; the listing goes on for the others.
+    onCleanup proc() =
+      own.close()
+      shared.leave(reader)
     let target = vm
     proc asked(): Option[AgentHarborDataSource] =
       if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
@@ -193,22 +240,33 @@ proc newSessionTabStripVM*(source: AgentHarborDataSource;
           target.initiativeProgress[initiative.id] = initiative.progress
         target.bump(),
       vm.readiness, "session-tab-groups")
-    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
-      asked,
-      proc(source: AgentHarborDataSource; done: FleetCallback) =
-        source.loadFleet(done),
-      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
-        target.nowMs = snapshot.capturedAtMs
-        target.directory.replaceAll(snapshot.sessions)
-        target.loadedCount = target.directory.len
-        target.serverTotal = max(snapshot.total, target.loadedCount)
-        target.keepActiveATab()
-        target.bump(),
-      vm.readiness, "session-tabs")
-    let listing = vm.listing
-    vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
-    vm.error = createMemo(proc(): string = listing.error)
+    vm.state = createMemo(proc(): AsyncState =
+      if target.loaded.val: shared.state else: asIdle)
+    vm.error = createMemo(proc(): string =
+      if target.loaded.val: shared.error else: "")
     vm
+
+proc newSessionTabStripVM*(source: AgentHarborDataSource;
+                           mode = tsmSingleLine;
+                           policy = tabStripSessionPolicy();
+                           tabs = tsEveryListed): SessionTabStripVM =
+  ## The strip over `source`, with a listing of its own that ends with it.
+  ## Nothing is loaded until `load`. `tabs` says which listed sessions are
+  ## tabs; the product passes `tsOpenedOnly`.
+  buildSessionTabStripVM(source, nil, mode, policy, tabs)
+
+proc newSessionTabStripVM*(listing: FleetListing;
+                           mode = tsmSingleLine;
+                           policy = tabStripSessionPolicy();
+                           tabs = tsEveryListed): SessionTabStripVM =
+  ## The strip over a host's `listing` (and its source), shared with the
+  ## other surfaces the host composes over it; the host ends the listing.
+  ## Otherwise as the constructor over a source.
+  buildSessionTabStripVM(listing.source, listing, mode, policy, tabs)
+
+proc listing*(vm: SessionTabStripVM): FleetListing =
+  ## The listing the sessions come from.
+  vm.shared
 
 proc sourceLabel*(vm: SessionTabStripVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -221,7 +279,6 @@ proc feeds*(vm: SessionTabStripVM): SourceFeeds =
   ## `progress`, `resets`).
   vm.feeds
 
-proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool
 proc tabs*(vm: SessionTabStripVM): seq[SessionItem]
 proc activate*(vm: SessionTabStripVM; id: string): bool
 
@@ -241,31 +298,32 @@ proc keepActiveATab(vm: SessionTabStripVM) =
   of tsOpenedOnly:
     vm.activeId.val = if vm.opened.len > 0: vm.opened[0] else: ""
 
-proc resume*(vm: SessionTabStripVM; event: ResumeEvent): bool
 proc applyProgress*(vm: SessionTabStripVM; event: ProgressEvent): bool
 proc restart*(vm: SessionTabStripVM)
 
-proc load*(vm: SessionTabStripVM) =
-  ## Reads the sessions and the initiatives. The first session becomes active
-  ## when none is. Subscribes to the source's frames, resumes, progress
-  ## events and resets first, replacing earlier subscriptions. A load
-  ## while one is out replaces it, and starts its readiness marks again.
+proc loadOwn(vm: SessionTabStripVM) =
+  ## Everything a load does but the listing's part: starts the readiness
+  ## marks, subscribes to the progress events (replacing an earlier
+  ## subscription) and asks for the initiatives. After a source's reset the
+  ## listing asks once for all its readers.
   vm.readiness.beginLoad()
   let target = vm
-  vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
-    target.applyFleetFrame(frame))
-  vm.feeds.resumes.openResumes(vm.source, proc(event: ResumeEvent): bool =
-    target.resume(event))
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restart()
-    true)
   if untrack(proc(): bool = vm.loaded.val):
     vm.plans.refresh(pending = true)
-    vm.listing.refresh(pending = true)
   else:
     vm.loaded.val = true
+
+proc load*(vm: SessionTabStripVM) =
+  ## Reads the sessions and the initiatives. The first session becomes active
+  ## when none is. Subscribes to the progress events first, and the listing
+  ## to the frames, resumes and resets before it asks; the strip's first
+  ## load joins the listing's latest answer or load, a later one asks again
+  ## (see `fleet_listing.nim`). A load while one is out replaces it, and
+  ## starts its readiness marks again.
+  vm.loadOwn()
+  vm.shared.join(vm.reader)
 
 proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool =
   ## A fleet frame from the source: a lifecycle frame (a session appears as
@@ -323,7 +381,13 @@ proc restart*(vm: SessionTabStripVM) =
   ## active tab are dropped with the data they came from, as are the focus
   ## and an open overflow menu; the layout settings (mode, grouping, folded
   ## groups, widths) are the reader's and stay, and so are the tabs the
-  ## operator opened (`tsOpenedOnly`). Then the strip loads again.
+  ## operator opened (`tsOpenedOnly`). Then the strip loads again. (A
+  ## source's reset reaches the strip through its listing, which starts
+  ## every reader over and then asks once.)
+  vm.startOver()
+  vm.load()
+
+proc startOver(vm: SessionTabStripVM) =
   vm.directory = initSessionDirectory()
   vm.serverTotal = 0
   vm.loadedCount = 0
@@ -332,7 +396,6 @@ proc restart*(vm: SessionTabStripVM) =
   vm.focusedPlan.val = ""
   vm.overflowOpen.val = false
   vm.bump()
-  vm.load()
 
 proc itemOf(vm: SessionTabStripVM; session: FleetSession;
             active: string): SessionItem =

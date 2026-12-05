@@ -119,7 +119,14 @@ Structure:
   every initiative through an `InitiativesVM` over the same source, and the
   sessions waiting for the operator in inbox order, each with its progress
   pie's words, taken from that panel's listing (`InitiativesVM.sessions`;
-  the control center loads no listing of its own). The status line's gaze
+  the control center loads no listing of its own). A host that composes the
+  session tab strip, the initiative tab bar, the fleet list and the control
+  center over one source makes one `fleet_listing.nim` `FleetListing` and
+  gives it to each (`newSessionTabStripVM(listing, …)` and the others), so
+  the source is asked for the listing once; each surface still folds it
+  into its own copy. A surface made over a source makes its own listing and
+  ends it with itself; a host's listing is the host's to end, after its
+  surfaces. The status line's gaze
   mark is `gaze_status_vm.nim` `GazeStatusVM` (its words, tooltip and pause
   key are `instruction_composer`'s).
   A change's tests on Agent Harbor's platforms are `test_runs_vm.nim`

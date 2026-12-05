@@ -47,6 +47,12 @@
 ## the waiting list is shown (element `waiting`), per load, by the same
 ## listing answer that marks the panel's own (`initiatives.readiness`).
 ##
+## Made over a source, the control center's panel makes a listing of its own;
+## made over a host's listing (`newControlCenterVM(listing, …)`), the panel
+## reads that one, which the host shares with the tab strips and the fleet
+## list it composes over the same source, so the source is asked once for
+## all of them (`fleet_listing.nim`).
+##
 ## The keys walk the waiting list (`moveFocus`: the next or previous row,
 ## wrapping; the first or last when none is focused) and `openFocused` opens
 ## the row they are on.
@@ -149,23 +155,18 @@ proc launchTargets(title, manager: string): seq[RouteTarget] =
     RouteTarget(kind: tkUiAction, available: false,
                 unavailableReason: "The control center performs no UI actions")]
 
-proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRouter;
-                         actions: AgentHarborDataSource; planDate = "2026-01-01";
-                         narrowBelow = ControlCenterNarrowBelow;
-                         policy = tabStripSessionPolicy()): ControlCenterVM =
-  ## The control center over `source` (the initiatives and the listing, both
-  ## loaded by its Initiatives panel), sending launches through `actions`
-  ## (the data source every delivery to Agent Harbor goes through; the same
-  ## source in production). `router` is the composer's; the operator's
-  ## chosen intent overrides its intent. The form starts on `New task` for
-  ## no initiative. Nothing loads until `load`.
+proc buildControlCenterVM(source: AgentHarborDataSource; listing: FleetListing;
+                          router: InstructionRouter; actions: AgentHarborDataSource;
+                          planDate: string; narrowBelow: int;
+                          policy: SessionPolicy): ControlCenterVM =
   withViewModel proc(disposeRoot: proc()): ControlCenterVM =
     let vm = ControlCenterVM(policy: policy, narrowBelow: narrowBelow,
       launchFor: createSignal(""), focused: createSignal(""),
       requestedSession: createSignal(""), requests: createSignal(0),
       lastNotice: createSignal((line: "", failed: false)),
       readiness: newReadinessMarks("agent-harbor:"))
-    vm.initiatives = newInitiativesVM(source)
+    vm.initiatives =
+      if listing.isNil: newInitiativesVM(source) else: newInitiativesVM(listing)
     # The waiting list reads the panel's listing: its sessions move with the
     # panel's, and the answer that shows them marks `waiting` too.
     vm.revision = vm.initiatives.sessionsRevision
@@ -208,6 +209,33 @@ proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRoute
       vm.initiatives.dispose()
       vm.composer.dispose()
     vm
+
+proc newControlCenterVM*(source: AgentHarborDataSource; router: InstructionRouter;
+                         actions: AgentHarborDataSource; planDate = "2026-01-01";
+                         narrowBelow = ControlCenterNarrowBelow;
+                         policy = tabStripSessionPolicy()): ControlCenterVM =
+  ## The control center over `source` (the initiatives and the listing, both
+  ## loaded by its Initiatives panel, whose listing is its own), sending
+  ## launches through `actions` (the data source every delivery to Agent
+  ## Harbor goes through; the same source in production). `router` is the
+  ## composer's; the operator's chosen intent overrides its intent. The form
+  ## starts on `New task` for no initiative. Nothing loads until `load`.
+  buildControlCenterVM(source, nil, router, actions, planDate, narrowBelow, policy)
+
+proc newControlCenterVM*(listing: FleetListing; router: InstructionRouter;
+                         actions: AgentHarborDataSource; planDate = "2026-01-01";
+                         narrowBelow = ControlCenterNarrowBelow;
+                         policy = tabStripSessionPolicy()): ControlCenterVM =
+  ## The control center over a host's `listing` and its source: its panel
+  ## reads that listing, shared with the other surfaces the host composes
+  ## over it, and the host ends it. Otherwise as the constructor over a
+  ## source.
+  buildControlCenterVM(listing.source, listing, router, actions, planDate,
+                       narrowBelow, policy)
+
+proc listing*(vm: ControlCenterVM): FleetListing =
+  ## The listing the waiting sessions come from (its panel's).
+  vm.initiatives.listing
 
 # ---------------------------------------------------------------------------
 # The sessions the waiting list follows

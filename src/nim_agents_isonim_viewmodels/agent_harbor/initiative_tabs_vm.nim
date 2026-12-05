@@ -45,6 +45,17 @@
 ## after the bar was disposed moves nothing. `readiness` records when each
 ## load's answer is shown (elements `initiative-tabs` and
 ## `initiative-tab-sessions`), per `load`.
+##
+## **The listing is a `FleetListing`** (`fleet_listing.nim`). Made over a
+## source, the bar makes its own, in its own root, and ends it with itself;
+## made over a listing (`newInitiativeTabStripVM(listing, …)`), it reads the
+## one a host made for every surface it composes over that source (the
+## session tab strip, the fleet list, the control center), and leaves it to
+## the host. The listing asks the source, follows its frames, resumes and
+## resets and hands each to the bar, which folds them into its own copy;
+## `feeds.frames`, `feeds.resumes` and `feeds.resets` are the listing's. The
+## listing's part of `state` reads `asIdle` until the bar's own first
+## `load`.
 
 import std/[strutils, tables]
 import isonim/core/[signals, computation, owner, batch]
@@ -55,9 +66,10 @@ import ./session_items
 import ./recording_switcher
 import ./source_feed
 import ./tab_layout
+import ./fleet_listing
 
 export data_source, session_items, recording_switcher, source_feed, tab_layout,
-  viewmodel, signals, computation
+  viewmodel, signals, computation, fleet_listing
 
 type
   StripTabKind* = enum
@@ -105,6 +117,8 @@ type
       ## Initiatives whose recordings came from the source (dropped when it
       ## starts over); the host's own (`setRecordings`) are kept.
     feeds: SourceFeeds
+      ## The listing's frames, resumes and resets, and the bar's own
+      ## recordings and progress feeds (`readerFeeds`).
     policy*: SessionPolicy
     revision*: Signal[int]
     state*: Memo[AsyncState]
@@ -115,9 +129,13 @@ type
       ## The failed load's reason while `state` reads `asError` (the
       ## listing's when both failed), "" otherwise.
     loaded: Signal[bool]
-      ## True from the first `load`: both loads' questions are asked.
+      ## True from the first `load`: the initiatives' question is asked and
+      ## the bar reads its listing.
     plans: AsyncValue[seq[Initiative]]
-    listing: AsyncValue[FleetSnapshot]
+    shared: FleetListing
+      ## The listing the sessions come from: the bar's own, or a host's.
+    reader: ListingReader
+      ## The bar as one of the listing's readers.
     readiness*: ReadinessMarks
       ## Per `load`: `initiative-tabs` (the initiatives' tabs) and
       ## `initiative-tab-sessions` (the listing's sessions: their tabs, the
@@ -194,16 +212,43 @@ proc sessionKey*(id: string): string = "session:" & id
 
 proc openOwn(vm: InitiativeTabStripVM)
 proc settle(vm: InitiativeTabStripVM)
+proc applyFleetFrame*(vm: InitiativeTabStripVM; frame: FleetFrame): bool
+proc markResumed*(vm: InitiativeTabStripVM; sessionId: string; atMs = 0'i64)
+proc startOver(vm: InitiativeTabStripVM)
+proc loadOwn(vm: InitiativeTabStripVM)
 
-proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
-                              policy = tabStripSessionPolicy()): InitiativeTabStripVM =
+proc listingReaderOf(vm: InitiativeTabStripVM): ListingReader =
+  ## The bar as a reader of its listing. A procedure of its own, so the
+  ## hooks' closures hold the bar and nothing else of its constructor.
+  let target = vm
+  newListingReader(
+    answered = proc(snapshot: FleetSnapshot) =
+      target.nowMs = snapshot.capturedAtMs
+      target.directory.replaceAll(snapshot.sessions)
+      target.openOwn()
+      target.settle(),
+    # A failure leaves the copy an earlier answer made; the bar settles.
+    failed = proc(error: string) = target.settle(),
+    frame = proc(frame: FleetFrame): bool = target.applyFleetFrame(frame),
+    resumed = proc(event: ResumeEvent): bool =
+      let before = target.revision.val
+      target.markResumed(event.sessionId, event.atMs)
+      target.revision.val != before,
+    reset = proc() =
+      target.startOver()
+      target.loadOwn(),
+    marks = vm.readiness, element = "initiative-tab-sessions")
+
+proc buildInitiativeTabStripVM(source: AgentHarborDataSource; given: FleetListing;
+                               policy: SessionPolicy): InitiativeTabStripVM =
   withViewModel proc(dispose: proc()): InitiativeTabStripVM =
-    let feeds = newSourceFeeds()
-    # Disposing the viewmodel's root unsubscribes it from its source.
-    onCleanup proc() = feeds.close()
+    # Over a source, the bar's own listing, made in its root so it ends
+    # with the bar; over a listing, the host's, which it never ends.
+    let shared = if given.isNil: newFleetListing(source) else: given
+    let own = newSourceFeeds()
     let vm = InitiativeTabStripVM(
-      source: source, directory: initSessionDirectory(), policy: policy,
-      feeds: feeds,
+      source: shared.source, directory: initSessionDirectory(), policy: policy,
+      feeds: shared.readerFeeds(own), shared: shared,
       selectedSession: initTable[string, string](),
       recordings: initTable[string, seq[RecordingEntry]](),
       activeRecording: initTable[string, string](),
@@ -220,6 +265,13 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
       compactActiveTabExtra: ActiveInitiativeExtraCompactPx,
       compactBelow: InitiativeBarCompactBelowPx,
       stackedBelow: InitiativeBarStackedBelowPx)
+    vm.reader = vm.listingReaderOf()
+    let reader = vm.reader
+    # Disposing the viewmodel's root unsubscribes it from its source and
+    # takes it off its listing's readers; the listing goes on for the others.
+    onCleanup proc() =
+      own.close()
+      shared.leave(reader)
     let target = vm
     proc asked(): Option[AgentHarborDataSource] =
       if target.loaded.val: some(target.source) else: none(AgentHarborDataSource)
@@ -237,25 +289,12 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
       vm.readiness, "initiative-tabs",
       onFailed = proc(source: AgentHarborDataSource; error: string) =
         target.settle())
-    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
-      asked,
-      proc(source: AgentHarborDataSource; done: FleetCallback) =
-        source.loadFleet(done),
-      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
-        target.nowMs = snapshot.capturedAtMs
-        target.directory.replaceAll(snapshot.sessions)
-        target.openOwn()
-        target.settle(),
-      vm.readiness, "initiative-tab-sessions",
-      onFailed = proc(source: AgentHarborDataSource; error: string) =
-        target.settle())
     let plans = vm.plans
-    let listing = vm.listing
     # The join of the two loads, as the bar always reported it: it waits
     # for both, then fails if either did.
     vm.state = createMemo(proc(): AsyncState =
       let p = asyncStateOf(plans.status)
-      let l = asyncStateOf(listing.status)
+      let l = if target.loaded.val: shared.state else: asIdle
       if p == asIdle and l == asIdle: asIdle
       elif p == asLoading or l == asLoading: asLoading
       elif p == asError or l == asError: asError
@@ -263,9 +302,26 @@ proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
     let state = vm.state
     vm.error = createMemo(proc(): string =
       if state.val != asError: ""
-      elif listing.status == AsyncStatus.failed: listing.error
+      elif target.loaded.val and shared.state == asError: shared.error
       else: plans.error)
     vm
+
+proc newInitiativeTabStripVM*(source: AgentHarborDataSource;
+                              policy = tabStripSessionPolicy()): InitiativeTabStripVM =
+  ## The bar over `source`, with a listing of its own that ends with it.
+  ## Nothing is loaded until `load`.
+  buildInitiativeTabStripVM(source, nil, policy)
+
+proc newInitiativeTabStripVM*(listing: FleetListing;
+                              policy = tabStripSessionPolicy()): InitiativeTabStripVM =
+  ## The bar over a host's `listing` (and its source), shared with the other
+  ## surfaces the host composes over it; the host ends the listing. Nothing
+  ## is loaded until `load`.
+  buildInitiativeTabStripVM(listing.source, listing, policy)
+
+proc listing*(vm: InitiativeTabStripVM): FleetListing =
+  ## The listing the sessions come from.
+  vm.shared
 
 proc sourceLabel*(vm: InitiativeTabStripVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -299,8 +355,6 @@ proc openOwn(vm: InitiativeTabStripVM) =
     if s.originFrontEnd == OwnFrontEnd and s.id notin vm.openIds:
       vm.openIds.add s.id
 
-proc applyFleetFrame*(vm: InitiativeTabStripVM; frame: FleetFrame): bool
-proc markResumed*(vm: InitiativeTabStripVM; sessionId: string; atMs = 0'i64)
 proc applyRecording*(vm: InitiativeTabStripVM; event: RecordingEvent): bool
 proc applyProgress*(vm: InitiativeTabStripVM; event: ProgressEvent): bool
 proc restart*(vm: InitiativeTabStripVM)
@@ -313,33 +367,33 @@ proc settle(vm: InitiativeTabStripVM) =
     vm.activeTab.val = vm.firstTabKey
   vm.bump()
 
-proc load*(vm: InitiativeTabStripVM) =
-  ## Reads the sessions and the initiatives; the sessions this front-end
-  ## started are open, and the first tab is active when none is. Subscribes
-  ## to the source's frames, resumes, recordings, progress events and resets
-  ## first, replacing earlier subscriptions. A load while one is out
-  ## replaces it: an answer for the earlier one moves nothing. Each load
-  ## starts the readiness marks again.
+proc loadOwn(vm: InitiativeTabStripVM) =
+  ## Everything a load does but the listing's part: starts the readiness
+  ## marks, subscribes to the recordings and progress events (replacing
+  ## earlier subscriptions) and asks for the initiatives. After a source's
+  ## reset the listing asks once for all its readers.
   vm.readiness.beginLoad()
   let target = vm
-  vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
-    target.applyFleetFrame(frame))
-  vm.feeds.resumes.openResumes(vm.source, proc(event: ResumeEvent): bool =
-    let before = target.revision.val
-    target.markResumed(event.sessionId, event.atMs)
-    target.revision.val != before)
   vm.feeds.recordings.openRecordings(vm.source, proc(event: RecordingEvent): bool =
     target.applyRecording(event))
   vm.feeds.progress.openProgress(vm.source, proc(event: ProgressEvent): bool =
     target.applyProgress(event))
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restart()
-    true)
   if untrack(proc(): bool = vm.loaded.val):
     vm.plans.refresh(pending = true)
-    vm.listing.refresh(pending = true)
   else:
     vm.loaded.val = true
+
+proc load*(vm: InitiativeTabStripVM) =
+  ## Reads the sessions and the initiatives; the sessions this front-end
+  ## started are open, and the first tab is active when none is. Subscribes
+  ## to the recordings and progress events first, and the listing to the
+  ## frames, resumes and resets before it asks, replacing earlier
+  ## subscriptions; the bar's first load joins the listing's latest answer
+  ## or load, a later one asks again (see `fleet_listing.nim`). A load while
+  ## one is out replaces it: an answer for the earlier one moves nothing.
+  ## Each load starts the readiness marks again.
+  vm.loadOwn()
+  vm.shared.join(vm.reader)
 
 proc itemOf(vm: InitiativeTabStripVM; session: FleetSession): SessionItem =
   result = sessionItemOf(session, vm.nowMs, vm.policy)
@@ -584,7 +638,12 @@ proc restart*(vm: InitiativeTabStripVM) =
   ## recordings the source delivered are dropped with the data they came
   ## from, as are an open popup, menu or overflow; the reader's settings
   ## (auto-switch, widths) and the host's own recordings stay. Then the bar
-  ## loads again.
+  ## loads again. (A source's reset reaches the bar through its listing,
+  ## which starts every reader over and then asks once.)
+  vm.startOver()
+  vm.load()
+
+proc startOver(vm: InitiativeTabStripVM) =
   vm.directory = initSessionDirectory()
   vm.initiatives = @[]
   vm.nowMs = 0
@@ -599,7 +658,6 @@ proc restart*(vm: InitiativeTabStripVM) =
   vm.elsewhereOpen.val = false
   vm.overflowOpen.val = false
   vm.bump()
-  vm.load()
 
 proc selectRecording*(vm: InitiativeTabStripVM; initiativeId, recordingId: string): bool =
   for e in vm.recordings.getOrDefault(initiativeId, @[]):

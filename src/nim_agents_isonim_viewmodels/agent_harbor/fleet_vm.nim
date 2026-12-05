@@ -51,6 +51,16 @@
 ## load; `eventsReadiness` when the selected session's history is
 ## (`session-events`), per selection, from what is shown once a batch that
 ## moved the selection has ended (`markShownAnswers`).
+##
+## **The listing is a `FleetListing`** (`fleet_listing.nim`). Made over a
+## source, the list makes its own, in its own root, and ends it with itself;
+## made over a listing (`newFleetSnapshotVM(listing)`), it reads the one a
+## host made for every surface it composes over that source (the tab strips,
+## the control center), and leaves it to the host. The listing asks the
+## source, follows its frames and resets and hands each to the list, which
+## folds them into its own fold; `feeds.frames` and `feeds.resets` are the
+## listing's. `state` and `error` are the listing's load, `asIdle` until the
+## list's own first `load`.
 
 import std/[algorithm, strutils]
 import isonim/core/[signals, computation, owner, batch]
@@ -60,9 +70,10 @@ import ./data_source
 import ./source_feed
 import ./source_loads
 import ./progress_pie
+import ./fleet_listing
 
 export data_source, source_feed, viewmodel, signals, computation,
-  activity_digest, fleet_fold, progress_pie
+  activity_digest, fleet_fold, progress_pie, fleet_listing
 
 const
   FleetActivityLineLimit* = 3
@@ -144,8 +155,11 @@ type
       ## The selected session's load: `asIdle` with no selection.
     eventsError*: Memo[string]
     loaded: Signal[bool]
-      ## True from the first `load`: the listing is asked.
-    listing: AsyncValue[FleetSnapshot]
+      ## True from the first `load`: the list reads its listing.
+    shared: FleetListing
+      ## The listing the fleet comes from: the list's own, or a host's.
+    reader: ListingReader
+      ## The list as one of the listing's readers.
     events: AsyncValue[SessionEventHistory]
       ## The selected session's history; its question is `selectedId`.
     readiness*: ReadinessMarks
@@ -153,16 +167,36 @@ type
     eventsReadiness*: ReadinessMarks
       ## Per selection (and per retry of a failed one): `session-events`.
     feeds: SourceFeeds
+      ## The listing's frames and resets (`readerFeeds`).
 
-proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
-  ## A viewmodel over `source`. Nothing is loaded until `load` is called, so
-  ## a story or a test can observe the idle state too.
+proc apply*(vm: FleetSnapshotVM; frame: FleetFrame): FoldOutcome
+proc startOver(vm: FleetSnapshotVM)
+
+proc listingReaderOf(vm: FleetSnapshotVM): ListingReader =
+  ## The list as a reader of its listing. A procedure of its own, so the
+  ## hooks' closures hold the list and nothing else of its constructor.
+  let target = vm
+  newListingReader(
+    answered = proc(snapshot: FleetSnapshot) =
+      target.fold = initFleetFold(snapshot)
+      target.revision.val = target.revision.val + 1,
+    failed = nil,   # the failure is the listing's `state` and `error`
+    frame = proc(frame: FleetFrame): bool = target.apply(frame) == foApplied,
+    resumed = nil,  # the list does not apply resumes
+    reset = proc() =
+      target.startOver()
+      target.readiness.beginLoad(),
+    marks = vm.readiness, element = "fleet")
+
+proc buildFleetSnapshotVM(source: AgentHarborDataSource;
+                          given: FleetListing): FleetSnapshotVM =
   withViewModel proc(dispose: proc()): FleetSnapshotVM =
-    let feeds = newSourceFeeds()
-    # Disposing the viewmodel's root unsubscribes it from its source.
-    onCleanup proc() = feeds.close()
+    # Over a source, the list's own listing, made in its root so it ends
+    # with the list; over a listing, the host's, which it never ends.
+    let shared = if given.isNil: newFleetListing(source) else: given
+    let own = newSourceFeeds()
     let vm = FleetSnapshotVM(
-      source: source, feeds: feeds,
+      source: shared.source, feeds: shared.readerFeeds(own), shared: shared,
       fold: initFleetFold(),
       revision: createSignal(0),
       filter: createSignal(ffAll),
@@ -171,16 +205,14 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
       loaded: createSignal(false),
       readiness: newReadinessMarks("agent-harbor:"),
       eventsReadiness: newReadinessMarks("agent-harbor:"))
+    vm.reader = vm.listingReaderOf()
+    let reader = vm.reader
+    # Disposing the viewmodel's root unsubscribes it from its source and
+    # takes it off its listing's readers; the listing goes on for the others.
+    onCleanup proc() =
+      own.close()
+      shared.leave(reader)
     let target = vm
-    vm.listing = createSourceLoad[AgentHarborDataSource, FleetSnapshot](
-      proc(): Option[AgentHarborDataSource] =
-        if target.loaded.val: some(target.source) else: none(AgentHarborDataSource),
-      proc(source: AgentHarborDataSource; done: FleetCallback) =
-        source.loadFleet(done),
-      proc(source: AgentHarborDataSource; snapshot: FleetSnapshot) =
-        target.fold = initFleetFold(snapshot)
-        target.revision.val = target.revision.val + 1,
-      vm.readiness, "fleet")
     proc selection(): Option[string] =
       let id = target.selectedId.val
       if id.len > 0: some(id) else: none(string)
@@ -194,16 +226,33 @@ proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
     # are recorded from what is shown, not as an answer is delivered
     # (`markShownAnswers`).
     markShownAnswers(vm.events, selection, vm.eventsReadiness, "session-events")
-    let listing = vm.listing
     let events = vm.events
-    vm.state = createMemo(proc(): AsyncState = asyncStateOf(listing.status))
-    vm.error = createMemo(proc(): string = listing.error)
+    vm.state = createMemo(proc(): AsyncState =
+      if target.loaded.val: shared.state else: asIdle)
+    vm.error = createMemo(proc(): string =
+      if target.loaded.val: shared.error else: "")
     vm.selectedEvents = createMemo(proc(): SessionEventHistory =
       if events.ready: events.val
       else: SessionEventHistory(sessionId: target.selectedId.val))
     vm.eventsState = createMemo(proc(): AsyncState = asyncStateOf(events.status))
     vm.eventsError = createMemo(proc(): string = events.error)
     vm
+
+proc newFleetSnapshotVM*(source: AgentHarborDataSource): FleetSnapshotVM =
+  ## A viewmodel over `source`, with a listing of its own that ends with it.
+  ## Nothing is loaded until `load` is called, so a story or a test can
+  ## observe the idle state too.
+  buildFleetSnapshotVM(source, nil)
+
+proc newFleetSnapshotVM*(listing: FleetListing): FleetSnapshotVM =
+  ## A viewmodel over a host's `listing` (and its source), shared with the
+  ## other surfaces the host composes over it; the host ends the listing.
+  ## Nothing is loaded until `load`.
+  buildFleetSnapshotVM(listing.source, listing)
+
+proc listing*(vm: FleetSnapshotVM): FleetListing =
+  ## The listing the fleet comes from.
+  vm.shared
 
 proc sourceLabel*(vm: FleetSnapshotVM): string =
   if vm.source.isNil: "" else: vm.source.label
@@ -218,26 +267,17 @@ proc feeds*(vm: FleetSnapshotVM): SourceFeeds =
   ## The list's subscriptions to its source (`frames`, `resets`).
   vm.feeds
 
-proc apply*(vm: FleetSnapshotVM; frame: FleetFrame): FoldOutcome
-proc restart*(vm: FleetSnapshotVM)
-
 proc load*(vm: FleetSnapshotVM) =
-  ## Asks the source for the session list. The state is `asLoading` until it
-  ## answers; a load while one is out replaces it. Subscribes to the
-  ## source's fleet frames and resets first, replacing earlier
-  ## subscriptions, so no frame falls between the answer and the
-  ## subscription. Starts the listing's readiness marks again.
+  ## Reads the session list from the listing: its first load joins the
+  ## listing's latest answer or load, a later one asks the source again (see
+  ## `fleet_listing.nim`). The state is `asLoading` until the source
+  ## answers; a load while one is out replaces it. The listing subscribes to
+  ## the source's fleet frames and resets before it asks, so no frame falls
+  ## between the answer and the subscription. Starts the listing's readiness
+  ## marks again.
   vm.readiness.beginLoad()
-  let target = vm
-  vm.feeds.frames.openFleetFrames(vm.source, proc(frame: FleetFrame): bool =
-    target.apply(frame) == foApplied)
-  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
-    target.restart()
-    true)
-  if untrack(proc(): bool = vm.loaded.val):
-    vm.listing.refresh(pending = true)
-  else:
-    vm.loaded.val = true
+  if not untrack(proc(): bool = vm.loaded.val): vm.loaded.val = true
+  vm.shared.join(vm.reader)
 
 proc matches(filter: FleetFilter; category: FleetCategory): bool =
   case filter
@@ -415,13 +455,17 @@ proc applyFrame*(vm: FleetSnapshotVM; frame: LifecycleFrame): FoldOutcome =
   ## A lifecycle frame from the feed, as the tab strip takes it.
   vm.apply(lifecycleFrame(frame))
 
+proc startOver(vm: FleetSnapshotVM) =
+  vm.selectedId.val = ""   # its events go with it (`events` is idle)
+  vm.expandedId.val = ""
+
 proc restart*(vm: FleetSnapshotVM) =
   ## Starts over, as after a source's reset: the selection, its events and
   ## the expanded row are dropped (they named sessions of a fleet that is
   ## void), the filter is kept (the reader's choice, not the data's), and
-  ## the list loads again.
-  vm.selectedId.val = ""   # its events go with it (`events` is idle)
-  vm.expandedId.val = ""
+  ## the list loads again. (A source's reset reaches the list through its
+  ## listing, which starts every reader over and then asks once.)
+  vm.startOver()
   vm.load()
 
 proc setFilter*(vm: FleetSnapshotVM; filter: FleetFilter) =

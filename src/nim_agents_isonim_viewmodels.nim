@@ -39,7 +39,10 @@
 ## `agent_harbor/synthetic_test_runs`. Stories and tests that need a load
 ## held until they answer it, a stream with no events, or an answer
 ## followed at once by an event use the stand-in sources of
-## `agent_harbor/stand_in_sources`. The domain modules they read
+## `agent_harbor/stand_in_sources`. A host that composes the session tab
+## strip, the initiative tab bar, the fleet list and the control center over
+## one source gives them one listing, `agent_harbor/fleet_listing`, so the
+## source is asked for it once. The domain modules they read
 ## (nim-agents' `agent_harbor/test_runs` and `agent_harbor/trace_links`) are
 ## not re-exported here: import them where their types are named.
 import nim_agents_isonim_viewmodels/activity_vm
@@ -54,7 +57,7 @@ import nim_agents_isonim_viewmodels/agent_harbor/[data_source, fixture_source,
   suggested_action_sources, suggested_actions_vm, control_center_vm, gaze_status_vm,
   test_run_feed, test_runs_vm, trace_placement, trace_opener_vm, synthetic_test_runs,
   stand_in_sources,
-  session_composer_vm]
+  session_composer_vm, fleet_listing]
 export activity_vm, data_source, fixture_source, synthetic_fleet, session_items,
   fleet_vm, session_tabs_vm, initiatives_vm, initiative_progress_vm, progress_feed,
   source_feed, recording_switcher, initiative_tabs_vm, progress_pie, playback_scenario,
@@ -63,4 +66,5 @@ export activity_vm, data_source, fixture_source, synthetic_fleet, session_items,
   inbox_vm, inbox_playback, synthetic_changes, synthetic_inbox, instruction_router,
   omnibox_composer_vm, result_sources, result_commands_vm, suggested_action_sources,
   suggested_actions_vm, control_center_vm, gaze_status_vm, test_run_feed, test_runs_vm,
-  trace_placement, trace_opener_vm, synthetic_test_runs, stand_in_sources, session_composer_vm
+  trace_placement, trace_opener_vm, synthetic_test_runs, stand_in_sources, session_composer_vm,
+  fleet_listing
