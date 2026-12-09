@@ -161,6 +161,30 @@ suite "opened-only session strip":
     check log[1].tabs == @["b"]
     check log[1].listed == @["a"]
 
+  test "a reset keeps the list's last entries until the reloaded listing answers":
+    # Operator decision 20 (a), 2026-12-09: the top-bar item (a host shows
+    # `listedSessions.len`) and the list it opens keep their last entries
+    # through a reset's reload instead of going empty; the reloaded listing
+    # then replaces them.
+    var duringReload, afterReload: Seen
+    createRoot proc(disposeRoot: proc()) =
+      let source = newStandInDataSource(standInSourceParams(
+        snapshot = fleet("a", "b"), holding = {slFleet}))
+      let vm = newSessionTabStripVM(source, tabs = tsOpenedOnly)
+      vm.load()
+      source.heldFleet[0](success(fleet("a", "b")))
+      discard vm.openSession("b")
+      vm.restart()                         # the reload is held
+      duringReload = vm.seen
+      source.heldFleet[1](success(fleet("a", "b", "c")))
+      afterReload = vm.seen
+      vm.dispose()
+      disposeRoot()
+    check duringReload.tabs == @["b"]
+    check duringReload.listed == @["a"]
+    check afterReload.tabs == @["b"]
+    check afterReload.listed == @["a", "c"]
+
   test "an opened tab the listing no longer holds survives the frames that follow":
     # A reset reloads the listing, which holds only the server's newest
     # sessions: an opened session older than those is not in it. The tab

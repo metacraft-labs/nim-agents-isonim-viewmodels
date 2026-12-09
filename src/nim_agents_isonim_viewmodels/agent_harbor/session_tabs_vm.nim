@@ -120,6 +120,13 @@ type
       ## listing's `total`), and how many the listing held: a source may
       ## read only the newest page of a large fleet.
     loadedCount: int
+    heldListed: seq[SessionItem]
+      ## `tsOpenedOnly`, after a reset and until the reloaded listing
+      ## answers: the session list as it was before the reset. The list,
+      ## and the count a host's top-bar item shows from it, keep their last
+      ## entries through the reload instead of going empty (operator
+      ## decision 20 (a), 2026-12-09; the calm in-place loading rule).
+    holdingListed: bool
     revision*: Signal[int]
     state*: Memo[AsyncState]
       ## The listing's load: `asIdle` before `load`, `asLoading` while it is
@@ -172,6 +179,7 @@ proc keepActiveATab(vm: SessionTabStripVM)
 proc applyFleetFrame*(vm: SessionTabStripVM; frame: FleetFrame): bool
 proc resume*(vm: SessionTabStripVM; event: ResumeEvent): bool
 proc startOver(vm: SessionTabStripVM)
+proc listedSessions*(vm: SessionTabStripVM): seq[SessionItem]
 proc loadOwn(vm: SessionTabStripVM)
 
 proc listingReaderOf(vm: SessionTabStripVM): ListingReader =
@@ -182,6 +190,8 @@ proc listingReaderOf(vm: SessionTabStripVM): ListingReader =
     answered = proc(snapshot: FleetSnapshot) =
       target.nowMs = snapshot.capturedAtMs
       target.directory.replaceAll(snapshot.sessions)
+      target.holdingListed = false
+      target.heldListed = @[]
       target.loadedCount = target.directory.len
       target.serverTotal = max(snapshot.total, target.loadedCount)
       target.keepActiveATab()
@@ -388,6 +398,11 @@ proc restart*(vm: SessionTabStripVM) =
   vm.load()
 
 proc startOver(vm: SessionTabStripVM) =
+  if vm.tabsRule == tsOpenedOnly and not vm.holdingListed:
+    # The list keeps its last entries until the reloaded listing answers.
+    let target = vm
+    vm.heldListed = untrack(proc(): seq[SessionItem] = target.listedSessions)
+    vm.holdingListed = true
   vm.directory = initSessionDirectory()
   vm.serverTotal = 0
   vm.loadedCount = 0
@@ -443,6 +458,12 @@ proc listedSessions*(vm: SessionTabStripVM): seq[SessionItem] =
   ## tab.
   discard vm.revision.val
   if vm.tabsRule == tsEveryListed: return
+  if vm.holdingListed:
+    # A reset's reload is out: the entries listed before it, less any the
+    # operator has since opened.
+    for item in vm.heldListed:
+      if item.id notin vm.opened: result.add item
+    return
   var ranked: seq[tuple[rank, at: int]]
   for i in orderedIndexes(vm.directory.sessions, vm.policy):
     if vm.directory.sessions[i].id notin vm.opened:
