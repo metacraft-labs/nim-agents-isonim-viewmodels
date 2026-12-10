@@ -1586,3 +1586,99 @@ suite "settled actions: cursors, and effects that submit":
         check gone.moveCount == 0
         live.dispose()
         disposeRoot()
+
+suite "the action tracker's states":
+  # The tracker alone, over the scripted source with its answers held
+  # (`neverAnswered`, then `script.settle`) and the failing source, which
+  # answers every action at once with a failure. Each case reads the
+  # tracker as a surface does: its state, and an effect over it.
+
+  test "sentCount counts what reached a source; a refused press and no source send nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      check tracker.sentCount == 0
+      check tracker.submit(failing, priority)
+      check tracker.submit(failing, priority)
+      check tracker.sentCount == 2
+      check tracker.submit(source, viewing)
+      check tracker.sentCount == 3
+      check not tracker.submit(source, viewing) # still submitting: refused
+      check tracker.sentCount == 3
+      check source.record.len == 1
+      # With no source to send to, the press is refused and nothing is tracked.
+      let other = setPriority(sessionIdOf(2), "low")
+      check not tracker.submit(AgentHarborDataSource(nil), other)
+      check tracker.sentCount == 3
+      check tracker.statusOf(other.targetOf) == astIdle
+      check tracker.submitting.len == 1
+      disposeRoot()
+
+  test "clearSettled forgets every settled action and keeps those still submitting":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      var seen: seq[ActionStatus]
+      createEffect proc() =
+        seen.add tracker.statusOf(priority.targetOf)
+      check tracker.submit(failing, priority)
+      check tracker.submit(source, viewing)
+      check seen[^1] == astFailed
+      tracker.clearSettled()
+      # A reader of the forgotten action sees it idle again.
+      check seen[^1] == astIdle
+      check tracker.entryOf(priority.targetOf).reason == ""
+      check tracker.statusOf(viewing.targetOf) == astSubmitting
+      check not tracker.submit(source, viewing) # still in flight
+      source.script.settle(0, ok = true)
+      check tracker.statusOf(viewing.targetOf) == astConfirmed
+      disposeRoot()
+
+  test "forget forgets a settled action, never one still submitting":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      var seen: seq[ActionStatus]
+      createEffect proc() =
+        seen.add tracker.statusOf(priority.targetOf)
+      check tracker.submit(failing, priority)
+      check seen[^1] == astFailed
+      tracker.forget(priority.targetOf)
+      check seen[^1] == astIdle
+      check tracker.entryOf(priority.targetOf).reason == ""
+      check tracker.submit(source, viewing)
+      tracker.forget(viewing.targetOf)
+      check tracker.statusOf(viewing.targetOf) == astSubmitting
+      check not tracker.submit(source, viewing)
+      check source.record.len == 1
+      disposeRoot()
+
+  test "an effect over entryOf or submitting runs again as each action moves":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      var statuses: seq[ActionStatus]
+      var inFlight: seq[int]
+      createEffect proc() =
+        statuses.add tracker.entryOf(viewing.targetOf).status
+      createEffect proc() =
+        inFlight.add tracker.submitting.len
+      check tracker.submit(source, viewing)
+      source.script.settle(0, ok = true)
+      check statuses == @[astIdle, astSubmitting, astConfirmed]
+      check inFlight == @[0, 1, 0]
+      disposeRoot()
