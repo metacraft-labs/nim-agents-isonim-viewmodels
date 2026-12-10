@@ -7,7 +7,8 @@
 ## item's page and holds the answer form:
 ##
 ## - **what the data puts in**: the load state, the item's page
-##   (`detail`), the reason it cannot be loaded;
+##   (`detail`), the reason it cannot be loaded, whether the item has left
+##   the inbox;
 ## - **what the reader sets**: the typed text, the chosen options, a
 ##   confirmation's decision, a sudo password (kept only until the action is
 ##   answered), whether the page is visible.
@@ -40,6 +41,25 @@
 ## to it is refused with the domain's message (`This request has expired`,
 ## `validation`): the badge says what the request is, the message why the
 ## press did nothing.
+##
+## **Resolved elsewhere.** From `load` the page follows its source's inbox
+## events, the inbox stream's notices and its resets (`feeds`), and notes
+## when one says its item left the inbox (`item.resolved`, or a notice that
+## lists it as left) or came back (an item added or updated under its id, or
+## listed as entered). An item that leaves while its page is shown, and not
+## because of an answer sent from this front-end -- it was answered,
+## withdrawn or replaced elsewhere -- puts the page in `resolved elsewhere`
+## (`resolvedElsewhere`): like an expired request, its decisions and form
+## are disabled (each press sends nothing, and Cancel is not offered), a
+## notice says `Resolved elsewhere` (`resolvedNotice`), and the text the
+## operator typed stays in the field, to copy. The item's last action in the
+## shared tracker tells the two apart: an answer the source confirmed took
+## the item out, so the page reads answered instead; a write still in flight
+## when the item leaves settles as the source answers it -- confirmed, the
+## page reads answered; refused (a server refuses an answer to a request it
+## no longer holds), it reads failed, and resolved elsewhere. A reset voids
+## what the source's events said: the page forgets that its item left and
+## loads again.
 ##
 ## **The viewing heartbeat.** While the page is visible (`setVisible`), the
 ## viewmodel tells the server the operator is looking at the session's
@@ -75,6 +95,7 @@ import isonim/viewmodel
 import nim_everywhere/time
 import nim_agents/agent_harbor/operator_actions
 import ./data_source
+import ./source_feed
 import ./source_loads
 import ./action_tracker
 
@@ -89,6 +110,7 @@ const
   AnswerFailedText* = "Failed to submit answer"
   SubmittingText* = "Submitting\xE2\x80\xA6"
   ExpiredBadge* = "Expired"
+  ResolvedElsewhereText* = "Resolved elsewhere"
   LocalSignInText* = "A sign-in window has opened on this desktop."
   CancellingSignInText* = "Cancelling sign-in\xE2\x80\xA6"
   SignInFailedText* = "Sign-in failed"
@@ -105,8 +127,14 @@ type
   InboxItemVM* = ref object of ViewModel
     source: AgentHarborDataSource
     tracker: ActionTracker
+    feeds: SourceFeeds
+      ## The source's inbox events, inbox notices and resets, followed from
+      ## `load`.
     item*: InboxItemRef
     sessionId*: string
+    leftInbox: bool
+      ## The source's events said the item left the inbox (and nothing since
+      ## said it came back).
     loaded: Signal[bool]
       ## True from the first `load`: the item's page is asked.
     page: AsyncValue[DataResult[InboxItemDetail]]
@@ -147,15 +175,19 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
   ## send actions (a new one when nil). The page keeps time on
   ## nim-everywhere's clock (see the module's header).
   withViewModel proc(dispose: proc()): InboxItemVM =
+    let feeds = newSourceFeeds()
     let vm = InboxItemVM(source: source, item: item, sessionId: sessionId,
                          tracker: (if tracker.isNil: newActionTracker() else: tracker),
+                         feeds: feeds,
                          revision: createSignal(0), loaded: createSignal(false),
                          readiness: newReadinessMarks("agent-harbor:"),
                          text: createSignal(""), choices: createSignal(newSeq[string]()),
                          decision: createSignal(""), passwordSet: createSignal(false),
                          validation: createSignal(""), focusInput: createSignal(0))
-    # Disposing the page stops its heartbeat.
-    onCleanup proc() = vm.stopHeartbeat()
+    # Disposing the page stops its heartbeat and ends its subscriptions.
+    onCleanup proc() =
+      vm.stopHeartbeat()
+      feeds.close()
     let target = vm
     vm.page = createSourceLookup[InboxItemRef, InboxItemDetail](
       proc(): Option[InboxItemRef] =
@@ -174,14 +206,68 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
     vm
 
 proc tracker*(vm: InboxItemVM): ActionTracker = vm.tracker
+proc feeds*(vm: InboxItemVM): SourceFeeds = vm.feeds
 
 proc bump(vm: InboxItemVM) =
   vm.revision.val = vm.revision.val + 1
 
+# ---------------------------------------------------------------------------
+# Following the inbox
+# ---------------------------------------------------------------------------
+
+proc noteWaiting(vm: InboxItemVM; waiting: bool): bool =
+  ## Notes that the source's events put the item in the inbox (`waiting`) or
+  ## took it out. True when that changed what the page knew.
+  let left = not waiting
+  if vm.leftInbox == left: return false
+  vm.leftInbox = left
+  vm.bump()
+  true
+
+proc followEvent(vm: InboxItemVM; event: InboxEvent): bool =
+  ## One inbox event: `item.resolved` naming the item takes it out of the
+  ## inbox; the item added or updated under its id puts it back (the reducer
+  ## adds an updated item it does not hold). Another item's event, or a new
+  ## order, changes nothing here.
+  case event.kind
+  of ieResolved:
+    if event.target == vm.item: vm.noteWaiting(false) else: false
+  of ieAdded, ieUpdated:
+    if event.item.refOf == vm.item: vm.noteWaiting(true) else: false
+  of ieReordered: false
+
+proc followNotice(vm: InboxItemVM; notice: InboxNotice): bool =
+  ## One notice of the inbox stream, the only word a live source gives on an
+  ## item leaving: the item listed as entered is back, listed as left it is
+  ## out. A resync names no item and changes nothing here.
+  if notice.kind != inChanged: false
+  elif vm.item in notice.entered: vm.noteWaiting(true)
+  elif vm.item in notice.left: vm.noteWaiting(false)
+  else: false
+
+proc load*(vm: InboxItemVM)
+
+proc follow(vm: InboxItemVM) =
+  ## Subscribes to the source's inbox events, notices and resets, replacing
+  ## the subscriptions of an earlier `load`.
+  let target = vm
+  vm.feeds.inbox.openInbox(vm.source, proc(event: InboxEvent): bool =
+    target.followEvent(event))
+  vm.feeds.notices.openNotices(vm.source, proc(notice: InboxNotice): bool =
+    target.followNotice(notice))
+  vm.feeds.resets.openResets(vm.source, proc(reset: StreamReset): bool =
+    # What the source's events said is void: the page loads again.
+    discard target.noteWaiting(true)
+    target.load()
+    true)
+
 proc load*(vm: InboxItemVM) =
   ## Loads the item's page; `asLoading` until the source answers. A load
-  ## while one is out replaces it. Starts the readiness marks again.
+  ## while one is out replaces it. Starts the readiness marks again, and
+  ## follows the source's inbox events, notices and resets, replacing the
+  ## subscriptions of the load before.
   vm.readiness.beginLoad()
+  vm.follow()
   if untrack(proc(): bool = vm.loaded.val):
     vm.page.refresh(pending = true)
   else:
@@ -272,6 +358,20 @@ proc pageTarget(vm: InboxItemVM): string =
   ## the page sent one, an answer to its item sent from another page of it.
   if vm.lastTarget.len > 0: vm.lastTarget else: vm.itemTarget
 
+proc resolvedElsewhere*(vm: InboxItemVM): bool =
+  ## Tracked: the page is in `resolved elsewhere`: the source's events said
+  ## its item left the inbox, and no answer sent from this front-end took it
+  ## out (the item has no action in the tracker, or its last one failed).
+  ## While an answer to it is still in flight, the page waits for the
+  ## source's answer to that. Its decisions and form are then disabled.
+  discard vm.revision.val
+  vm.leftInbox and vm.tracker.statusOf(vm.itemTarget) in {astIdle, astFailed}
+
+proc resolvedNotice*(vm: InboxItemVM): string =
+  ## Tracked: `Resolved elsewhere` while the page is resolved elsewhere, ""
+  ## otherwise.
+  if vm.resolvedElsewhere: ResolvedElsewhereText else: ""
+
 proc cancelEntry(vm: InboxItemVM): tuple[found: bool, entry: TrackedAction] =
   ## The last action on this item when it is a cancel of its login request
   ## (from this page or another page of the same item).
@@ -323,8 +423,10 @@ proc loginError*(vm: InboxItemVM): string =
 
 proc canCancelLogin*(vm: InboxItemVM): bool =
   ## Tracked: Cancel is offered: a pending request (a carry error keeps it
-  ## pending) whose cancel is not in flight.
-  vm.state.val == asReady and vm.hasLoginRequest and vm.loginState == lsPending
+  ## pending) whose cancel is not in flight, on a page not resolved
+  ## elsewhere.
+  vm.state.val == asReady and not vm.resolvedElsewhere and
+    vm.hasLoginRequest and vm.loginState == lsPending
 
 proc canContinueLogin*(vm: InboxItemVM): bool =
   ## Tracked: Continue is offered: the login request completed (the sign-in
@@ -427,11 +529,11 @@ proc submit*(vm: InboxItemVM; nowMs = -1'i64): bool =
   ## Sends the form's answer: an answer to a question, the next instruction
   ## after an ended turn, a response to a feedback request. False, and
   ## nothing is sent, when the form is not valid (`validation` says why),
-  ## when the page has not loaded, or while the item's last action is still
-  ## submitting. `nowMs` is the moment expiry is judged at, in Unix
-  ## milliseconds; when -1, the wall-clock moment on the page's clock (the
-  ## installed fake context's, otherwise the host's).
-  if vm.state.val != asReady: return false
+  ## when the page has not loaded or is resolved elsewhere, or while the
+  ## item's last action is still submitting. `nowMs` is the moment expiry is
+  ## judged at, in Unix milliseconds; when -1, the wall-clock moment on the
+  ## page's clock (the installed fake context's, otherwise the host's).
+  if vm.state.val != asReady or vm.resolvedElsewhere: return false
   let now = if nowMs >= 0: nowMs else: wallNowMs()
   let d = vm.detail
   let answer = Answer(text: vm.text.val, choices: vm.choices.val,
@@ -455,8 +557,10 @@ proc submit*(vm: InboxItemVM; nowMs = -1'i64): bool =
   vm.send(action)
 
 proc choosePermission*(vm: InboxItemVM; optionId: string): bool =
-  ## One of the agent's permission options (`allow_once`, …).
-  if vm.state.val != asReady: return false
+  ## One of the agent's permission options (`allow_once`, …). False, and
+  ## nothing is sent, unless the page has loaded and is not resolved
+  ## elsewhere.
+  if vm.state.val != asReady or vm.resolvedElsewhere: return false
   var known = false
   for o in vm.detail.permissionOptions:
     if o.id == optionId: known = true
@@ -472,7 +576,8 @@ proc decideApproval*(vm: InboxItemVM; requestId: string;
   ## network approval; a sudo approval carries the typed password. An
   ## agent's approval request is never decided here (`approvalHandoff`):
   ## false, nothing is sent, and the validation says where it is decided.
-  if vm.state.val != asReady: return false
+  ## False, and nothing is sent, on a page not loaded or resolved elsewhere.
+  if vm.state.val != asReady or vm.resolvedElsewhere: return false
   for a in vm.detail.approvals:
     if a.requestId == requestId and a.decidedInAgentHarbor:
       vm.validation.val = "Decide this approval request in Agent Harbor"
@@ -496,8 +601,11 @@ proc cancelLogin*(vm: InboxItemVM): bool =
 proc sendDraft*(vm: InboxItemVM): bool =
   ## Sends the draft a manager prepared, as it is: to a feedback request as
   ## its response (the request is the feedback's, not the session's), to a
-  ## question as its answer.
-  if vm.state.val != asReady or not vm.detail.draft.present: return false
+  ## question as its answer. False, and nothing is sent, without a draft or
+  ## on a page not loaded or resolved elsewhere.
+  if vm.state.val != asReady or vm.resolvedElsewhere or
+      not vm.detail.draft.present:
+    return false
   let d = vm.detail
   if d.kind == ikAsyncFeedback:
     return vm.send(respondFeedback(d.feedback.taskId, d.feedback.id, d.draft.text,

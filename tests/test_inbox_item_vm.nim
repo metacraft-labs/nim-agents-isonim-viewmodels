@@ -414,6 +414,190 @@ suite "the answer form":
       login.dispose()
       disposeRoot()
 
+proc resolvedElsewhereEvent(r: InboxItemRef): InboxEvent =
+  ## An item answered, withdrawn or replaced on another front-end, as the
+  ## inbox stream sends it.
+  InboxEvent(kind: ieResolved, target: r)
+
+proc sendChanged(source: ScriptedActionSource; left: seq[InboxItemRef] = @[];
+                 entered: seq[InboxItemRef] = @[]) =
+  ## Sends the inbox stream's `changed` notice, a live source's only word on
+  ## an item leaving: `left` left the inbox, `entered` entered it.
+  discard source.noticeSubscribers.broadcast(success(InboxNotice(
+    kind: inChanged, left: left, entered: entered)))
+
+suite "an item resolved elsewhere":
+  test "test_inbox_item_vm_resolved_elsewhere: the page's decisions and form are disabled, the notice shown and the typed text kept; another item's event leaves it live":
+    createRoot proc(disposeRoot: proc()) =
+      let (source, question) = pageOf("question")
+      question.setText("Keep the old order behind a flag.")
+      check not question.resolvedElsewhere
+      check question.resolvedNotice == ""
+      # Control: another item answered on another front-end.
+      let ended = InboxItemRef(id: EndedTurnItem)
+      discard source.sendInbox(resolvedElsewhereEvent(ended))
+      check not question.resolvedElsewhere
+      check question.resolvedNotice == ""
+      # The page's own item answered on another front-end.
+      discard source.sendInbox(resolvedElsewhereEvent(question.item))
+      check question.resolvedElsewhere
+      check question.resolvedNotice == "Resolved elsewhere"
+      check ResolvedElsewhereText == "Resolved elsewhere"
+      # Its form is disabled: a press sends nothing, and the page has no
+      # answer state of its own to show.
+      check not question.submit()
+      check question.phase == ppIdle
+      check question.phaseText == ""
+      check source.record.len == 0
+      # The text the operator typed stays in the field, to copy.
+      check question.text.val == "Keep the old order behind a flag."
+      # Control, pressed: another item's event leaves a page's decisions live.
+      let (liveSource, live) = pageOf("permission")
+      let other = InboxItemRef(id: QuestionItem)
+      discard liveSource.sendInbox(resolvedElsewhereEvent(other))
+      check not live.resolvedElsewhere
+      check live.choosePermission("allow_once")
+      check liveSource.record.len == 1
+      question.dispose()
+      live.dispose()
+      disposeRoot()
+
+  test "every kind's decisions are disabled: a permission option, an approval, a login's Cancel, a draft":
+    createRoot proc(disposeRoot: proc()) =
+      let (permissionSource, permission) = pageOf("permission")
+      let (sudoSource, sudo) = pageOf("sudo")
+      let (loginSource, login) = pageOf("login")
+      let (draftSource, draft) = pageOf("draft")
+      check login.canCancelLogin
+      for (source, vm) in [(permissionSource, permission), (sudoSource, sudo),
+                           (loginSource, login), (draftSource, draft)]:
+        discard source.sendInbox(resolvedElsewhereEvent(vm.item))
+        check vm.resolvedElsewhere
+        check vm.resolvedNotice == ResolvedElsewhereText
+      check not permission.choosePermission("allow_once")
+      sudo.setPassword("correct horse")
+      check not sudo.decideApproval("sudo-71", adApprove)
+      check not sudo.decideApproval("sudo-72", adDeny)
+      check not login.canCancelLogin
+      check not login.cancelLogin()
+      check not draft.sendDraft()
+      for source in [permissionSource, sudoSource, loginSource, draftSource]:
+        check source.record.len == 0
+      for vm in [permission, sudo, login, draft]:
+        vm.dispose()
+      disposeRoot()
+
+  test "the inbox stream's notices say it too; an item that comes back makes the page live again":
+    createRoot proc(disposeRoot: proc()) =
+      # A live source tells an item left only through the stream's notices.
+      let (source, question) = pageOf("question")
+      question.setText("Keep the old order behind a flag.")
+      source.sendChanged(left = @[InboxItemRef(id: EndedTurnItem)])
+      check not question.resolvedElsewhere
+      source.sendChanged(left = @[question.item])
+      check question.resolvedElsewhere
+      check not question.submit()
+      source.sendChanged(entered = @[question.item])
+      check not question.resolvedElsewhere
+      check question.resolvedNotice == ""
+      # An item added again under its id is back too, and the text the
+      # operator typed is still there to send.
+      let at = source.inbox.indexOf(question.item)
+      check at >= 0
+      let item = source.inbox.items[at]
+      discard source.sendInbox(resolvedElsewhereEvent(question.item))
+      check question.resolvedElsewhere
+      discard source.sendInbox(InboxEvent(kind: ieAdded, item: item))
+      check not question.resolvedElsewhere
+      check question.text.val == "Keep the old order behind a flag."
+      check question.submit()
+      check source.record.len == 1
+      question.dispose()
+      disposeRoot()
+
+  test "the operator's own answer is not resolved elsewhere; one in flight when the item leaves settles as the source answers":
+    createRoot proc(disposeRoot: proc()) =
+      # Confirmed: the source takes the item out (its event comes before the
+      # receipt), and the page reads answered.
+      let (source, question) = pageOf("question")
+      question.setText("Keep the old order behind a flag.")
+      check question.submit()
+      check source.inbox.indexOf(question.item) < 0
+      check question.phase == ppAnswered
+      check not question.resolvedElsewhere
+      check question.resolvedNotice == ""
+      # In flight when another front-end answers the item: the page waits
+      # for the source's answer; refused, it reads failed and resolved
+      # elsewhere, and keeps the text.
+      let (refusedSource, refused) = pageOf("question")
+      refusedSource.script.setRule(oaAnswerQuestion, neverAnswered())
+      refused.setText("Keep the old order behind a flag.")
+      check refused.submit()
+      discard refusedSource.sendInbox(resolvedElsewhereEvent(refused.item))
+      check refused.phase == ppSubmitting
+      check not refused.resolvedElsewhere
+      const Refusal = "the request is no longer pending"
+      refusedSource.script.settle(0, ok = false, reason = Refusal)
+      check refused.phase == ppFailed
+      check refused.phaseText == AnswerFailedText & ": " & Refusal
+      check refused.resolvedElsewhere
+      check refused.resolvedNotice == ResolvedElsewhereText
+      check not refused.submit()
+      check refusedSource.record.len == 1
+      check refused.text.val == "Keep the old order behind a flag."
+      # In flight, then confirmed after the event: the operator's own answer.
+      let (laterSource, later) = pageOf("question")
+      laterSource.script.setRule(oaAnswerQuestion, neverAnswered())
+      later.setText("Keep the old order behind a flag.")
+      check later.submit()
+      discard laterSource.sendInbox(resolvedElsewhereEvent(later.item))
+      laterSource.script.settle(0, ok = true)
+      check later.phase == ppAnswered
+      check not later.resolvedElsewhere
+      # An answer sent from another page of the same item (one tracker) is
+      # this front-end's too.
+      let f = itemFixture("question")
+      let tracker = newActionTracker()
+      let first = newInboxItemVM(f.source, f.item, f.sessionId, tracker)
+      let second = newInboxItemVM(f.source, f.item, f.sessionId, tracker)
+      first.load()
+      second.load()
+      first.setText("Keep the old order behind a flag.")
+      check first.submit()
+      check not second.resolvedElsewhere
+      check second.phase == ppAnswered
+      for vm in [question, refused, later, first, second]:
+        vm.dispose()
+      disposeRoot()
+
+  test "the page follows its source from load until it is disposed; a reset voids what the events said":
+    createRoot proc(disposeRoot: proc()) =
+      let (source, question) = pageOf("question")
+      check question.feeds.inbox.subscribed
+      check question.feeds.notices.subscribed
+      check question.feeds.resets.subscribed
+      discard source.sendInbox(resolvedElsewhereEvent(question.item))
+      check question.resolvedElsewhere
+      # A reset: the events delivered so far are void, and the page loads
+      # again.
+      let reset = StreamReset(reason: "started over")
+      discard source.resetSubscribers.broadcast(success(reset))
+      check not question.resolvedElsewhere
+      check question.state.val == asReady
+      # A reload follows with one subscription of each kind, not two.
+      question.load()
+      check source.inboxSubscribers.activeCount == 1
+      check source.noticeSubscribers.activeCount == 1
+      check source.resetSubscribers.activeCount == 1
+      # Disposed: its subscriptions end, and a later event reaches nothing.
+      question.dispose()
+      check not question.feeds.inbox.subscribed
+      check not question.feeds.notices.subscribed
+      check not question.feeds.resets.subscribed
+      let permission = InboxItemRef(id: PermissionItem)
+      check source.sendInbox(resolvedElsewhereEvent(permission)).len == 0
+      disposeRoot()
+
 suite "secrets":
   test "a sudo password reaches the seam once and is never recorded, published or kept":
     createRoot proc(disposeRoot: proc()) =

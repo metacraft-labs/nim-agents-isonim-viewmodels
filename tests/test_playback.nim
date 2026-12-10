@@ -1233,7 +1233,8 @@ suite "the inbox at each named moment":
     # Each moment's inbox, written out from `inboxRunScenario`'s documented
     # entries: the rows in the server's order, the item on screen, the
     # position, Next and Previous, the notice, the page's answer line,
-    # auto-switch, and the tab the inbox asked for.
+    # auto-switch, and the tab the inbox asked for; and whether the page is
+    # resolved elsewhere.
     type Expected = tuple[moment: string, rows: seq[string], at, position: string,
                           canNext, canPrev: bool, notice, phase: string,
                           autoSwitch: bool, session: string]
@@ -1242,6 +1243,10 @@ suite "the inbox at each named moment":
     let p = RunPermission.id
     let f = RunFeedback.id
     let l = RunLogin.id
+    # The ended turn's page, answered on another front-end while on screen,
+    # stays in `resolved elsewhere` from then on; the permission gate's page,
+    # answered here, never is.
+    const ResolvedMoments = ["resolved-elsewhere", "arrives-while-reading"]
     # The first frame: the feedback request waiting from before the run.
     # Previous wraps to the last item, so it is enabled whenever the inbox
     # holds an item: in every frame of this run.
@@ -1310,6 +1315,8 @@ suite "the inbox at each named moment":
         inbox.agreeWith(x)
         let page = inbox.page
         check (if page.isNil: "" else: page.phaseText) == x.phase
+        let resolved = not page.isNil and page.resolvedElsewhere
+        check resolved == (x.moment in ResolvedMoments)
         check inbox.requestedSession.val == x.session
       check op.missed == 0
       check op.made == 7          # every press of the scenario was made
@@ -1330,6 +1337,8 @@ suite "the inbox at each named moment":
         inbox.agreeWith(x)
         let page = inbox.page
         check (if page.isNil: "" else: page.phaseText) == x.phase
+        let resolved = not page.isNil and page.resolvedElsewhere
+        check resolved == (x.moment in ResolvedMoments)
       # And back to the first frame, before any press.
       checkpoint "seeking back to the first frame"
       source.seek(source.scenario.firstMs)
