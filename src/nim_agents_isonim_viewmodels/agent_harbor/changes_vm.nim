@@ -52,23 +52,48 @@
 ##
 ## Narrow tab labels come from the domain (`tabLabel`), so every host
 ## shortens them alike; widths stay in the hosts.
+##
+## **The Tests tab's runs per platform** (CTF-P4 step 7a). Each Verification
+## entry the catalog knows gets one cell per platform the fleet offers, from
+## the session's test runs, and its row opens on one sub-row per platform
+## with Run, Record and the open control. The data and every rule (why a
+## cell cannot be run or recorded, what its open control does, its title)
+## are a `TestRunFeed`'s, never restated here; the Tests panel calls the same
+## ones. A host that shows both passes them the same feed and tracker, so a
+## press in one is seen in the other before its run exists. With no feed
+## given the panel makes one over its source for its scope, and it ends
+## with the panel. A feed that cannot be read leaves the tab as it was and
+## says so once (`testsNotice`, `retryTestRuns`). Cancel, the platforms
+## switched on, the record mode and reuse stay in the Tests panel, which
+## `openInTests` asks the host to show. The tab imports neither the Tests
+## panel's viewmodel nor the trace opener's: a trace to open is published
+## (`requestedTrace`) for the host to hand to its trace opener.
 
 import std/[sets, strutils]
 import isonim/core/[signals, owner, computation]
 from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
+import nim_agents/agent_harbor/test_runs
 import ./data_source
 import ./action_tracker
 import ./source_loads
+import ./test_run_feed
+import ./trace_placement
 
-export data_source, action_tracker, viewmodel, signals
+export data_source, action_tracker, viewmodel, signals, test_run_feed, trace_placement
 
 const
   ChangesPanelTitle* = "Changes"
   ChangesLoadingNotice* = "Loading changes\xE2\x80\xA6"
   ChangesErrorTitle* = "Could not load the changes"
   ApprovalNotRecordedText* = "approval not recorded"
+  TestRunsUnavailablePrefix* = "Test runs unavailable: "
+    ## The Tests tab's one line when its test-run data cannot be read (W10).
+  CancelInTestsPanelText* = "Cancel this run in Test Results"
+    ## A queued or running cell's tooltip: the tab has no Cancel (W5).
+  TestsLoadingWord* = "Loading test runs\xE2\x80\xA6"
+    ## Why a cell cannot be pressed while the test-run data loads.
 
 type
   FileDiffState* = enum
@@ -123,6 +148,30 @@ type
     state*: FileDiffState
     file*: ChangedFile
     error*: string
+
+  ChangesTestCell* = object
+    ## One Verification entry's test on one offered platform: a mark in the
+    ## closed row, a sub-row in the opened one.
+    cell*: TestCell
+    platform*: string         ## the platform key
+    label*: string            ## `Linux x86-64`
+    statusWord*: string
+    durationText*: string     ## `12 ms`; "" when it has none
+    runAbsence*, recordAbsence*: string
+      ## Why Run, Record cannot be pressed (the feed's rules); "" when they can.
+    recordWaiting*: bool      ## Record waits behind this cell's Run, being sent
+    open*: OpenMode           ## the open control's mode and why it cannot
+    openTitle*: string
+    recordingWord*: string
+      ## `recording…`, or the sentence for a recording that was not kept.
+    cancelTitle*: string
+      ## `Cancel this run in Test Results` while queued or running; "".
+    refusal*: string
+      ## `Not started: <reason>` for the last press on it that was refused.
+    focused*: bool            ## the keyboard is on its sub-row
+
+  PendingTraceOpen = object
+    testId, platform, traceBefore: string
 
   DetailsView* = object
     milestoneId*, title*: string
@@ -191,21 +240,61 @@ type
       ## Moves each time a file is asked to open in the editor.
     focus*: Signal[string]
       ## The item the keyboard is on in the tab shown: a spec card's key in
-      ## Spec Changes, a file's path in Code ("" for none). The reader's,
-      ## kept on `restart`; changing the tab clears it.
+      ## Spec Changes, a file's path in Code, an entry (`entryKey`) or an
+      ## opened entry's sub-row (`<entry>@<platform key>`) in Tests ("" for
+      ## none). The reader's, kept on `restart`; changing the tab clears it.
+    feed: TestRunFeed
+    ownsFeed: bool
+    openEntries: HashSet[string]
+    refusals: seq[(string, string)]
+      ## A sub-row's key, why its last press was not started.
+    pendingOpens: seq[PendingTraceOpen]
+    serverOrigin*: string
+      ## The session's server, for a trace given as an https link.
+    shiftHeld*: Signal[bool]
+      ## The host reports Shift held: the open controls record again (D9).
+    placement*: Signal[PlacementContext]
+      ## Where a trace opens, as the host reports it.
+    requestedTrace*: Signal[TraceRequest]
+      ## The last trace the host was asked to open, for its trace opener.
+    traceRequests*: Signal[int]
+      ## Moves each time a trace is asked to open.
+    testsRequest*: Signal[string]
+      ## The last test the Tests panel was asked to select (T15).
+    testsRequests*: Signal[int]
+      ## Moves each time it is asked.
 
 proc foldRecord(vm: ChangesVM; review: TaskReview)
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff])
 proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile])
 proc settleLoad(vm: ChangesVM)
+proc checkPendingOpens(vm: ChangesVM)
 
 proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
-                   tracker: ActionTracker = nil): ChangesVM =
+                   tracker: ActionTracker = nil; feed: TestRunFeed = nil): ChangesVM =
   ## The change of `scope` (a task's plan and a session's diff) over
-  ## `source`; nothing loads until `load`.
+  ## `source`; nothing loads until `load`. The Tests tab's runs come from
+  ## `feed` when one is given (a host that also shows the Tests panel passes
+  ## the same feed and tracker), else from a feed of its own over `source`
+  ## for the scope's session, made with the panel and ended with it. The
+  ## tracker is `tracker`, else the given feed's, else a new one.
   withViewModel proc(dispose: proc()): ChangesVM =
+    let t = if not tracker.isNil: tracker
+            elif not feed.isNil: feed.tracker
+            else: newActionTracker()
+    # A feed of the panel's own is scoped to the session alone: the panel
+    # reads the record itself and joins its own entries (`entryTest`), so
+    # the feed asks for no record of its own, and the panel's reads are what
+    # they were before it had a feed.
+    let f = if feed.isNil: newTestRunFeed(source, ReviewScope(sessionId: scope.sessionId), t)
+            else: feed
     let vm = ChangesVM(source: source, scope: scope,
-              tracker: (if tracker.isNil: newActionTracker() else: tracker),
+              tracker: t, feed: f, ownsFeed: feed.isNil,
+              openEntries: initHashSet[string](),
+              shiftHeld: createSignal(false),
+              placement: createSignal(PlacementContext()),
+              requestedTrace: createSignal(TraceRequest()), traceRequests: createSignal(0),
+              testsRequest: createSignal(""), testsRequests: createSignal(0),
               loaded: createSignal(false),
               diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
@@ -259,9 +348,21 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
       elif specFileLoad.done: asReady
       else: asLoading)
     vm.error = createMemo(proc(): string = recordLoad.error)
+    # The opens waiting for their recording are checked by an effect over
+    # the feed's data, made with the panel and disposed with it; the check
+    # runs untracked, so the request it writes does not run it again.
+    createEffect proc() =
+      discard f.generation
+      untrack(proc() = vm.checkPendingOpens())
+    onCleanup proc() =
+      if vm.ownsFeed: f.close()
     vm
 
 proc tracker*(vm: ChangesVM): ActionTracker = vm.tracker
+proc feed*(vm: ChangesVM): TestRunFeed =
+  ## The test runs the Tests tab reads (shared with the Tests panel when the
+  ## host passed one).
+  vm.feed
 
 proc bump(vm: ChangesVM) =
   vm.revision.val = vm.revision.val + 1
@@ -417,6 +518,7 @@ proc load*(vm: ChangesVM) =
   ## out replaces it: an answer for the earlier one moves nothing. Starts the
   ## readiness marks again.
   vm.readiness.beginLoad()
+  vm.feed.load()
   # The diff's answer is withdrawn until this load's: the spec files and the
   # files the reader opened still out for it now write nothing (a file
   # still loading is asked again for the new answer, `foldDiff`).
@@ -712,14 +814,34 @@ proc openInEditor*(vm: ChangesVM; path: string) =
 # The keyboard's item
 # ---------------------------------------------------------------------------
 
+proc entryKey*(entry: VerificationEntry): string =
+  ## What names a Verification entry in the Tests tab (`<milestone>:<test
+  ## name>`): `focus`, `toggleEntry` and the presses take it.
+  entry.milestoneId & ":" & entry.testName
+
+proc subRowKey*(entry, platform: string): string =
+  ## An opened entry's sub-row for the platform key `platform`.
+  entry & "@" & platform
+
+proc isOpen*(vm: ChangesVM; key: string): bool
+
 proc focusables*(vm: ChangesVM): seq[string] =
   ## Tracked: what the keyboard moves through in the tab shown, in the
-  ## order drawn: the spec cards (Spec Changes), the files (Code); none in
-  ## Tests and Implementation Details, whose rows do not open.
+  ## order drawn: the spec cards (Spec Changes), the files (Code), the
+  ## Verification entries each followed, when opened, by its platform
+  ## sub-rows (Tests); none in Implementation Details, whose rows do not open.
   case vm.activeTab.val
   of rtSpecChanges:
     if vm.notice.len > 0: return
     for c in vm.specCards: result.add c.key
+  of rtTests:
+    if vm.notice.len > 0: return
+    for g in vm.tests:
+      for e in g.entries:
+        let key = entryKey(e)
+        result.add key
+        if vm.isOpen(key):
+          for offer in vm.feed.offers: result.add subRowKey(key, platformKey(offer.platform))
   of rtCode:
     for f in vm.files: result.add f.file.path
   else: discard
@@ -744,10 +866,20 @@ proc focusPrevious*(vm: ChangesVM): bool =
   ## false at the first, where it stays.
   vm.stepFocus(-1)
 
+proc toggleEntry*(vm: ChangesVM; key: string): bool
+proc openTrace*(vm: ChangesVM; key, platform: string; redirected = false): bool
+
+proc splitSubRow(key: string): tuple[entry, platform: string] =
+  ## A sub-row's entry and platform key; the platform "" for an entry.
+  let at = key.rfind('@')
+  if at < 0: (key, "") else: (key[0 ..< at], key[at + 1 .. ^1])
+
 proc toggleFocused*(vm: ChangesVM): bool =
   ## Opens or closes the keyboard's item: a spec card opens or closes; a
-  ## file is selected (its diff opens under it) or, selected, unselected.
-  ## False when the keyboard is on nothing the tab shows.
+  ## file is selected (its diff opens under it) or, selected, unselected;
+  ## an entry opens or closes, and on a sub-row its open control is pressed
+  ## (Test-Results-Pane §8.4: "Enter is its `⏵`"). False when the keyboard
+  ## is on nothing the tab shows, or nothing could be done.
   let key = vm.focus.val
   if key.len == 0 or key notin vm.focusables: return false
   case vm.activeTab.val
@@ -757,6 +889,10 @@ proc toggleFocused*(vm: ChangesVM): bool =
       vm.selectedFile.val = ""
       vm.bumpReader()
     else: vm.selectFile(key)
+  of rtTests:
+    let (entry, platform) = splitSubRow(key)
+    if platform.len > 0: return vm.openTrace(entry, platform)
+    return vm.toggleEntry(entry)
   else: return false
   true
 
@@ -840,3 +976,242 @@ proc discardStaged*(vm: ChangesVM; key: string): bool =
   let c = vm.cardOf(key)
   if not c.found or not c.card.fromDiff.staged: return false
   vm.send(operator_actions.discardStaged(vm.scope.taskId, c.card.fromDiff.path))
+
+# ---------------------------------------------------------------------------
+# The Tests tab's runs per platform (CTF-P4 step 7a)
+# ---------------------------------------------------------------------------
+
+proc entryOf(vm: ChangesVM; key: string): tuple[found: bool, entry: VerificationEntry] =
+  for g in testGroups(vm.milestonesInScope):
+    for e in g.entries:
+      if entryKey(e) == key: return (true, e)
+  (false, VerificationEntry())
+
+proc entryTest*(vm: ChangesVM; key: string): JoinedVerification =
+  ## Tracked: the catalog test the entry `key` names (its `testId`), or why
+  ## none (`reason`): the feed's join. An unknown key joins nothing.
+  discard vm.revision.val
+  let e = vm.entryOf(key)
+  if not e.found: return JoinedVerification(reason: "no entry " & key)
+  vm.feed.joined(e.entry)
+
+proc testRunsReady(vm: ChangesVM): bool =
+  vm.feed.state.val == asReady
+
+proc testsNotice*(vm: ChangesVM): string =
+  ## Tracked: `Test runs unavailable: <reason>` when the test-run data
+  ## cannot be read (W10); "" otherwise.
+  if vm.feed.state.val == asError: TestRunsUnavailablePrefix & vm.feed.error.val
+  else: ""
+
+proc retryTestRuns*(vm: ChangesVM) =
+  ## Reads the test-run data again (W10's Retry); the change stays shown.
+  vm.feed.load()
+
+proc testOf(vm: ChangesVM; key: string): tuple[testId, why: string] =
+  ## The entry's test id, or why its cells cannot be pressed.
+  let joined = vm.entryTest(key)
+  if joined.testId.len == 0:
+    return ("", (if joined.reason.len > 0: joined.reason else: NotInCatalogText))
+  if not vm.testRunsReady:
+    let notice = vm.testsNotice
+    return ("", (if notice.len > 0: notice else: TestsLoadingWord))
+  (joined.testId, "")
+
+proc refusalOf*(vm: ChangesVM; key, platform: string): string =
+  ## Tracked: `Not started: <reason>` for the last press on the sub-row that
+  ## was refused (W8); "" otherwise.
+  discard vm.readerRevision.val
+  let sub = subRowKey(key, platform)
+  for (k, why) in vm.refusals:
+    if k == sub: return why
+  ""
+
+proc canOpenEntry(vm: ChangesVM; key: string): bool =
+  vm.testOf(key).testId.len > 0
+
+proc isOpen*(vm: ChangesVM; key: string): bool =
+  ## Tracked: the entry's row is opened on its platform sub-rows. An entry
+  ## that cannot open (W3, W10) is never open, though the reader's choice is
+  ## kept for when it can.
+  discard vm.readerRevision.val
+  key in vm.openEntries and vm.canOpenEntry(key)
+
+proc runAbsence*(vm: ChangesVM; key, platform: string): string =
+  ## Tracked: why Run cannot be pressed on the entry's platform (the feed's
+  ## rule); "" when it can.
+  let t = vm.testOf(key)
+  if t.testId.len == 0: t.why else: vm.feed.runAbsence(t.testId, platform)
+
+proc canRun*(vm: ChangesVM; key, platform: string): bool =
+  vm.runAbsence(key, platform).len == 0
+
+proc recordAbsence*(vm: ChangesVM; key, platform: string): string =
+  ## Tracked: why Record cannot be pressed on the entry's platform (the
+  ## feed's rule); "" when it can.
+  let t = vm.testOf(key)
+  if t.testId.len == 0: t.why else: vm.feed.recordAbsence(t.testId, platform)
+
+proc canRecord*(vm: ChangesVM; key, platform: string): bool =
+  vm.recordAbsence(key, platform).len == 0
+
+proc openMode*(vm: ChangesVM; key, platform: string): OpenMode =
+  ## Tracked: what the entry's open control does on the platform now (the
+  ## feed's rule, with Shift as the host reports it).
+  let t = vm.testOf(key)
+  if t.testId.len == 0: OpenMode(kind: omRecordAndOpen, absence: t.why)
+  else: vm.feed.openMode(t.testId, platform, vm.shiftHeld.val)
+
+proc openTitle*(vm: ChangesVM; key, platform: string): string =
+  ## Tracked: the open control's title (L11; the feed's sentence).
+  let t = vm.testOf(key)
+  if t.testId.len == 0: t.why
+  else: vm.feed.openTitle(t.testId, platform, vm.shiftHeld.val, vm.placement.val)
+
+proc testCells*(vm: ChangesVM; key: string): seq[ChangesTestCell] =
+  ## Tracked: the entry's cells, one per offered platform in the offer's
+  ## order (W1, W4); none for an entry the catalog does not know (W3) or
+  ## while the test-run data is not ready (W10).
+  discard vm.readerRevision.val
+  discard vm.tracker.revision.val
+  let t = vm.testOf(key)
+  if t.testId.len == 0: return
+  let focus = vm.focus.val
+  for cell in vm.feed.cellsFor(t.testId):
+    var v = ChangesTestCell(cell: cell, platform: cell.platform,
+                            label: vm.feed.platformLabelOf(cell.platform),
+                            statusWord: statusWord(cell.status),
+                            durationText: cellDurationText(cell),
+                            runAbsence: vm.feed.runAbsence(t.testId, cell.platform),
+                            recordAbsence: vm.feed.recordAbsence(t.testId, cell.platform),
+                            recordWaiting: vm.feed.recordWaiting(t.testId, cell.platform),
+                            open: vm.feed.openMode(t.testId, cell.platform, vm.shiftHeld.val),
+                            openTitle: vm.feed.openTitle(t.testId, cell.platform,
+                                                         vm.shiftHeld.val, vm.placement.val),
+                            refusal: vm.refusalOf(key, cell.platform),
+                            focused: focus == subRowKey(key, cell.platform))
+    case cell.recording
+    of recRecording: v.recordingWord = RecordingWord
+    of recDiscarded: v.recordingWord = RecordingDiscardedText
+    else: discard
+    if cell.status in {tsQueued, tsRunning}: v.cancelTitle = CancelInTestsPanelText
+    result.add v
+
+proc toggleEntry*(vm: ChangesVM; key: string): bool =
+  ## Opens or closes the entry's row on its platform sub-rows; false, and
+  ## nothing changes, for an entry that cannot open (W3, W10).
+  if not vm.canOpenEntry(key): return false
+  if key in vm.openEntries: vm.openEntries.excl key else: vm.openEntries.incl key
+  vm.bumpReader()
+  true
+
+proc setRefusal(vm: ChangesVM; sub, why: string) =
+  var kept: seq[(string, string)]
+  for (k, w) in vm.refusals:
+    if k != sub: kept.add (k, w)
+  if why.len > 0: kept.add (sub, why)
+  vm.refusals = kept
+  vm.bumpReader()
+
+proc sendStart(vm: ChangesVM; key, platform: string; action: OperatorAction): bool =
+  ## Sends a start through the feed (the shared tracker); a refusal is
+  ## written on the sub-row it was pressed on.
+  let sub = subRowKey(key, platform)
+  vm.setRefusal(sub, "")
+  let target = vm
+  vm.feed.submit(action, proc(entry: TrackedAction) =
+    if target.isDisposed: return
+    if entry.status == astFailed:
+      target.setRefusal(sub, NotStartedPrefix & entry.reason))
+
+proc runTest*(vm: ChangesVM; key, platform: string): bool =
+  ## Run: the entry's test on one platform (`record=none`, certified results
+  ## reused). False, and nothing is sent, when Run cannot be pressed there.
+  let t = vm.testOf(key)
+  if t.testId.len == 0 or vm.feed.runAbsence(t.testId, platform).len > 0: return false
+  vm.sendStart(key, platform, vm.feed.runRequest([t.testId], [platform]))
+
+proc recordTest*(vm: ChangesVM; key, platform: string): bool =
+  ## Record: the entry's test on one platform (`record=all`, `reuse=never`).
+  ## False, and nothing is sent, when Record cannot be pressed there.
+  let t = vm.testOf(key)
+  if t.testId.len == 0 or vm.feed.recordAbsence(t.testId, platform).len > 0: return false
+  vm.sendStart(key, platform, vm.feed.recordRequest([t.testId], [platform]))
+
+proc publishTrace(vm: ChangesVM; testId, platform: string; cell: TestCell;
+                  redirected = false) =
+  var ctx = vm.placement.val
+  if redirected: ctx.modifierHeld = not ctx.modifierHeld
+  vm.requestedTrace.val = TraceRequest(reference: traceReferenceOf(cell.trace, vm.serverOrigin),
+                                       testId: testId, platform: platform,
+                                       destination: ctx.destinationOf(false))
+  vm.traceRequests.val = vm.traceRequests.val + 1
+
+proc openTrace*(vm: ChangesVM; key, platform: string; redirected = false): bool =
+  ## The sub-row's open control (W6). A recorded trace asks the host to open
+  ## it (`requestedTrace`) and runs nothing; with none, or with Shift held,
+  ## it starts a recorded run of the test on the platform and asks the host
+  ## once the new trace is created. `redirected` flips where it opens.
+  let t = vm.testOf(key)
+  if t.testId.len == 0: return false
+  let mode = vm.feed.openMode(t.testId, platform, vm.shiftHeld.val)
+  if mode.absence.len > 0: return false
+  let cell = vm.feed.cellOf(t.testId, platform)
+  if mode.kind == omOpenExisting:
+    vm.publishTrace(t.testId, platform, cell, redirected)
+    return true
+  if not vm.sendStart(key, platform, vm.feed.recordRequest([t.testId], [platform])):
+    return false
+  vm.pendingOpens.add PendingTraceOpen(testId: t.testId, platform: platform,
+                                       traceBefore: cell.trace)
+  vm.checkPendingOpens()
+  true
+
+proc checkPendingOpens(vm: ChangesVM) =
+  ## An open waiting for its recording: once the trace is created the host
+  ## is asked to open it; a recording not kept ends the wait.
+  if vm.pendingOpens.len == 0: return
+  var kept: seq[PendingTraceOpen]
+  for p in vm.pendingOpens:
+    case vm.feed.openOutcome(p.testId, p.platform, p.traceBefore)
+    of ooCreated: vm.publishTrace(p.testId, p.platform, vm.feed.cellOf(p.testId, p.platform))
+    of ooDiscarded: discard
+    of ooWaiting: kept.add p
+  vm.pendingOpens = kept
+
+proc waitingToOpen*(vm: ChangesVM): int =
+  ## How many opens wait for their recording.
+  vm.pendingOpens.len
+
+proc openInTests*(vm: ChangesVM; key: string): bool =
+  ## Open in Test Results (W2): asks the host to show the Tests panel with
+  ## the entry's test selected; false for an entry the catalog does not know.
+  let joined = vm.entryTest(key)
+  if joined.testId.len == 0: return false
+  vm.testsRequest.val = joined.testId
+  vm.testsRequests.val = vm.testsRequests.val + 1
+  true
+
+proc focusedSubRow(vm: ChangesVM): tuple[entry, platform: string] =
+  ## The keyboard's sub-row in the Tests tab; a blank platform when it is on
+  ## none.
+  if vm.activeTab.val != rtTests: return ("", "")
+  let key = vm.focus.val
+  if key notin vm.focusables: return ("", "")
+  splitSubRow(key)
+
+proc runFocused*(vm: ChangesVM): bool =
+  ## `r` (W11): Run on the keyboard's sub-row; false elsewhere.
+  let (entry, platform) = vm.focusedSubRow
+  platform.len > 0 and vm.runTest(entry, platform)
+
+proc recordFocused*(vm: ChangesVM): bool =
+  ## `R` (W11): Record on the keyboard's sub-row; false elsewhere.
+  let (entry, platform) = vm.focusedSubRow
+  platform.len > 0 and vm.recordTest(entry, platform)
+
+proc openFocused*(vm: ChangesVM; redirected = false): bool =
+  ## `Ctrl+Enter` (W11, `redirected`): the keyboard's sub-row's open
+  ## control, opening where the modifier sends it; false elsewhere.
+  let (entry, platform) = vm.focusedSubRow
+  platform.len > 0 and vm.openTrace(entry, platform, redirected)

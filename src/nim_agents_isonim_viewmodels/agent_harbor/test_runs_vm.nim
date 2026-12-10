@@ -72,8 +72,6 @@ const
   NoTestsRanHeadline* = "run failed, no tests ran"
   NoTestsHeadline* = "no tests found"
   NoPlatformSwitchedOnText* = "No platform is switched on"
-  NotStartedPrefix* = "Not started: "
-  RecordingWord* = "recording\xE2\x80\xA6"
   Dot = " \xC2\xB7 "
 
 type
@@ -276,8 +274,7 @@ proc isEnabled*(vm: TestRunsVM; platform: string): bool =
   platform notin vm.disabled
 
 proc labelOf(vm: TestRunsVM; platform: string): string =
-  let offer = vm.feed.offerOf(platform)
-  if offer.platform.label.len > 0: offer.platform.label else: platformLabel(platform.split('+'))
+  vm.feed.platformLabelOf(platform)
 
 proc canRun*(vm: TestRunsVM; testId, platform: string): bool =
   vm.feed.runAbsence(testId, platform).len == 0
@@ -299,26 +296,14 @@ proc traceOf(vm: TestRunsVM; cell: TestCell): TraceReference =
 
 proc openTitle*(vm: TestRunsVM; testId, platform: string): string =
   ## Tracked: the open control's title: what it does, why it cannot, and
-  ## where the trace opens (the placement sentence).
-  let mode = vm.openMode(testId, platform)
-  let head = case mode.kind
-    of omOpenExisting: "Open the recorded trace. "
-    of omRefreshAndOpen: "Record again, then open the new trace. "
-    of omRecordAndOpen: "Record, then open the trace. "
-  if mode.absence.len > 0: return head & mode.absence
-  head & vm.placement.val.placementSentence(false)
-
-proc durationText(cell: TestCell): string =
-  if not cell.hasDuration or cell.reused: ""
-  elif cell.durationMs >= 1000: $(cell.durationMs div 1000) & "." &
-    $((cell.durationMs mod 1000) div 100) & " s"
-  else: $cell.durationMs & " ms"
+  ## where the trace opens (the placement sentence; the feed's rule).
+  vm.feed.openTitle(testId, platform, vm.shiftHeld.val, vm.placement.val)
 
 proc cellView(vm: TestRunsVM; cell: TestCell): TestCellView =
   result = TestCellView(cell: cell, platform: cell.platform,
                         label: vm.labelOf(cell.platform),
                         statusWord: statusWord(cell.status),
-                        durationText: cell.durationText,
+                        durationText: cellDurationText(cell),
                         runAbsence: vm.runAbsence(cell.testId, cell.platform),
                         recordAbsence: vm.recordAbsence(cell.testId, cell.platform),
                         recordWaiting: vm.feed.recordWaiting(cell.testId, cell.platform),
@@ -742,13 +727,11 @@ proc checkPendingOpens(vm: TestRunsVM) =
   if vm.pendingOpens.len == 0: return
   var kept: seq[PendingOpen]
   for p in vm.pendingOpens:
-    let cell = vm.feed.cellOf(p.testId, p.platform)
-    if cell.recording == recRecorded and cell.trace.len > 0 and cell.trace != p.traceBefore:
-      vm.publishTrace(p.testId, p.platform, vm.traceOf(cell))
-    elif cell.recording == recDiscarded:
-      discard
-    else:
-      kept.add p
+    case vm.feed.openOutcome(p.testId, p.platform, p.traceBefore)
+    of ooCreated:
+      vm.publishTrace(p.testId, p.platform, vm.traceOf(vm.feed.cellOf(p.testId, p.platform)))
+    of ooDiscarded: discard
+    of ooWaiting: kept.add p
   vm.pendingOpens = kept
 
 proc waitingToOpen*(vm: TestRunsVM): int =

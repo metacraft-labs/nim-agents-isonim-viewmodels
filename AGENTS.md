@@ -132,7 +132,11 @@ Structure:
   A change's tests on Agent Harbor's platforms are `test_runs_vm.nim`
   `TestRunsVM` over `test_run_feed.nim` `TestRunFeed` (the reads and the
   Run / Record / open rules every surface over the same tests calls; never
-  restate one in a viewmodel), over nim-agents' `test_runs`; the trace
+  restate one in a viewmodel), over nim-agents' `test_runs`. The Changes
+  panel's Tests tab (`ChangesVM`) reads the same feed for its per-platform
+  rows (Run, Record, the open control), so a host that shows both passes
+  them one feed and one tracker; `ChangesVM` imports neither `TestRunsVM`
+  nor `TraceOpenerVM` and publishes a trace to open for the host. The trace
   links' button is `trace_opener_vm.nim` `TraceOpenerVM` (where a trace
   opens: `trace_placement.nim`), over nim-agents' `trace_links`, whose link
   parts `SessionTimelineVM` also carries. Their invented data is

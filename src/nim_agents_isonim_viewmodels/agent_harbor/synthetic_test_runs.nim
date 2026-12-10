@@ -15,7 +15,11 @@
 ## - `traceLinkFixture(name)` (`TraceLinkFixtureNames`) is the source of each
 ##   trace-link story: a `TraceLinkSource`, which also serves the session's
 ##   messages;
-## - `testRunScenario()` is the playback scenario `test-run`.
+## - `testRunScenario()` is the playback scenario `test-run`;
+## - `changesTestsFixture(name)` (`ChangesTestsFixtureNames`) is the source of
+##   each story of the Changes panel's Tests tab with its per-platform rows:
+##   the populated change of `synthetic_changes.nim` (its plan, its approval
+##   request, its diffs) served together with these test runs.
 
 import std/[json, strutils]
 import nim_agents/agent_harbor/[test_runs, trace_links]
@@ -391,6 +395,47 @@ proc testRunsFixture*(name: string): AgentHarborDataSource =
     for c in s.catalogs.mitems: c.tests = @[]
   else: raise newException(ValueError, "no Tests story named " & name)
   s
+
+# ---------------------------------------------------------------------------
+# The Changes panel's Tests tab
+# ---------------------------------------------------------------------------
+
+const
+  ChangesTestsFixtureNames* = ["tests-platforms", "tests-row-open", "tests-running",
+    "tests-recorded", "tests-refused", "tests-runs-failing"]
+    ## Every story of the Changes panel's Tests tab with its per-platform
+    ## rows (the W stories).
+  ChangesTestsRunsError* = "the test runs could not be read: " &
+    "GET /api/v1/sessions/" & RelaySessionId & "/test-runs answered 503"
+    ## Why the Tests tab of `tests-runs-failing` has no test-run data.
+
+proc changesTestsFixture*(name: string): ScriptedTestRunSource =
+  ## The source of the Tests tab story `name` (`ChangesTestsFixtureNames`):
+  ## the populated change (`populatedChangesSource`: the plan with its
+  ## approval request, the diff since main and the session's own) served
+  ## with the relay change's platforms, catalogs and runs. Raises
+  ## `ValueError` for an unknown name.
+  ##
+  ## - `tests-platforms`, `tests-row-open`, `tests-refused`: the finished
+  ##   run; `tests-refused` refuses every start (`UnpushedReason`);
+  ## - `tests-running`: the finished run, then one still running;
+  ## - `tests-recorded`: the finished run, then a recorded run whose trace
+  ##   was kept and whose second test's recording was not;
+  ## - `tests-runs-failing`: every test-run read fails
+  ##   (`ChangesTestsRunsError`); the change itself reads.
+  let change = populatedChangesSource()
+  result = relaySource("invented change and test runs: " & name)
+  result.reviews = change.reviews
+  result.diffs = change.diffs
+  case name
+  of "tests-platforms", "tests-row-open": result.runs = @[finishedRun()]
+  of "tests-running": result.runs = @[finishedRun(), runningRun()]
+  of "tests-recorded": result.runs = @[finishedRun(), recordingRun(discarded = true)]
+  of "tests-refused":
+    result.runs = @[finishedRun()]
+    result.script.setRule(oaStartTestRun, failedWith(UnpushedReason))
+  of "tests-runs-failing": result.testRunsError = ChangesTestsRunsError
+  else: raise newException(ValueError, "no Tests tab story named " & name)
 
 # ---------------------------------------------------------------------------
 # Trace links

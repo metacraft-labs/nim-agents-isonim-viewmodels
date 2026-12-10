@@ -90,6 +90,7 @@ import ./data_source
 import ./action_tracker
 import ./source_feed
 import ./source_loads
+import ./trace_placement
 
 const
   SendingText* = "Sending\xE2\x80\xA6"
@@ -98,6 +99,10 @@ const
     ## Record on a cell whose Run is still being sent: it waits behind it.
   StreamLostPrefix* = "Lost the run's events; reconnecting\xE2\x80\xA6"
   DiscoveringPrefix* = "Discovering tests on "
+  NotStartedPrefix* = "Not started: "
+    ## A start the source refused: what follows is its reason.
+  RecordingWord* = "recording\xE2\x80\xA6"
+    ## A cell whose test is being recorded.
 
 type
   CatalogRead* = object
@@ -108,6 +113,12 @@ type
     error*: string                ## the read failed: why
 
   FeedListener* = proc() {.closure.}
+
+  OpenOutcome* = enum
+    ## What became of an open that started a recorded run (`openOutcome`).
+    ooWaiting = "waiting"      ## no new trace yet: keep waiting
+    ooCreated = "created"      ## the new trace exists: open it
+    ooDiscarded = "discarded"  ## the recording was not kept: stop waiting
 
   TestRunFeed* = ref object
     source: AgentHarborDataSource
@@ -663,6 +674,42 @@ proc openMode*(feed: TestRunFeed; testId, platform: string; shiftHeld: bool): Op
     # A recording mode starts a run: the platform's reasons not to start
     # one (a run active there, a start still sending, …) are its too.
     result.absence = feed.recordAbsence(testId, platform)
+
+proc platformLabelOf*(feed: TestRunFeed; platform: string): string =
+  ## The label of the platform key `platform` (`Linux x86-64`): the offer's,
+  ## else the one its features spell.
+  let offer = feed.offerOf(platform)
+  if offer.platform.label.len > 0: offer.platform.label else: platformLabel(platform.split('+'))
+
+proc cellDurationText*(cell: TestCell): string =
+  ## `12 ms`, `1.2 s`; "" for a cell with no duration and for a reused
+  ## result (it did not run).
+  if not cell.hasDuration or cell.reused: ""
+  elif cell.durationMs >= 1000: $(cell.durationMs div 1000) & "." &
+    $((cell.durationMs mod 1000) div 100) & " s"
+  else: $cell.durationMs & " ms"
+
+proc openTitle*(feed: TestRunFeed; testId, platform: string; shiftHeld: bool;
+                placement: PlacementContext): string =
+  ## Tracked: the open control's title (L11): what it does, why it cannot,
+  ## and where the trace opens (the placement sentence). Every surface's.
+  let mode = feed.openMode(testId, platform, shiftHeld)
+  let head = case mode.kind
+    of omOpenExisting: "Open the recorded trace. "
+    of omRefreshAndOpen: "Record again, then open the new trace. "
+    of omRecordAndOpen: "Record, then open the trace. "
+  if mode.absence.len > 0: return head & mode.absence
+  head & placement.placementSentence(false)
+
+proc openOutcome*(feed: TestRunFeed; testId, platform, traceBefore: string): OpenOutcome =
+  ## Tracked: what became of an open that started a recorded run of
+  ## `testId` on `platform` when the cell's trace was `traceBefore`: a new
+  ## trace is created, the recording was not kept, or neither yet.
+  let cell = feed.cellOf(testId, platform)
+  if cell.recording == recRecorded and cell.trace.len > 0 and cell.trace != traceBefore:
+    ooCreated
+  elif cell.recording == recDiscarded: ooDiscarded
+  else: ooWaiting
 
 # ---------------------------------------------------------------------------
 # Requests

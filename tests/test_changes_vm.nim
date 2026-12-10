@@ -25,15 +25,23 @@
 ##     source holds a change's reads: `PendingDataSource` never answers
 ##     them).
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
+## - `ScriptedTestRunSource` (through `changesTestsFixture`) is the
+##   prototypes' production source for the Tests tab's runs per platform: the
+##   proposed test-run reads are not served yet and a press may not reach a
+##   server, so the tab's cells, its presses and their receipts are read and
+##   answered through it; its record is what the request tests read, and
+##   `neverAnswered` holds a press as sent (`Sending…`).
 ##
-## Expected values are written out by hand from the invented plan and diffs
-## (`synthetic_changes.nim`), never computed through the parsers. The
+## Expected values are written out by hand from the invented plan, diffs and
+## runs (`synthetic_changes.nim`, `synthetic_test_runs.nim`), never computed
+## through the parsers or the reducer. The
 ## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
-import std/[strutils, unittest]
+import std/[os, strutils, unittest]
 import isonim/core/[batch, owner, signals]
 import isonim/services/readiness
 import nim_everywhere/fake_time
+import nim_agents/agent_harbor/[review_record, test_runs]
 import nim_agents_isonim_viewmodels
 
 const Minus = "\xE2\x88\x92"
@@ -594,7 +602,10 @@ suite "the keyboard":
       vm.dispose()
       disposeRoot()
 
-  test "test_changes_vm_keyboard_tabs: Right and Left step the tabs, clear the keyboard's item, and stop at the ends; Tests has nothing to focus":
+  test "test_changes_vm_keyboard_tabs: Right and Left step the tabs, clear the keyboard's item, and stop at the ends; Tests focuses its entries":
+    # CTF-P4 step 7a (the P4 study's D26): the Tests tab, which focused
+    # nothing while its rows did not open, now focuses its Verification
+    # entries in the order drawn.
     createRoot proc(disposeRoot: proc()) =
       let vm = changesOver("populated")
       check vm.focusNext()
@@ -603,8 +614,13 @@ suite "the keyboard":
       check vm.stepTab(1)
       check vm.activeTab.val == rtTests
       check vm.focus.val == ""
-      check vm.focusables.len == 0
-      check not vm.focusNext()
+      check vm.focusables == @["RB-M2:test_depth_metric_reports_each_queue",
+                               "RB-M2:test_slow_station_is_told_to_slow_down",
+                               "RB-M1:test_queue_bound_holds",
+                               "RB-M1:test_oldest_frame_is_shed",
+                               "RB-M3:test_runbook_links_resolve"]
+      check vm.focusNext()
+      check vm.focus.val == "RB-M2:test_depth_metric_reports_each_queue"
       check vm.stepTab(1)
       check vm.stepTab(1)
       check vm.activeTab.val == rtCode
@@ -968,4 +984,408 @@ suite "load states":
       loading.dispose()
       failing.dispose()
       vm.dispose()
+      disposeRoot()
+
+# ---------------------------------------------------------------------------
+# CTF-P4 step 7a: the Tests tab's runs per platform (the P4 study's W rows,
+# §5.5; R21-R24, B22-B25)
+# ---------------------------------------------------------------------------
+
+let depthEntry = "RB-M2:test_depth_metric_reports_each_queue"
+let slowEntry = "RB-M2:test_slow_station_is_told_to_slow_down"
+let boundEntry = "RB-M1:test_queue_bound_holds"
+let runbookEntry = "RB-M3:test_runbook_links_resolve"
+let depthTest = relayTestId("test_depth_metric_reports_each_queue")
+let boundTest = relayTestId("test_queue_bound_holds")
+let LinuxKey = platformKey(LinuxX86)
+let MacKey = platformKey(MacArm)
+let WindowsKey = platformKey(WindowsX86)
+let LinuxArmKey = platformKey(LinuxArm)
+
+const OtherFamilies = ["test_runs_vm", "trace_opener_vm"]
+  ## The viewmodels `ChangesVM` may not import (the P4 study's R23, P3 D17).
+
+proc otherFamilyImports(text: string): seq[string] =
+  ## The other families' modules that `text`'s top-level `import` and
+  ## `from` statements name, once each, in order: a statement is read with
+  ## its bracketed continuation lines, and a module counts by its file name
+  ## (`./test_runs_vm`, `./[a, test_runs_vm]`, `from ./test_runs_vm import …`).
+  var statement = ""
+  var depth = 0
+  proc scan(stmt: string; found: var seq[string]) =
+    for name in OtherFamilies:
+      var at = stmt.find(name)
+      while at >= 0:
+        let before = if at == 0: ' ' else: stmt[at - 1]
+        let after = if at + name.len >= stmt.len: ' ' else: stmt[at + name.len]
+        if before notin IdentChars and after notin IdentChars:
+          if name notin found: found.add name
+          break
+        at = stmt.find(name, at + 1)
+  for line in text.splitLines:
+    if depth == 0 and (line.startsWith("import ") or line.startsWith("from ")):
+      statement = line
+    elif depth > 0:
+      statement.add " " & line
+    else: continue
+    depth += line.count('[') - line.count(']')
+    if depth <= 0:
+      depth = 0
+      scan(statement, result)
+      statement = ""
+
+proc tabOver(fixture: string): ChangesVM =
+  ## The Tests tab of a W story's source, loaded, the Tests tab shown.
+  result = newChangesVM(changesTestsFixture(fixture), testRunsScope())
+  result.load()
+  result.selectTab(rtTests)
+
+proc scripted(vm: ChangesVM): ScriptedTestRunSource =
+  ScriptedTestRunSource(vm.feed.source)
+
+proc entries(vm: ChangesVM): seq[string] =
+  for g in vm.tests:
+    for e in g.entries: result.add entryKey(e)
+
+proc cellLine(vm: ChangesVM; key: string): seq[string] =
+  ## `<platform label> <status word>` per offered platform.
+  for c in vm.testCells(key): result.add c.label & " " & c.statusWord
+
+suite "the Tests tab's runs per platform":
+  test "W1, W3: a joined entry has one cell per offered platform; one the catalog does not know has none":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      check vm.entries == @[depthEntry, slowEntry, boundEntry,
+                            "RB-M1:test_oldest_frame_is_shed", runbookEntry]
+      check vm.cellLine(depthEntry) == @["Linux x86-64 failed", "Linux arm64 not run",
+                                         "macOS arm64 passed", "Windows x86-64 failed"]
+      check vm.cellLine(boundEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                         "macOS arm64 passed", "Windows x86-64 passed"]
+      check vm.entryTest(depthEntry).testId == depthTest
+      # W3: not in the catalog -- no marks, no Run or Record, the reason.
+      let runbook = vm.entryTest(runbookEntry)
+      check runbook.testId == ""
+      check runbook.reason.len > 0
+      check vm.testCells(runbookEntry).len == 0
+      check not vm.toggleEntry(runbookEntry)
+      check not vm.isOpen(runbookEntry)
+      check vm.testsNotice == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "test_changes_vm_tests_agree (R21): the tab and the Tests panel, over one feed and one tracker, read every cell alike":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-recorded")
+      let tracker = newActionTracker()
+      let feed = newTestRunFeed(source, testRunsScope(), tracker)
+      let tab = newChangesVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      let panel = newTestRunsVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      tab.load()
+      check feed.state.val == asReady
+      var compared = 0
+      for key in tab.entries:
+        let testId = tab.entryTest(key).testId
+        if testId.len == 0: continue
+        let cells = tab.testCells(key)
+        check cells.len == 4
+        for c in cells:
+          check c.statusWord == statusWord(feed.cellOf(testId, c.platform).status)
+          check tab.canRun(key, c.platform) == panel.canRun(testId, c.platform)
+          check tab.runAbsence(key, c.platform) == panel.runAbsence(testId, c.platform)
+          check tab.canRecord(key, c.platform) == panel.canRecord(testId, c.platform)
+          check tab.recordAbsence(key, c.platform) == panel.recordAbsence(testId, c.platform)
+          check tab.openMode(key, c.platform) == panel.openMode(testId, c.platform)
+          check tab.openTitle(key, c.platform) == panel.openTitle(testId, c.platform)
+          check c.runAbsence == panel.runAbsence(testId, c.platform)
+          check c.recordAbsence == panel.recordAbsence(testId, c.platform)
+          inc compared
+      check compared == 16
+      # A press in one is `Sending…` in the other, then `running` in both.
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      check panel.run(RunScope(kind: scCell, testId: boundTest, platform: LinuxKey))
+      check tab.runAbsence(boundEntry, LinuxKey) == SendingText
+      check not tab.canRun(boundEntry, LinuxKey)
+      check tab.recordAbsence(boundEntry, LinuxKey) == RecordWaitsForRunText
+      check tab.canRun(boundEntry, MacKey)
+      tab.dispose()
+      panel.dispose()
+      feed.close()
+      disposeRoot()
+
+  test "a press in the tab is Sending… in the panel, then each moves as the run's events arrive":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-platforms")
+      let tracker = newActionTracker()
+      let feed = newTestRunFeed(source, testRunsScope(), tracker)
+      let tab = newChangesVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      let panel = newTestRunsVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      tab.load()
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      check tab.runTest(boundEntry, MacKey)
+      check panel.runAbsence(boundTest, MacKey) == SendingText
+      check tab.runAbsence(boundEntry, MacKey) == SendingText
+      tab.dispose()
+      panel.dispose()
+      feed.close()
+      disposeRoot()
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-platforms")
+      let tracker = newActionTracker()
+      let feed = newTestRunFeed(source, testRunsScope(), tracker)
+      let tab = newChangesVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      let panel = newTestRunsVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      tab.load()
+      source.startScript = @[
+        runStartedEvent("", MacArm, "ah-executors", "pytest"),
+        testStartedEvent("", MacArm, boundTest),
+        testFinishedEvent("", MacArm, boundTest, "failed", 31),
+        runFinishedEvent("", MacArm)]
+      check tab.runTest(boundEntry, MacKey)
+      check source.playNext() and source.playNext()
+      check statusWord(feed.cellOf(boundTest, MacKey).status) == "running"
+      var mac = ""
+      for c in tab.testCells(boundEntry):
+        if c.platform == MacKey: mac = c.statusWord
+      check mac == "running"
+      check tab.runAbsence(boundEntry, MacKey) == RunInProgressOnPlatformText
+      check panel.runAbsence(boundTest, MacKey) == RunInProgressOnPlatformText
+      source.playAll()
+      for c in tab.testCells(boundEntry):
+        if c.platform == MacKey: mac = c.statusWord
+      check mac == "failed"
+      check tab.canRun(boundEntry, MacKey)
+      tab.dispose()
+      panel.dispose()
+      feed.close()
+      disposeRoot()
+
+  test "test_changes_vm_tests_requests (R22): Run and Record send one start for one test on one platform, only to the scripted seam":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      let source = vm.scripted
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      check vm.runTest(boundEntry, LinuxKey)
+      check vm.recordTest(depthEntry, MacKey)
+      check source.record.len == 2
+      check source.record[0].startsWith($oaStartTestRun)
+      check "choices=" & boundTest in source.record[0]
+      check source.record[0].count("platform=") == 1
+      check "platform=" & LinuxKey in source.record[0]
+      check "record=none" in source.record[0] and "reuse=certified" in source.record[0]
+      check "choices=" & depthTest in source.record[1]
+      check source.record[1].count("platform=") == 1
+      check "platform=" & MacKey in source.record[1]
+      check "record=all" in source.record[1] and "reuse=never" in source.record[1]
+      # The panel's settings and its Cancel are not the tab's.
+      check not compiles(vm.cancel())
+      check not compiles(vm.setPlatform(LinuxKey, false))
+      check not compiles(vm.setRecordMode(rmAll))
+      check not compiles(vm.setReuse(false))
+      # Nothing it cannot press is sent: an entry the catalog does not know,
+      # a platform whose catalog lacks the test, a platform it cannot record on.
+      check not vm.runTest(runbookEntry, LinuxKey)
+      check not vm.recordTest(boundEntry, WindowsKey)
+      check source.record.len == 2
+      vm.dispose()
+      disposeRoot()
+
+  test "test_changes_vm_tests_tracker (B23): a tracker passed in is the tab's and its feed's":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-platforms")
+      let tracker = newActionTracker()
+      let vm = newChangesVM(source, testRunsScope(), tracker = tracker)
+      check vm.tracker == tracker
+      check vm.feed.tracker == tracker
+      let feed = newTestRunFeed(source, testRunsScope(), tracker)
+      let withFeed = newChangesVM(source, testRunsScope(), feed = feed)
+      check withFeed.feed == feed
+      check withFeed.tracker == tracker
+      vm.dispose()
+      withFeed.dispose()
+      feed.close()
+      disposeRoot()
+
+  test "test_changes_vm_family_imports (R23): changes_vm.nim imports neither the Tests panel's viewmodel nor the trace opener's":
+    # Read when the test is compiled, so the JS build checks the same text.
+    const text = staticRead(currentSourcePath().parentDir / ".." / "src" /
+                            "nim_agents_isonim_viewmodels" / "agent_harbor" / "changes_vm.nim")
+    check otherFamilyImports(text).len == 0
+    # A planted import is reported, in each spelling.
+    check otherFamilyImports(text & "\nimport ./test_runs_vm\n") == @["test_runs_vm"]
+    check otherFamilyImports(text & "\nimport ./[action_tracker, trace_opener_vm]\n") ==
+      @["trace_opener_vm"]
+    check otherFamilyImports(text & "\nfrom ./test_runs_vm import TestRunsVM\n") ==
+      @["test_runs_vm"]
+
+  test "W4, W11 (R24): the keyboard walks the entries and an opened entry's sub-rows; Enter on a sub-row presses its open control":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-recorded")
+      check vm.focusables == @[depthEntry, slowEntry, boundEntry,
+                               "RB-M1:test_oldest_frame_is_shed", runbookEntry]
+      check vm.focusNext()
+      check vm.focus.val == depthEntry
+      check vm.toggleFocused()
+      check vm.isOpen(depthEntry)
+      check vm.focusables == @[depthEntry,
+                               depthEntry & "@" & LinuxKey, depthEntry & "@" & LinuxArmKey,
+                               depthEntry & "@" & MacKey, depthEntry & "@" & WindowsKey,
+                               slowEntry, boundEntry, "RB-M1:test_oldest_frame_is_shed",
+                               runbookEntry]
+      check vm.focusNext()
+      check vm.focus.val == depthEntry & "@" & LinuxKey
+      # The recorded trace opens: the host is asked, nothing is sent.
+      check vm.openMode(depthEntry, LinuxKey).kind == omOpenExisting
+      check vm.toggleFocused()
+      check vm.traceRequests.val == 1
+      check vm.requestedTrace.val.reference.id == OneTraceId
+      check vm.requestedTrace.val.testId == depthTest
+      check vm.requestedTrace.val.platform == LinuxKey
+      check vm.scripted.record.len == 0
+      # Enter on the entry closes it, and its sub-rows leave the keyboard's path.
+      check vm.focusPrevious()
+      check vm.toggleFocused()
+      check not vm.isOpen(depthEntry)
+      check vm.focusables.len == 5
+      # The entry the catalog does not know does not open.
+      vm.focus.val = runbookEntry
+      check not vm.toggleFocused()
+      vm.dispose()
+      disposeRoot()
+
+  test "W11: r, R and Ctrl+Enter on a sub-row; on an entry they do nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      let source = vm.scripted
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      vm.focus.val = boundEntry
+      check not vm.runFocused()
+      check not vm.recordFocused()
+      check vm.toggleEntry(boundEntry)
+      vm.focus.val = boundEntry & "@" & MacKey
+      check vm.runFocused()
+      check "platform=" & MacKey in source.record[0] and "record=none" in source.record[0]
+      vm.focus.val = boundEntry & "@" & LinuxKey
+      check vm.recordFocused()
+      check "platform=" & LinuxKey in source.record[1] and "record=all" in source.record[1]
+      vm.dispose()
+      disposeRoot()
+
+  test "W6: with nothing recorded the open control records, then opens the trace once it is created":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      let source = vm.scripted
+      source.startScript = @[
+        runStartedEvent("", LinuxX86, "reprobuild", "pytest"),
+        testStartedEvent("", LinuxX86, boundTest),
+        testFinishedEvent("", LinuxX86, boundTest, "passed", 20),
+        traceStartedEvent("", LinuxX86, boundTest, "ct-pytest"),
+        traceCreatedEvent("", LinuxX86, boundTest, SecondTraceId),
+        runFinishedEvent("", LinuxX86)]
+      check vm.openMode(boundEntry, LinuxKey).kind == omRecordAndOpen
+      check vm.openTitle(boundEntry, LinuxKey).startsWith("Record, then open the trace. ")
+      check vm.openTrace(boundEntry, LinuxKey)
+      check source.record.len == 1
+      check "record=all" in source.record[0] and "reuse=never" in source.record[0]
+      check vm.waitingToOpen == 1
+      check vm.traceRequests.val == 0
+      for _ in 1 .. 4: check source.playNext()
+      check vm.traceRequests.val == 0
+      check source.playNext()   # trace-created
+      check vm.traceRequests.val == 1
+      check vm.requestedTrace.val.reference.id == SecondTraceId
+      check vm.waitingToOpen == 0
+      source.playAll()
+      check vm.traceRequests.val == 1
+      check vm.openMode(boundEntry, LinuxKey).kind == omOpenExisting
+      vm.dispose()
+      disposeRoot()
+
+  test "W7: Record disabled with the panel's reason; a recording not kept shows no open control":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-recorded")
+      check not vm.canRecord(boundEntry, WindowsKey)
+      check vm.recordAbsence(boundEntry, WindowsKey) == WindowsRecordReason
+      var linux: ChangesTestCell
+      for c in vm.testCells(boundEntry):
+        if c.platform == LinuxKey: linux = c
+      check linux.cell.recording == recDiscarded
+      check linux.recordingWord == RecordingDiscardedText
+      vm.dispose()
+      disposeRoot()
+
+  test "W5: a running cell says where to cancel it; the tab has no Cancel":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-running")
+      # The run in progress: the depth metric started on Linux x86-64, the
+      # bound test already passed there.
+      var running, passed: ChangesTestCell
+      for c in vm.testCells(depthEntry):
+        if c.platform == LinuxKey: running = c
+      for c in vm.testCells(boundEntry):
+        if c.platform == LinuxKey: passed = c
+      check running.cell.status == tsRunning
+      check running.cancelTitle == CancelInTestsPanelText
+      check passed.statusWord == "passed"
+      check passed.cancelTitle == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "W8: a refused press says why on its sub-row; the cell is unchanged":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-refused")
+      check vm.toggleEntry(boundEntry)
+      let before = vm.cellLine(boundEntry)
+      check vm.runTest(boundEntry, LinuxKey)
+      check vm.refusalOf(boundEntry, LinuxKey) == NotStartedPrefix & UnpushedReason
+      check vm.refusalOf(boundEntry, MacKey) == ""
+      check vm.cellLine(boundEntry) == before
+      # The next press on that sub-row clears it.
+      vm.scripted.script.setRule(oaStartTestRun, neverAnswered())
+      check vm.runTest(boundEntry, LinuxKey)
+      check vm.refusalOf(boundEntry, LinuxKey) == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "W10: test-run data that cannot be read leaves P3's tab readable, says so once, and Retry reads again":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-runs-failing")
+      check vm.state.val == asReady
+      check vm.entries.len == 5
+      check vm.testsNotice == TestRunsUnavailablePrefix & ChangesTestsRunsError
+      check vm.testCells(boundEntry).len == 0
+      check not vm.toggleEntry(boundEntry)
+      check vm.focusables == @[depthEntry, slowEntry, boundEntry,
+                               "RB-M1:test_oldest_frame_is_shed", runbookEntry]
+      vm.scripted.testRunsError = ""
+      vm.scripted.runs = @[finishedRun()]
+      vm.retryTestRuns()
+      check vm.testsNotice == ""
+      check vm.testCells(boundEntry).len == 4
+      vm.dispose()
+      disposeRoot()
+
+  test "W2: Open in Test Results asks the host to select the test":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      check vm.openInTests(depthEntry)
+      check vm.testsRequests.val == 1
+      check vm.testsRequest.val == depthTest
+      check not vm.openInTests(runbookEntry)
+      check vm.testsRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "the open entries survive a restart; a source without test runs leaves P3's tab as it was":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      check vm.toggleEntry(depthEntry)
+      vm.restart()
+      check vm.isOpen(depthEntry)
+      vm.dispose()
+      let plain = changesOver("populated")
+      plain.selectTab(rtTests)
+      check plain.notice == ""
+      check plain.testsNotice.startsWith(TestRunsUnavailablePrefix)
+      check plain.testCells(depthEntry).len == 0
+      plain.dispose()
       disposeRoot()
