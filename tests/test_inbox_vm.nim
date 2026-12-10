@@ -1586,3 +1586,359 @@ suite "settled actions: cursors, and effects that submit":
         check gone.moveCount == 0
         live.dispose()
         disposeRoot()
+
+suite "the action tracker's states":
+  # The tracker alone, over the scripted source with its answers held
+  # (`neverAnswered`, then `script.settle`) and the failing source, which
+  # answers every action at once with a failure. Each case reads the
+  # tracker as a surface does: its state, and an effect over it.
+
+  test "sentCount counts what reached a source; a refused press and no source send nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      check tracker.sentCount == 0
+      check tracker.submit(failing, priority)
+      check tracker.submit(failing, priority)
+      check tracker.sentCount == 2
+      check tracker.submit(source, viewing)
+      check tracker.sentCount == 3
+      check not tracker.submit(source, viewing) # still submitting: refused
+      check tracker.sentCount == 3
+      check source.record.len == 1
+      # With no source to send to, the press is refused and nothing is tracked.
+      let other = setPriority(sessionIdOf(2), "low")
+      check not tracker.submit(AgentHarborDataSource(nil), other)
+      check tracker.sentCount == 3
+      check tracker.statusOf(other.targetOf) == astIdle
+      check tracker.submitting.len == 1
+      disposeRoot()
+
+  test "clearSettled forgets every settled action and keeps those still submitting":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      var seen: seq[ActionStatus]
+      createEffect proc() =
+        seen.add tracker.statusOf(priority.targetOf)
+      check tracker.submit(failing, priority)
+      check tracker.submit(source, viewing)
+      check seen[^1] == astFailed
+      tracker.clearSettled()
+      # A reader of the forgotten action sees it idle again.
+      check seen[^1] == astIdle
+      check tracker.entryOf(priority.targetOf).reason == ""
+      check tracker.statusOf(viewing.targetOf) == astSubmitting
+      check not tracker.submit(source, viewing) # still in flight
+      source.script.settle(0, ok = true)
+      check tracker.statusOf(viewing.targetOf) == astConfirmed
+      disposeRoot()
+
+  test "forget forgets a settled action, never one still submitting":
+    createRoot proc(disposeRoot: proc()) =
+      let failing = newFailingDataSource("gone")
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      let priority = setPriority(sessionIdOf(1), "high")
+      var seen: seq[ActionStatus]
+      createEffect proc() =
+        seen.add tracker.statusOf(priority.targetOf)
+      check tracker.submit(failing, priority)
+      check seen[^1] == astFailed
+      tracker.forget(priority.targetOf)
+      check seen[^1] == astIdle
+      check tracker.entryOf(priority.targetOf).reason == ""
+      check tracker.submit(source, viewing)
+      tracker.forget(viewing.targetOf)
+      check tracker.statusOf(viewing.targetOf) == astSubmitting
+      check not tracker.submit(source, viewing)
+      check source.record.len == 1
+      disposeRoot()
+
+  test "an effect over entryOf or submitting runs again as each action moves":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      source.script.setRule(oaMarkViewing, neverAnswered())
+      let tracker = newActionTracker()
+      let viewing = markViewing(sessionIdOf(1))
+      var statuses: seq[ActionStatus]
+      var inFlight: seq[int]
+      createEffect proc() =
+        statuses.add tracker.entryOf(viewing.targetOf).status
+      createEffect proc() =
+        inFlight.add tracker.submitting.len
+      check tracker.submit(source, viewing)
+      source.script.settle(0, ok = true)
+      check statuses == @[astIdle, astSubmitting, astConfirmed]
+      check inFlight == @[0, 1, 0]
+      disposeRoot()
+
+suite "rows, steps and their tabs":
+  test "a row pressed asks for its session's tab and leaves the cursor; an unknown row asks nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxVM(populated())
+      vm.load()
+      vm.open(InboxItemRef(id: E))
+      check vm.requestedSession.val == sessionIdOf(2)
+      check vm.requests.val == 1
+      check vm.current.val.isNone
+      check vm.moveCount == 0
+      vm.open(InboxItemRef(id: "inbox-item-none"))
+      check vm.requestedSession.val == sessionIdOf(2)
+      check vm.requests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "a step to an item that names no session asks for no tab":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source)
+      vm.load()
+      var orphan = source.inbox.items[0]
+      orphan.id = "inbox-item-orphan"
+      orphan.session.id = ""
+      orphan.position = 1
+      discard source.sendInbox(InboxEvent(kind: ieAdded, item: orphan))
+      check vm.ids[0] == "inbox-item-orphan"
+      check vm.next()
+      check vm.current.val.id == "inbox-item-orphan"
+      check vm.requests.val == 0
+      check vm.requestedSession.val == ""
+      vm.open(InboxItemRef(id: "inbox-item-orphan"))
+      check vm.requests.val == 0
+      vm.dispose()
+      disposeRoot()
+
+  test "a press that lands on an item this inbox has not listed yet asks for its session's tab":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source)
+      vm.load()
+      # The item reaches the server's inbox; its event has not reached this
+      # viewmodel yet.
+      var early = source.inbox.items[2]
+      early.id = "inbox-item-early"
+      early.session.id = "session-early"
+      source.inbox.items.insert(early, 0)
+      # Another item changes, so the next press waits for the server.
+      var updated = source.inbox.items[1]
+      updated.explanation = "Still waiting."
+      discard source.sendInbox(InboxEvent(kind: ieUpdated, item: updated))
+      check "inbox-item-early" notin vm.ids
+      check vm.next()
+      check vm.current.val.id == "inbox-item-early"
+      check vm.requestedSession.val == "session-early"
+      check vm.requests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "an item reached by a step on another device shows the explanation strip":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let first = newInboxVM(source)
+      let second = newInboxVM(source)
+      first.load()
+      second.load()
+      check first.next()
+      check second.current.val.id == P
+      check second.explanationStrip.startsWith("1 of 5 \xC2\xB7 ")
+      check second.explanationStrip == first.explanationStrip
+      first.dispose()
+      second.dispose()
+      disposeRoot()
+
+  test "while a reload's read is out, Next and Prev are disabled and post nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slInboxRead})
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.canNext and vm.canPrev
+      vm.load()
+      check vm.state.val == asLoading
+      check not vm.canNext
+      check not vm.canPrev
+      check not vm.next()
+      check not vm.prev()
+      check vm.moveCount == 0
+      check vm.current.val.isNone
+      source.answerRead(1)
+      check vm.canNext and vm.canPrev
+      vm.dispose()
+      disposeRoot()
+
+  test "an event before the inbox is read changes nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source)
+      let arriving = source.inbox.items[0]
+      check not vm.applyEvent(InboxEvent(kind: ieAdded, item: arriving))
+      check vm.count == 0
+      vm.load()
+      check vm.ids == @[P, Q, E, L, F]
+      vm.dispose()
+      disposeRoot()
+
+  test "an inbox not loaded yet, or loading, is not empty":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxVM(newPendingDataSource())
+      check not vm.isEmpty
+      vm.load()
+      check vm.state.val == asLoading
+      check not vm.isEmpty
+      check vm.notice == InboxLoadingNotice
+      vm.dispose()
+      disposeRoot()
+
+suite "auto-switch: the receipt and the inbox event apart":
+  test "a receipt that comes before its item leaves moves the inbox on only when the item leaves":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      vm.setAutoSwitch(true)
+      check vm.next()
+      check vm.current.val.id == P
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      check vm.page.choosePermission("allow_once")
+      source.script.settle(0, ok = true) # confirmed; the item is still listed
+      check vm.current.val.id == P
+      check vm.focusRequests.val == 0
+      discard source.sendInbox(resolvedEvent(P, [Q, E, L, F]))
+      check vm.current.val.id == Q
+      check vm.focusRequests.val == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "an answer confirmed while its item is listed is dropped once the screen leaves the item":
+    createRoot proc(disposeRoot: proc()) =
+      let source = populated()
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      vm.setAutoSwitch(true)
+      check vm.next()
+      check vm.current.val.id == P
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      check vm.page.choosePermission("allow_once")
+      source.script.settle(0, ok = true)
+      # The operator moves on and comes back before the item leaves.
+      check vm.next()
+      check vm.current.val.id == Q
+      check vm.prev()
+      check vm.current.val.id == P
+      discard source.sendInbox(resolvedEvent(P, [Q, E, L, F]))
+      check vm.current.val.id == P
+      check vm.focusRequests.val == 0
+      vm.dispose()
+      disposeRoot()
+
+suite "rereads after notices and refused posts":
+  test "a notice that items left or were claimed, or that names no cursor, reads the inbox again":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slInboxRead})
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.heldAhead.known
+      var reads = source.heldInboxReads.len
+      # Each change also tells another cursor's move, which alone reads
+      # nothing (below): the change is what asks for the read.
+      let triage = @[CursorNotice(name: "triage")]
+      for notice in [InboxNotice(kind: inChanged, left: @[InboxItemRef(id: P)],
+                                 cursors: triage),
+                     InboxNotice(kind: inChanged, claims: @[InboxItemRef(id: Q)],
+                                 cursors: triage),
+                     InboxNotice(kind: inChanged)]:
+        check vm.applyNotice(notice)
+        inc reads
+        check source.heldInboxReads.len == reads
+        check not vm.heldAhead.known
+        source.answerRead(reads - 1)
+        check vm.heldAhead.known
+      # A notice that only moves another cursor reads nothing.
+      check not vm.applyNotice(InboxNotice(kind: inChanged, cursors: triage))
+      check source.heldInboxReads.len == reads
+      vm.dispose()
+      disposeRoot()
+
+  test "a refused post reads the cursor again, and the next answered post clears the error":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slCursorPost, slInboxRead})
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.next()
+      source.heldCursorPosts.fail(0, "POST /api/v1/inbox/cursors/default answered 503")
+      check "503" in vm.cursorError.val
+      check source.heldInboxReads.len == 2
+      check vm.state.val == asReady
+      source.answerRead(1)
+      check vm.next()
+      source.heldCursorPosts.release(1)
+      check vm.cursorError.val == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "a post refused while a reload's read is out leaves that read the load's":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slCursorPost, slInboxRead})
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      check vm.next()
+      vm.load()
+      check vm.state.val == asLoading
+      source.heldCursorPosts.fail(0, "POST /api/v1/inbox/cursors/default answered 503")
+      check vm.state.val == asLoading
+      check source.heldInboxReads.len == 2
+      source.answerRead(1)
+      check vm.state.val == asReady
+      vm.dispose()
+      disposeRoot()
+
+  test "a failed reread keeps the inbox shown: no load error, the reason in cursorError":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slInboxRead})
+      let vm = newInboxVM(source)
+      vm.load()
+      source.answerRead(0)
+      source.resync()
+      check source.heldInboxReads.len == 2
+      source.heldInboxReads.fail(1, "GET /api/v1/inbox answered 502")
+      check vm.state.val == asReady
+      check vm.error.val == ""
+      check "502" in vm.cursorError.val
+      check vm.count == 3
+      vm.dispose()
+      disposeRoot()
+
+  test "a reset closes the item page until an item is on screen again":
+    createRoot proc(disposeRoot: proc()) =
+      let source = threeItems(holding = {slInboxRead})
+      let vm = newInboxVM(source, showPages = true)
+      vm.load()
+      source.answerRead(0)
+      check vm.next()
+      let old = vm.page
+      check not old.isNil
+      let reset = StreamReset(reason: "test")
+      discard source.resetSubscribers.broadcast(success(reset))
+      check vm.state.val == asLoading
+      check vm.page.isNil
+      check old.isDisposed
+      source.answerRead(1)
+      check vm.current.val.id == P
+      check not vm.page.isNil
+      check vm.page != old
+      vm.dispose()
+      disposeRoot()
