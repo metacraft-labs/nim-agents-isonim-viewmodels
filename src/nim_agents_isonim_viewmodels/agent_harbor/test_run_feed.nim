@@ -36,11 +36,17 @@
 ##   start that covers that test on that platform is still being sent
 ##   (`Sending…`); "" when it can;
 ## - `recordAbsence(testId, platform)`: the same, then nim-agents'
-##   `recordAbsence` for the test's runner. A Record waits behind a Run of
-##   the same test on the same platform that is still being sent (both are
-##   starts of one target): it is then not merely disabled but waiting, and
-##   says so (`recordWaiting`, `RecordWaitsForRunText`; a provisional
-##   decision);
+##   `recordAbsence` for the test's runner. A Record waits behind a Run
+##   still being sent that names the test on the platform: it is then not
+##   merely disabled but waiting, and says so (`recordWaiting`,
+##   `RecordWaitsForRunText`; a provisional decision). A platform that
+##   cannot record the test keeps that reason instead, since the Record
+##   would still be disabled once the Run is sent;
+## - `runCovers(tests, platforms)`: whether one Run still being sent names
+##   every one of those tests and platforms, perhaps with more. A Record of
+##   them waits behind it: a start's target names its tests and platforms,
+##   not what it records, so that Run already starts them there. The cell's
+##   rule above and the Tests panel's header Record both ask it;
 ## - `openMode(testId, platform, shiftHeld)`: nim-agents' `openModeOf`; its
 ##   recording modes start a run, so they are also blocked for every reason
 ##   `recordAbsence` gives (a run active on the platform, a start being
@@ -596,19 +602,40 @@ proc sending*(feed: TestRunFeed; testId, platform: string): bool =
       if key == "platform" and platformKey(value.split('+')) == platform: return true
   false
 
+proc isRun*(action: OperatorAction): bool =
+  ## Whether `action` is a Run: a start of tests that records nothing (a
+  ## Record's `record` is `failing` or `all`).
+  if action.kind != oaStartTestRun: return false
+  for (key, value) in action.params:
+    if key == "record" and value != $rmNone: return false
+  true
+
+proc containsAll(held, wanted: openArray[string]): bool =
+  for w in wanted:
+    if w notin held: return false
+  true
+
+proc runCovers*(feed: TestRunFeed; tests, platforms: openArray[string]): bool =
+  ## Tracked: whether one Run still being sent, from any surface over the
+  ## same tracker, names every test of `tests` and every platform key of
+  ## `platforms`; it may name more (a Record skips the platforms that cannot
+  ## record, a Run does not). A Record of those tests on those platforms
+  ## waits behind it. False when either is empty.
+  if tests.len == 0 or platforms.len == 0: return false
+  for entry in feed.tracker.submitting:
+    let a = entry.action
+    if not a.isRun: continue
+    var named: seq[string]
+    for (key, value) in a.params:
+      if key == "platform": named.add platformKey(value.split('+'))
+    if named.containsAll(platforms) and a.choices.containsAll(tests):
+      return true
+  false
+
 proc runSending*(feed: TestRunFeed; testId, platform: string): bool =
   ## Tracked: whether a Run (a start that records nothing) covering `testId`
   ## on `platform` is still being sent.
-  for entry in feed.tracker.submitting:
-    let a = entry.action
-    if a.kind != oaStartTestRun or testId notin a.choices: continue
-    var records = false
-    for (key, value) in a.params:
-      if key == "record" and value != $rmNone: records = true
-    if records: continue
-    for (key, value) in a.params:
-      if key == "platform" and platformKey(value.split('+')) == platform: return true
-  false
+  feed.runCovers([testId], [platform])
 
 proc sendingOn*(feed: TestRunFeed; platform: string): bool =
   ## Tracked: whether any start naming `platform` is still being sent.
@@ -651,11 +678,15 @@ proc runAbsence*(feed: TestRunFeed; testId, platform: string): string =
 proc recordAbsence*(feed: TestRunFeed; testId, platform: string): string =
   ## Tracked: why Record cannot be pressed for `testId` on `platform`; the
   ## run's reasons first, then the platform's recorders for the test's
-  ## runner.
+  ## runner. Behind a Run still being sent it waits
+  ## (`RecordWaitsForRunText`), unless the platform cannot record the test:
+  ## that reason stays, since the Record would still be disabled once the
+  ## Run is sent.
   let run = feed.runAbsence(testId, platform)
-  if run == SendingText and feed.runSending(testId, platform): return RecordWaitsForRunText
-  if run.len > 0: return run
-  recordAbsence(feed.offerOf(platform), feed.testOf(testId).runner)
+  let waits = run == SendingText and feed.runSending(testId, platform)
+  if run.len > 0 and not waits: return run
+  let recorder = recordAbsence(feed.offerOf(platform), feed.testOf(testId).runner)
+  if waits and recorder.len == 0: RecordWaitsForRunText else: recorder
 
 proc recordWaiting*(feed: TestRunFeed; testId, platform: string): bool =
   ## Tracked: whether Record on the cell waits behind its Run, still being

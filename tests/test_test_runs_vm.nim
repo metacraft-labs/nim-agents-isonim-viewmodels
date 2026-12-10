@@ -665,6 +665,86 @@ suite "Record behind Run, and a run that ends before reaching a test":
       vm.dispose()
       disposeRoot()
 
+  test "the header's Record waits behind a header Run over more platforms; a platform with no recorder keeps its reason":
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedTestRunSource(testRunsFixture("populated"))
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      let vm = newTestRunsVM(source, testRunsScope())
+      vm.load()
+      # Every platform switched on. Windows x86-64 has no recorder, so the
+      # header's Record skips it and would ask for one platform fewer than
+      # the header's Run.
+      check vm.enabledPlatforms == @[LinuxKey, LinuxArmKey, MacKey, WindowsKey]
+      check vm.recordSkipped == @[("Windows x86-64", WindowsRecordReason)]
+      check vm.runAllAbsence == ""
+      check vm.recordAllAbsence == ""
+      check vm.run()
+      check source.record.len == 1
+      check ("platform=" & WindowsKey) in source.record[0]
+      check "record=none" in source.record[0]
+      # The Run being sent names every test and platform the Record would:
+      # the Record waits behind it, says so, and sends nothing.
+      check vm.runAllAbsence == SendingText
+      check vm.recordAllAbsence == RecordWaitsForRunText
+      check not vm.run()
+      check not vm.record()
+      check source.record.len == 1
+      # The cells of the platforms that record wait too. Windows x86-64 can
+      # never record: its cell keeps the no-recorder reason, never the
+      # waiting words, while its Run is sending.
+      check vm.recordAbsence(bound, LinuxKey) == RecordWaitsForRunText
+      check vm.cellOf(bound, LinuxKey).recordWaiting
+      check vm.runAbsence(bound, WindowsKey) == SendingText
+      check vm.recordAbsence(bound, WindowsKey) == WindowsRecordReason
+      check vm.cellOf(bound, WindowsKey).recordAbsence == WindowsRecordReason
+      check not vm.cellOf(bound, WindowsKey).recordWaiting
+      check not vm.feed.recordWaiting(bound, WindowsKey)
+      check vm.openMode(bound, WindowsKey).absence == WindowsRecordReason
+      # Windows switched off: the Run still names everything the Record would.
+      vm.setPlatform(WindowsKey, false)
+      check vm.recordAllAbsence == RecordWaitsForRunText
+      check not vm.record()
+      check source.record.len == 1
+      # Answered: nothing waits any more; Windows keeps its reason.
+      source.script.settle(0, ok = false, reason = "refused")
+      vm.setPlatform(WindowsKey, true)
+      check vm.runAllAbsence == ""
+      check vm.recordAllAbsence == ""
+      check vm.recordAbsence(bound, LinuxKey) == ""
+      check vm.recordAbsence(bound, WindowsKey) == WindowsRecordReason
+      vm.dispose()
+      disposeRoot()
+
+  test "the header's Record does not wait behind a Run that leaves out one of its platforms":
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedTestRunSource(testRunsFixture("populated"))
+      source.script.setRule(oaStartTestRun, neverAnswered())
+      let vm = newTestRunsVM(source, testRunsScope())
+      vm.load()
+      vm.setPlatform(LinuxArmKey, false)
+      # Every test on Linux x86-64, macOS arm64 and Windows x86-64.
+      check vm.run()
+      check vm.recordAllAbsence == RecordWaitsForRunText
+      # Linux arm64 switched on: the Record now asks for a platform that Run
+      # does not name, so it does not wait and is sent.
+      vm.setPlatform(LinuxArmKey, true)
+      check vm.recordAllAbsence == ""
+      check vm.record()
+      check source.record.len == 2
+      check ("platform=" & LinuxArmKey) in source.record[^1]
+      check ("platform=" & WindowsKey) notin source.record[^1]
+      check "record=failing" in source.record[^1]
+      # Its own request being sent, it says so, even once a Run naming every
+      # test and platform it does is being sent too.
+      check vm.recordAllAbsence == SendingText
+      check vm.run()
+      check source.record.len == 3
+      check vm.recordAllAbsence == SendingText
+      check not vm.record()
+      check source.record.len == 3
+      vm.dispose()
+      disposeRoot()
+
   test "an ended run's unreached tests read not run, with why; a cancelled one's cancelled":
     createRoot proc(disposeRoot: proc()) =
       let vm = testsOver("populated")

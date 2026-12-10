@@ -578,21 +578,22 @@ proc recordSkipped*(vm: TestRunsVM): seq[(string, string)] =
     if why.len > 0: result.add (vm.labelOf(key), why)
 
 proc recordAllAbsence*(vm: TestRunsVM): string =
-  ## Tracked: why the header's Record cannot be pressed; "" when it can. A
-  ## Record whose request a Run still being sent already names waits behind
-  ## it (`RecordWaitsForRunText`).
+  ## Tracked: why the header's Record cannot be pressed; "" when it can.
+  ## While its own request is being sent it says so (`Sending…`). Behind a
+  ## Run still being sent that names every test and platform its request
+  ## would name, more platforms included, it waits
+  ## (`RecordWaitsForRunText`, the feed's `runCovers`): the header's Run
+  ## asks for a platform that cannot record, which the Record skips.
   let run = vm.runAllAbsence
   if run.len > 0 and run != SendingText: return run
   if vm.recordSkipped.len == vm.enabledPlatforms.len:
     return "No platform switched on can record"
-  let target = vm.headerTarget(recording = true)
-  if target.len > 0:
-    let entry = vm.tracker.entryOf(target)
-    if entry.status == astSubmitting:
-      var records = false
-      for (key, value) in entry.action.params:
-        if key == "record" and value != $rmNone: records = true
-      return (if records: SendingText else: RecordWaitsForRunText)
+  let tests = vm.scopeTests(RunScope(kind: scAll))
+  let platforms = vm.scopePlatforms(RunScope(kind: scAll), recording = true)
+  if tests.len == 0 or platforms.len == 0: return ""
+  let own = vm.tracker.entryOf(vm.feed.recordRequest(tests, platforms).targetOf)
+  if own.status == astSubmitting and not own.action.isRun: return SendingText
+  if vm.feed.runCovers(tests, platforms): return RecordWaitsForRunText
   ""
 
 proc canCancel*(vm: TestRunsVM): bool =
@@ -654,11 +655,14 @@ proc scopePlatforms(vm: TestRunsVM; scope: RunScope; recording: bool): seq[strin
   platforms
 
 proc startOn(vm: TestRunsVM; scope: RunScope; recording: bool): bool =
-  ## Sends a start for the scope on the platforms it may run on.
+  ## Sends a start for the scope on the platforms it may run on. A Record
+  ## that a Run still being sent covers (`runCovers`) waits behind that Run
+  ## and sends nothing.
   let tests = vm.scopeTests(scope)
   if tests.len == 0: return false
   let platforms = vm.scopePlatforms(scope, recording)
   if platforms.len == 0: return false
+  if recording and vm.feed.runCovers(tests, platforms): return false
   let action =
     if not recording:
       vm.feed.runRequest(tests, platforms,
