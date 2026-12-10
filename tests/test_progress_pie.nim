@@ -119,6 +119,32 @@ suite "the accessible name's words":
     check stateWord(isBlocked) == "blocked"
     check categoryWord(fcEnded) == "ended"
 
+  test "every state has its own word, the one its pie's name starts with":
+    # Written out for every state, so a word that drifted for one state (a
+    # queued session read as `waiting`, an idle initiative as `ended`) shows.
+    check attentionWord(saNeedsInput) == "needs input"
+    check attentionWord(saIdle) == "idle"
+    check attentionWord(saRunning) == "running"
+    check attentionWord(saQueued) == "queued"
+    check attentionWord(saFailed) == "failed"
+    check attentionWord(saEnded) == "ended"
+    check stateWord(isNeedsInput) == "needs input"
+    check stateWord(isIdle) == "idle"
+    check stateWord(isEnded) == "ended"
+    check categoryWord(fcNeedsInput) == "needs input"
+    check categoryWord(fcRunning) == "running"
+    check categoryWord(fcQueued) == "queued"
+    check categoryWord(fcFailed) == "failed"
+    check pieOf(saQueued, 1, 4).label == "queued, 1 of 4 steps, 25%"
+    check pieOf(isIdle, MilestoneSummary(completedMilestones: 2,
+                                         totalMilestones: 4)).label ==
+      "idle, 2 of 4 milestones, 50%"
+
+  test "a percentage of nothing is 0, never a division by zero":
+    check halfUpPercent(0, 0) == 0
+    check halfUpPercent(3, 0) == 0
+    check halfUpPercent(3, -2) == 0
+
 suite "the pie fields":
   proc fleetSession(id: string; done, total: int): FleetSession =
     FleetSession(id: id, status: fsRunning, rawStatus: "running",
