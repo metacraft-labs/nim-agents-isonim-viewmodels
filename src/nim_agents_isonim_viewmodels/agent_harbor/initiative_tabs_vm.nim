@@ -32,9 +32,12 @@
 ## fails), initiative progress events (`applyProgress`) and resets
 ## (`restart`). So a live or playback source drives it event by event; a
 ## source that only answers loads leaves it as loaded, and `feeds` reports
-## each subscription. Front-end neutral: every width it counts is a field in the
-## renderer's unit, set to the web's pixels by default; a terminal front-end
-## sets cells.
+## each subscription. Which tab is active depends on the tabs and the
+## reader's choice, not on how the tabs came: a bar that followed the
+## source and one loaded at the same moment show the same active tab
+## (`keepAnActiveTab`). Front-end neutral: every width it counts is a field
+## in the renderer's unit, set to the web's pixels by default; a terminal
+## front-end sets cells.
 ##
 ## Both loads are async values (`source_loads.nim`). `state` and `error` are
 ## derived from the two together: `asLoading` until both have settled, then
@@ -141,7 +144,10 @@ type
       ## `initiative-tab-sessions` (the listing's sessions: their tabs, the
       ## sessions started elsewhere, the inbox) are shown.
     activeTab*: Signal[string]
-      ## `initiative:<id>` or `session:<id>`; "" for none.
+      ## `initiative:<id>` or `session:<id>`; "" for none. Once both loads
+      ## have answered, the first tab is active whenever no tab is, whether
+      ## the tabs came with a load's answer or with a frame
+      ## (`keepAnActiveTab`).
     popupId*: Signal[string]
       ## The initiative whose progress popup shows ("" for none).
     elsewhereOpen*: Signal[bool]
@@ -338,11 +344,25 @@ proc inInitiativeTab(vm: InitiativeTabStripVM; s: FleetSession): bool =
   ## inside that tab; any other session gets a tab of its own.
   s.planId.len > 0 and vm.initiativeIndex(s.planId) >= 0
 
+proc hasOwnTab(vm: InitiativeTabStripVM; s: FleetSession): bool =
+  ## An open session shown in no initiative's tab has a tab of its own.
+  s.id in vm.openIds and not vm.inInitiativeTab(s)
+
 proc firstTabKey(vm: InitiativeTabStripVM): string =
   if vm.initiatives.len > 0: return initiativeKey(vm.initiatives[0].id)
   for s in vm.directory.sessions:
-    if not vm.inInitiativeTab(s) and s.id in vm.openIds: return sessionKey(s.id)
+    if vm.hasOwnTab(s): return sessionKey(s.id)
   ""
+
+proc draws(vm: InitiativeTabStripVM; key: string): bool =
+  ## Whether the bar has a tab under `key` (`initiative:<id>` or
+  ## `session:<id>`).
+  if key.startsWith("initiative:"):
+    vm.initiativeIndex(key["initiative:".len .. ^1]) >= 0
+  elif key.startsWith("session:"):
+    let at = vm.directory.find(key["session:".len .. ^1])
+    at >= 0 and vm.hasOwnTab(vm.directory.sessions[at])
+  else: false
 
 proc feeds*(vm: InitiativeTabStripVM): SourceFeeds =
   ## The bar's subscriptions to its source (`frames`, `resumes`,
@@ -359,12 +379,21 @@ proc applyRecording*(vm: InitiativeTabStripVM; event: RecordingEvent): bool
 proc applyProgress*(vm: InitiativeTabStripVM; event: ProgressEvent): bool
 proc restart*(vm: InitiativeTabStripVM)
 
+proc keepAnActiveTab(vm: InitiativeTabStripVM) =
+  ## The bar's one rule for its active tab, followed whichever way its tabs
+  ## came (a load's answer or a frame), so a bar that followed the source
+  ## and one loaded at the same moment show the same active tab: once both
+  ## loads have answered (`state` reads `asReady`, derived from the loads;
+  ## current inside the batch that settles), the first tab is active when
+  ## no tab is -- none was chosen yet, or the chosen one has gone ("" while
+  ## the bar has no tab).
+  if vm.state.val == asReady and not vm.draws(vm.activeTab.val):
+    vm.activeTab.val = vm.firstTabKey
+
 proc settle(vm: InitiativeTabStripVM) =
   ## Called as each load answers or fails: the bar moves, and once both
-  ## have answered (`state` reads `asReady`, derived from the loads; current
-  ## inside the batch that settles) the first tab is active when none is.
-  if vm.state.val == asReady and vm.activeTab.val.len == 0:
-    vm.activeTab.val = vm.firstTabKey
+  ## have answered it has an active tab (`keepAnActiveTab`).
+  vm.keepAnActiveTab()
   vm.bump()
 
 proc loadOwn(vm: InitiativeTabStripVM) =
@@ -431,7 +460,7 @@ proc tabs*(vm: InitiativeTabStripVM): seq[StripTab] =
         progress & " milestones",
       active: active == initiativeKey(initiative.id))
   for s in vm.directory.sessions:
-    if not vm.inInitiativeTab(s) and s.id in vm.openIds:
+    if vm.hasOwnTab(s):
       let item = vm.itemOf(s)
       result.add StripTab(kind: stkSession, id: s.id, title: item.title,
                           session: item, pie: item.pie, tooltip: item.tooltip,
@@ -577,11 +606,15 @@ proc applyFleetFrame*(vm: InitiativeTabStripVM; frame: FleetFrame): bool =
   ## entry (a session this front-end started opens as a tab), or one of a
   ## session's events (it starts or stops waiting on a question). With
   ## auto-switch on, the session in view that stopped waiting hands the view
-  ## on. True when the bar changed.
+  ## on. Then the active tab follows the rule a load follows
+  ## (`keepAnActiveTab`): a tab the frame brings into a bar with no active
+  ## tab is active, and when the frame takes the active tab away the first
+  ## tab is. True when the bar changed.
   let wasWaiting = vm.waitingInView
   if not vm.directory.followFrame(vm.nowMs, frame): return false
   vm.openOwn()
   vm.afterChange(wasWaiting)
+  vm.keepAnActiveTab()
   true
 
 proc applyFrame*(vm: InitiativeTabStripVM; frame: LifecycleFrame) =

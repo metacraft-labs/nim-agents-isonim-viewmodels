@@ -1514,6 +1514,75 @@ suite "the viewmodels follow a source through the seam":
       bar.dispose()
       disposeRoot()
 
+  test "the bar's active tab is the same whether it followed the frames or was loaded then":
+    # No initiatives, and every session is first listed after the first
+    # moment: the bar loaded at the first moment has no tab, and the frames
+    # bring tabs in and take them away. At each step it shows what a bar
+    # loaded at that moment shows: the first tab is active when no tab is
+    # (none was yet, or the active one went). A session started elsewhere
+    # has no tab, so it is never active.
+    proc invented(id, origin: string; startS: int; statuses: openArray[(int, string)];
+                  removedS = 0): ScenarioSession =
+      result = ScenarioSession(
+        entry: FleetSession(id: id, prompt: "Invented task " & id[^3 .. ^1],
+                            agentSoftware: "Claude", agentVersion: "2.1.0", agentCount: 1,
+                            host: "host-a", originFrontEnd: origin, labelSource: "invented"),
+        startMs: PlaybackT0 + int64(startS) * 1000,
+        removedAtMs: (if removedS > 0: PlaybackT0 + int64(removedS) * 1000 else: 0'i64))
+      for (s, status) in statuses:
+        result.history.add scenarioEvent(result.startMs, PlaybackT0 + int64(s) * 1000,
+                                         %*{"type": "status", "status": status})
+    const
+      Elsewhere = "5ca1ab1e-0b0b-4b00-8000-00000000b001"
+      First = "5ca1ab1e-0b0b-4b00-8000-00000000b002"
+      Second = "5ca1ab1e-0b0b-4b00-8000-00000000b003"
+    let scenario = buildScenario("late-tabs", "tabs that come and go after the first moment",
+      PlaybackT0,
+      @[invented(Elsewhere, "tui", 3, [(4, "running")]),
+        invented(First, OwnFrontEnd, 6, [(7, "queued"), (8, "running")], removedS = 20),
+        invented(Second, OwnFrontEnd, 12, [(13, "running")], removedS = 25)], @[])
+    for problem in scenario.problemsOf: checkpoint problem
+    check scenario.problemsOf.len == 0
+    check scenario.first.sessions.len == 0
+    proc shownTabs(bar: InitiativeTabStripVM): (seq[string], string, string) =
+      ## The tabs (`*` marks the active one), the active key, the session in
+      ## view.
+      var ids: seq[string]
+      for tab in bar.tabs: ids.add (if tab.active: "*" else: "") & tab.id
+      (ids, bar.activeTab.val, bar.activeSessionId)
+    # Written by hand, at each second an entry comes.
+    let none = (newSeq[string](), "", "")
+    let firstAlone = (@["*" & First], "session:" & First, First)
+    let firstOfTwo = (@["*" & First, Second], "session:" & First, First)
+    let secondAlone = (@["*" & Second], "session:" & Second, Second)
+    let expected = @[(0, none), (3, none), (4, none), (6, firstAlone), (7, firstAlone),
+                     (8, firstAlone), (12, firstOfTwo), (13, firstOfTwo), (20, secondAlone),
+                     (25, none)]
+    var times: seq[int64]
+    for entry in scenario.entries:
+      if times.len == 0 or times[^1] != entry.atMs: times.add entry.atMs
+    check times.len + 1 == expected.len
+    createRoot proc(disposeRoot: proc()) =
+      let source = newPlaybackDataSource(scenario, newTestClock(0))
+      let bar = newInitiativeTabStripVM(source)
+      bar.load()
+      check bar.state.val == asReady
+      for (s, shown) in expected:
+        let at = PlaybackT0 + int64(s) * 1000
+        source.stepTo(at)
+        checkpoint "at +" & $s & " s"
+        check source.currentMs == at
+        check bar.shownTabs == shown
+        # A bar loaded now, over the same source.
+        let late = newInitiativeTabStripVM(source)
+        late.load()
+        check late.state.val == asReady
+        check late.shownTabs == shown
+        late.dispose()
+      check bar.feeds.lateEvents == 0
+      bar.dispose()
+      disposeRoot()
+
 # ---------------------------------------------------------------------------
 # The Tests panel over `test-run`
 # ---------------------------------------------------------------------------
@@ -1533,7 +1602,10 @@ suite "test-run: the Tests panel at each named moment":
     check s.testPlatforms.len == 3
     var kinds: set[ScenarioEntryKind]
     for entry in s.entries: kinds.incl entry.kind
-    check kinds == {sekLifecycle, sekEvent, sekTestRun}
+    # The session is first listed after the first moment: its lifecycle
+    # frame and listing entry come with the run's events.
+    check kinds == {sekLifecycle, sekListing, sekEvent, sekTestRun}
+    check s.first.sessions.len == 0
 
   test "a test-run entry naming an unknown run or platform, or out of order, is reported":
     var bad = testRunScenario()

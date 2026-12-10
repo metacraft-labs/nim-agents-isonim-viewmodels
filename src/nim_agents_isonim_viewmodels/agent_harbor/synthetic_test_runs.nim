@@ -573,8 +573,8 @@ proc testRunScenario*(): PlaybackScenario =
   ## (`tests`). At the first moment the earlier run (`run-1`) is finished and
   ## the operator's Run (`run-2`, six tests, `record=failing`) is queued on
   ## Linux x86-64 (`reprobuild`), macOS arm64 (`ah-executors`) and Windows
-  ## x86-64 (`reprobuild`). The session, queued at the first moment, starts
-  ## running at +2 s.
+  ## x86-64 (`reprobuild`). The session is first listed after the first
+  ## moment: it appears at +6 s, is queued at +7 s and runs from +8 s.
   ##
   ## - +5 s, `started`: Linux and macOS start;
   ## - +10 s, `first-results`: four tests finish on Linux, one fails; macOS
@@ -590,16 +590,8 @@ proc testRunScenario*(): PlaybackScenario =
                         agentSoftware: "Claude", agentVersion: "2.1.0", agentCount: 1,
                         host: "host-a", originFrontEnd: "codetracer",
                         labelSource: "invented"),
-    startMs: at(-10))
-  # The session is listed before the first moment (queued at -9 s) on
-  # purpose: in a scenario with no initiatives, a session first listed after
-  # the first moment makes the initiative tab bar's session tab active when
-  # the bar is loaded after the session appeared, and not when the bar
-  # followed the playback there, so the "loaded late" agreement check of
-  # `test_playback` fails. That is a defect of the tab bar, recorded as an
-  # issue ("initiative tab bar active tab depends on load order"); this
-  # fixture keeps clear of it until it is fixed.
-  for (s, status) in [(-9, "queued"), (2, "running")]:
+    startMs: at(6))
+  for (s, status) in [(7, "queued"), (8, "running")]:
     session.history.add scenarioEvent(session.startMs, at(s),
                                       %*{"type": "status", "status": status})
   let id = "run-2"
