@@ -53,8 +53,9 @@
 ##
 ## And the operator's actions (CTF-M13): `sendAction` sends a window's
 ## `HostActionRequest` (built by its `HostFedDataSource` with no key) with
-## the follower's server and credentials, and posts `hmActionAnswer` with
-## its id.
+## the follower's server and credentials and the action's request id as
+## its `Idempotency-Key`, and posts `hmActionAnswer` with its id
+## (`unconfirmed` when no answer came within `actionTimeoutMs`).
 ##
 ## Every message goes to the `HostPost` callback, on Node's event loop; the
 ## host forwards each to its windows (over IPC, as `encodeHostMessage`
@@ -120,6 +121,9 @@ type
     client: HarborClient
     post: HostPost
     readTimeoutMs, minBackoffMs, maxBackoffMs: int
+    actionTimeoutMs: int
+      ## How long an action waits for its answer before it is posted
+      ## `unconfirmed` (`sendAction`).
     lifecycle: Feed
     inbox: Feed           ## nil until `followInbox`
     posts: seq[PostJob]   ## presses waiting for the one in flight
@@ -138,18 +142,23 @@ type
 # ---------------------------------------------------------------------------
 
 proc nodeFetchText(httpMethod, url: cstring; names, values: seq[cstring];
-    body: cstring; done: proc(status: int; body, error: cstring)) {.importjs: """
-  ((httpMethod, url, names, values, body, done) => {
+    body: cstring; done: proc(status: int; body, error: cstring);
+    timeoutMs = 0) {.importjs: """
+  ((httpMethod, url, names, values, body, done, timeoutMs) => {
     const headers = {};
     names.forEach((n, i) => { headers[n] = values[i]; });
     const init = {method: httpMethod, headers};
     if (httpMethod !== 'GET' && body.length > 0) init.body = body;
+    if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
     fetch(url, init)
       .then(r => r.text().then(text => done(r.status, text, '')))
-      .catch(e => done(0, '', String((e && e.message) || e)));
-  })(#, #, #, #, #, #)""".}
+      .catch(e => done(0, '', (e && e.name === 'TimeoutError')
+        ? 'no answer within ' + Math.ceil(timeoutMs / 1000) + ' s'
+        : String((e && e.message) || e)));
+  })(#, #, #, #, #, #, #)""".}
   ## Send the request and call `done` once: the status and body, or status 0
-  ## and why the request failed.
+  ## and why the request failed (no answer within `timeoutMs`, when it is
+  ## more than 0).
 
 proc nodeFollowStream(url: cstring; names, values: seq[cstring]; stallMs: int;
     onRefused: proc(status: int; body: cstring);
@@ -330,17 +339,21 @@ proc newNodeHarborFollower*(baseUrl: string; post: HostPost;
                             readTimeoutMs = 30_000; minBackoffMs = 250;
                             maxBackoffMs = 30_000;
                             followEnded = false;
-                            finalSettleMs = DefaultFinalSettleMs): NodeHarborFollower =
+                            finalSettleMs = DefaultFinalSettleMs;
+                            actionTimeoutMs = 30_000): NodeHarborFollower =
   ## A follower of the server at `baseUrl`, posting to `post`; it opens the
   ## lifecycle feed now. `after` resumes the feed from a cursor a previous
   ## follower read ("" for none). `readTimeoutMs` is how long the feed may
   ## stay silent before the follower reconnects. `followEnded` follows a
   ## session in a final state live too, as any other (a test exercising the
   ## session stream's reconnects on a session that has ended).
+  ## `actionTimeoutMs` is how long an action waits for its answer before
+  ## it is answered unconfirmed.
   result = NodeHarborFollower(followEnded: followEnded,
     finalSettleMs: max(0, finalSettleMs),
     client: newHarborClient(baseUrl, noTransport(), auth), post: post,
     readTimeoutMs: max(1, readTimeoutMs),
+    actionTimeoutMs: max(1, actionTimeoutMs),
     minBackoffMs: max(1, minBackoffMs),
     maxBackoffMs: max(max(1, minBackoffMs), maxBackoffMs))
   result.lifecycle = Feed(kind: hsLifecycle, cursor: after,
@@ -470,12 +483,15 @@ proc postCursor*(follower: NodeHarborFollower; postId: int; cursorName: string;
 
 proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
   ## Sends a window's action request to the server with the follower's
-  ## credentials and posts the answer as an `hmActionAnswer` carrying
-  ## `request.id`. Each action goes at once, never behind another, so a stop
-  ## does not wait for the instruction it may be stopping. A refusal, an
-  ## error status or an `accepted: false` answer alike, is posted as one
-  ## (`actionOutcomeOf`), `missing` for a 404. A request whose method or path
-  ## the host must not send (`checkActionRequest`) is refused unsent.
+  ## credentials, and its request id as the `Idempotency-Key` header, and
+  ## posts the answer as an `hmActionAnswer` carrying `request.id`. Each
+  ## action goes at once, never behind another, so a stop does not wait for
+  ## the instruction it may be stopping. A refusal, an error status or an
+  ## `accepted: false` answer alike, is posted as one (`actionOutcomeOf`),
+  ## `missing` for a 404. No answer -- the connection failed, none came
+  ## within `actionTimeoutMs`, or one nobody can read -- is posted
+  ## `unconfirmed`: the server may have applied it. A request the host must
+  ## not send (`checkActionRequest`) is refused unsent.
   if follower.closed: return
   try:
     checkActionRequest(request)
@@ -487,27 +503,32 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
     follower.client.auth.authHeaders()
   if request.body.len > 0:
     headers.add header("Content-Type", "application/json; charset=utf-8")
+  if request.idempotencyKey.len > 0:
+    headers.add header("Idempotency-Key", request.idempotencyKey)
   let carried = newRequest(hmGet, follower.client.baseUrl & request.path,
     request.body, headers)
   let (names, values) = carried.headerArrays
   let target = follower
+  let answered = proc(status: int; body, error: cstring) =
+    var message = HostMessage(kind: hmActionAnswer, loadId: request.id)
+    if status == 0:
+      message.text = "the " & request.what & " was not answered: " & $error
+      message.unconfirmed = true
+    else:
+      try:
+        message.text = actionReceiptWords(actionOutcomeOf(
+          HttpResponse(status: status, body: $body), request.what))
+        message.ok = true
+      except HarborActionRefused as refused:
+        message.text = refused.msg
+        message.missing = refused.status == 404
+      except HarborError as failure:
+        # A 2xx answer nobody can read: applied, perhaps; not confirmed.
+        message.text = failure.msg
+        message.unconfirmed = true
+    target.send message
   nodeFetchText(cstring request.httpMethod, cstring carried.url, names, values,
-    cstring request.body,
-    proc(status: int; body, error: cstring) =
-      var message = HostMessage(kind: hmActionAnswer, loadId: request.id)
-      if status == 0:
-        message.text = "the " & request.what & " was not answered: " & $error
-      else:
-        try:
-          message.text = actionReceiptWords(actionOutcomeOf(
-            HttpResponse(status: status, body: $body), request.what))
-          message.ok = true
-        except HarborActionRefused as refused:
-          message.text = refused.msg
-          message.missing = refused.status == 404
-        except HarborError as failure:
-          message.text = failure.msg
-      target.send message)
+    cstring request.body, answered, follower.actionTimeoutMs)
 
 # ---------------------------------------------------------------------------
 # One session's activity

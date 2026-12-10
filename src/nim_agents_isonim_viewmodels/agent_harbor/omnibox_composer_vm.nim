@@ -16,6 +16,15 @@
 ## instruction to the session or to a manager, a launch, a new initiative, a
 ## stop), the one way anything is asked of a server.
 ##
+## **Writes** go through an `ActionTracker` (`tracker`; the host's, to share
+## the actions' states with its other surfaces, or one of the composer's
+## own), which sends each under a request id made once per action. A
+## delivery whose answer was lost after it was sent is not confirmed
+## (`notConfirmed`, `Not confirmed` in the header): Agent Harbor may have
+## applied it, so `Enter` sends it again under the same request id, and so
+## does sending the same instruction again from the same form; a refused
+## one is `Failed to send`, and its retry is the same write too.
+##
 ## **One step.** While the operator types, every change of the text asks
 ## the router again (`setText`), and its decision is shown live: the
 ## destination it chose and the context it cites, as chips the operator can
@@ -48,6 +57,7 @@ import std/strutils
 import isonim/core/[signals, computation, owner]
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
+import ./action_tracker
 import ./instruction_router
 import ./source_loads
 
@@ -72,7 +82,11 @@ type
   OmniboxComposerVM* = ref object of ViewModel
     router: InstructionRouter
     source: AgentHarborDataSource
+    tracker: ActionTracker
     draft: ComposerDraft
+    lost: set[TargetKind]
+      ## The destinations whose delivery failed because its answer was lost
+      ## (not confirmed), not because it was refused.
     routing: Signal[SourceAnswer[RouteRequest]]
       ## The request the router was last asked, a new one per request (nil
       ## before the first). An answer to it that arrives once the draft has
@@ -111,13 +125,16 @@ proc newOmniboxComposerVM*(router: InstructionRouter;
                            source: AgentHarborDataSource;
                            targets: openArray[RouteTarget];
                            context: openArray[ContextItem] = [];
-                           planDate = "2026-01-01"): OmniboxComposerVM =
+                           planDate = "2026-01-01";
+                           tracker: ActionTracker = nil): OmniboxComposerVM =
   ## A composer over `router` (routing, UI actions) and `source` (every
   ## delivery to Agent Harbor), for a window that offers `targets` and
-  ## `context`. Closed until `open`.
+  ## `context`. Its writes go through `tracker` (one of its own when nil).
+  ## Closed until `open`.
   let draft = initDraft(targets, context)
   withViewModel proc(dispose: proc()): OmniboxComposerVM =
     let vm = OmniboxComposerVM(router: router, source: source, draft: draft,
+      tracker: (if tracker.isNil: newActionTracker() else: tracker),
       revision: createSignal(0), isOpen: createSignal(false),
       optionsOpen: createSignal(false), scheduleOpen: createSignal(false),
       addContextOpen: createSignal(false), gaze: createSignal(gsOff),
@@ -141,6 +158,10 @@ proc newOmniboxComposerVM*(router: InstructionRouter;
 
 proc routerLabel*(vm: OmniboxComposerVM): string =
   if vm.router.isNil: "" else: vm.router.label
+
+proc tracker*(vm: OmniboxComposerVM): ActionTracker =
+  ## The tracker the composer's writes go through.
+  vm.tracker
 
 proc bump(vm: OmniboxComposerVM) =
   vm.revision.val = vm.revision.val + 1
@@ -178,9 +199,30 @@ proc instructionBlock*(vm: OmniboxComposerVM): string =
   discard vm.revision.val
   if firstLineAndMore(vm.draft.text).more > 0: vm.draft.text else: ""
 
-proc headerLine*(vm: OmniboxComposerVM): string =
+proc notConfirmed*(vm: OmniboxComposerVM; kind: TargetKind): bool =
+  ## Tracked: the delivery to `kind` failed because its answer was lost
+  ## after it was sent (the connection failed, or no answer came in time),
+  ## not because it was refused: Agent Harbor may have applied it. Its
+  ## reason is the delivery's `error`.
   discard vm.revision.val
-  vm.draft.headerLine
+  for d in vm.draft.deliveries:
+    if d.target == kind: return d.state == dsFailed and kind in vm.lost
+  false
+
+proc allFailedLost(vm: OmniboxComposerVM): bool =
+  ## Some delivery failed, and every failed one is not confirmed.
+  result = false
+  for d in vm.draft.deliveries:
+    if d.state == dsFailed:
+      if d.target notin vm.lost: return false
+      result = true
+
+proc headerLine*(vm: OmniboxComposerVM): string =
+  ## The draft's header; `Not confirmed` when the deliveries that failed
+  ## were each sent and their answers lost.
+  discard vm.revision.val
+  if vm.draft.phase == cpSendFailed and vm.allFailedLost: "Not confirmed"
+  else: vm.draft.headerLine
 
 proc citesLine*(vm: OmniboxComposerVM): string =
   discard vm.revision.val
@@ -259,11 +301,21 @@ proc recent*(vm: OmniboxComposerVM): seq[RecentRow] =
                          line: vm.draft.deliveryLine(rec), failed: failed)
 
 proc sentLine*(vm: OmniboxComposerVM): string =
-  ## After sending: `Sent to this session · also sent to …`; "" before.
+  ## After sending: `Sent to this session · also sent to …`; "" before. A
+  ## delivery whose answer was lost reads `Not confirmed by …`.
   discard vm.revision.val
   if vm.draft.deliveries.len == 0: return ""
-  vm.draft.deliveryLine(ComposerRecord(text: vm.draft.sentText,
-                                       deliveries: vm.draft.deliveries))
+  const Dot = " \xC2\xB7 "
+  let line = vm.draft.deliveryLine(ComposerRecord(text: vm.draft.sentText,
+                                                  deliveries: vm.draft.deliveries))
+  if vm.lost.card == 0: return line
+  # The draft's words, one part per delivery; a lost one's replaced.
+  var parts = line.split(Dot)
+  for i, d in vm.draft.deliveries:
+    if i < parts.len and d.state == dsFailed and d.target in vm.lost:
+      parts[i] = (if i == 0: "Not confirmed by " else: "not confirmed by ") &
+                 destinationPhrase(d.target)
+  parts.join(Dot)
 
 proc sheetWidthFor*(vm: OmniboxComposerVM; window: int): int =
   ## The sheet's width in a window `window` wide, in the renderer's unit:
@@ -377,32 +429,45 @@ proc routeRequest(vm: OmniboxComposerVM): RouteRequest =
   RouteRequest(text: vm.draft.text, context: vm.draft.context,
                targets: vm.draft.targets)
 
-proc actionFor*(vm: OmniboxComposerVM; kind: TargetKind): OperatorAction =
-  ## What a delivery to `kind` asks of Agent Harbor: the instruction (after
-  ## the header of what it cites) to the session or the manager, or, for the
-  ## manager, a launch or a new initiative with its options. Not for a UI
-  ## action, which the front-end performs.
+proc actionOf(vm: OmniboxComposerVM; kind: TargetKind; text: string;
+              intent: RouteIntent): OperatorAction =
   let d = vm.draft
   let target = d.targetOf(kind)
-  let text = deliveredText(d.sentText, d.cited)
+  let delivered = deliveredText(text, d.cited)
   case kind
-  of tkSession: sendInstruction(target.id, text)
+  of tkSession: sendInstruction(target.id, delivered)
   of tkManager:
-    case d.sentIntent
-    of riInstruct: instructManager(target.id, text)
-    of riLaunchTask: launchTask(text, launchParams(d.launch), managerSessionId = target.id)
+    case intent
+    of riInstruct: instructManager(target.id, delivered)
+    of riLaunchTask: launchTask(delivered, launchParams(d.launch), managerSessionId = target.id)
     of riNewInitiative:
       startInitiative(deliveredText(if d.initiative.goal.len > 0: d.initiative.goal
-                                    else: d.sentText, d.cited),
+                                    else: text, d.cited),
                       initiativeParams(d.initiative, vm.planDate),
                       managerSessionId = target.id)
   of tkUiAction:
     raise newException(ValueError, "a UI action is the front-end's, not an Agent Harbor action")
 
-proc deliverTo(vm: OmniboxComposerVM; kind: TargetKind) =
+proc actionFor*(vm: OmniboxComposerVM; kind: TargetKind): OperatorAction =
+  ## What a delivery to `kind` asks of Agent Harbor: the instruction (after
+  ## the header of what it cites) to the session or the manager, or, for the
+  ## manager, a launch or a new initiative with its options. Not for a UI
+  ## action, which the front-end performs.
+  vm.actionOf(kind, vm.draft.sentText, vm.draft.sentIntent)
+
+proc formAction*(vm: OmniboxComposerVM; kind = tkManager): OperatorAction =
+  ## Tracked: what `Enter` would ask of Agent Harbor through `kind` now, the
+  ## form as it is (its text, intent, citations and options): the action a
+  ## surface compares with one not confirmed (`ActionTracker.isUnconfirmed`)
+  ## to offer Retry while the form still holds it. Not for a UI action.
+  discard vm.revision.val
+  vm.actionOf(kind, vm.draft.text, vm.draft.intentOf)
+
+proc deliverTo(vm: OmniboxComposerVM; kind: TargetKind; again = false) =
   ## Delivers the sent text to `kind`, whose delivery the draft has just
   ## started: a UI action through the router, everything else through the
-  ## data source as an `OperatorAction`.
+  ## tracker and the data source as an `OperatorAction` under its request id
+  ## (`again`, a retry: the id it was sent under).
   let target = vm
   vm.optionsOpen.val = false
   vm.scheduleOpen.val = false
@@ -412,14 +477,25 @@ proc deliverTo(vm: OmniboxComposerVM; kind: TargetKind) =
                   else: target.draft.applyDeliveryFailure(kind, answer.error)
     if changed: target.bump()
   if kind == tkUiAction:
+    vm.lost.excl kind
     let d = vm.draft
     let action = if d.decided and d.decision.target == tkUiAction: d.decision.action else: ""
     vm.router.performUiAction(UiActionRequest(text: d.sentText, action: action,
                                               cited: d.cited), settle)
   else:
-    vm.source.submitAction(vm.actionFor(kind), proc(answer: DataResult[ActionReceipt]) =
-      if answer.ok: settle(success(Receipt(notice: answer.value.message)))
-      else: settle(failure[Receipt](answer.error)))
+    let action = vm.actionFor(kind)
+    let answered = proc(entry: TrackedAction) =
+      if target.isDisposed: return
+      if entry.status == astNotConfirmed: target.lost.incl kind
+      else: target.lost.excl kind
+      if entry.status == astConfirmed: settle(success(Receipt(notice: entry.message)))
+      else: settle(failure[Receipt](entry.reason))
+    let sent = (again and vm.tracker.retry(vm.source, action, answered)) or
+               vm.tracker.submit(vm.source, action, answered)
+    if not sent:
+      vm.lost.excl kind
+      settle(failure[Receipt](if vm.source.isNil: "nothing to send it through"
+                              else: "an earlier action to it is still being sent"))
 
 proc applyRoute(vm: OmniboxComposerVM; answer: DataResult[RoutingDecision]) =
   ## The router's answer to the request out (`routes` calls it for the
@@ -453,11 +529,12 @@ proc submit*(vm: OmniboxComposerVM) =
     vm.bump()
     if not vm.draft.awaitingRoute: vm.deliverTo(vm.draft.chosen)
   of cpSendFailed:
-    # The delivery `retry` reset, and no other: it answers its target.
+    # The delivery `retry` reset, and no other: it answers its target. It
+    # is the same write again, under the request id it was sent under.
     let retried = vm.draft.retry()
     if retried.ok:
       vm.bump()
-      vm.deliverTo(retried.target)
+      vm.deliverTo(retried.target, again = true)
   of cpSending, cpSent: discard
 
 proc reroute*(vm: OmniboxComposerVM) =
@@ -500,27 +577,38 @@ proc recall*(vm: OmniboxComposerVM; index: int) =
     vm.startRouting()
 
 proc stop*(vm: OmniboxComposerVM) =
-  ## Stops the turn the window's session runs (`Stop agent`).
+  ## Stops the turn the window's session runs (`Stop agent`), through the
+  ## tracker. A stop whose answer was lost is `Not confirmed: <reason>`
+  ## (`ssFailed`); pressed again, it is the same write, under its request id.
   let session = vm.draft.targetOf(tkSession)
   if not (session.available and session.running): return
   if vm.stopState.val == ssStopping: return
   vm.stopState.val = ssStopping
   vm.stopMessage.val = ""
   let target = vm
-  vm.source.submitAction(stopSession(session.id), proc(answer: DataResult[ActionReceipt]) =
+  let sent = vm.tracker.submit(vm.source, stopSession(session.id), proc(entry: TrackedAction) =
     if target.isDisposed: return
-    if answer.ok:
+    case entry.status
+    of astConfirmed:
       target.stopState.val = ssStopped
-      target.stopMessage.val = if answer.value.message.len > 0: answer.value.message
+      target.stopMessage.val = if entry.message.len > 0: entry.message
                                else: "Stopped"
       var targets = target.draft.targets
       for t in targets.mitems:
         if t.kind == tkSession: t.running = false
       target.draft.targets = targets
       target.bump()
+    of astNotConfirmed:
+      target.stopState.val = ssFailed
+      target.stopMessage.val = notConfirmedText(entry.reason)
     else:
       target.stopState.val = ssFailed
-      target.stopMessage.val = "Could not stop: " & answer.error)
+      target.stopMessage.val = "Could not stop: " & entry.reason)
+  if not sent:
+    vm.stopState.val = ssFailed
+    vm.stopMessage.val = "Could not stop: " &
+      (if vm.source.isNil: "nothing to send it through"
+       else: "an earlier stop is still being sent")
 
 proc isEmptyField*(vm: OmniboxComposerVM): bool =
   ## Nothing typed: the sheet shows the hint and `Recent`.

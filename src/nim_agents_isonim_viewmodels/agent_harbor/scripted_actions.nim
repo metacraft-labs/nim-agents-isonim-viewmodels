@@ -10,10 +10,16 @@
 ## sources (pending: never answers; failing: answers the error):
 ##
 ## - `ActionScript`: what to answer to each action kind (`confirmed`,
-##   `failed: <reason>`, or `never`, which leaves the action submitting), and
-##   the record of every action received -- one line per action, as
-##   `OperatorAction`'s `$` writes it, so a password is recorded as
-##   `secret supplied` and never as its text;
+##   `failed: <reason>`, `answer lost` -- applied, and its answer lost on
+##   the way back, so the action is not confirmed -- or `never`, which
+##   leaves the action submitting), and the record of every action received
+##   -- one line per action, as `OperatorAction`'s `$` writes it, so a
+##   password is recorded as `secret supplied` and never as its text -- with
+##   the request id each came under (`keys`). Like a server keeping its
+##   writes by `Idempotency-Key`, the script keeps what it answered for each
+##   write it applied, by its request id, and answers a write sent again
+##   under that id with it, applying nothing twice; a refused write is not
+##   kept, so sent again it is answered by the script's rule then;
 ## - `ScriptedActionSource`: the data source of the Changes and Inbox
 ##   prototypes. It serves given review records, change diffs, an inbox and
 ##   its item pages, keeps the inbox cursors per cursor name as a server
@@ -53,14 +59,20 @@ type
     rrConfirmed = "confirmed"
     rrFailed = "failed"
     rrNever = "never"         ## no answer: the action stays submitting
+    rrLost = "answer lost"
+      ## applied, as `confirmed`, and its answer lost: the action is not
+      ## confirmed (`unconfirmedResult`)
 
   ActionRule* = object
     receipt*: ReceiptRule
-    reason*: string           ## rrFailed: the error the source answers
-    message*: string          ## rrConfirmed: what the receipt says, if anything
+    reason*: string
+      ## rrFailed: the error the source answers; rrLost: why the answer was lost
+    message*: string
+      ## rrConfirmed / rrLost: what the receipt says, if anything
 
   PendingAction* = object
     action*: OperatorAction   ## its secrets forgotten
+    key*: string              ## the request id it came under ("" for none)
     done: ActionCallback
 
   ActionScript* = ref object
@@ -68,7 +80,12 @@ type
     rules*: seq[(OperatorActionKind, ActionRule)]
     default*: ActionRule      ## for a kind `rules` does not name: confirmed
     record*: seq[string]      ## every action received, in order (`$action`)
+    keys*: seq[string]
+      ## The request id each action in `record` came under ("" for an
+      ## action sent without one).
     pending*: seq[PendingAction]  ## the actions answered `never`
+    applied: Table[string, ActionReceipt]
+      ## By request id: each write the script applied, and its receipt.
 
 const ScriptedApprovalDate* = "2027-01-15"
   ## The date a scripted approval is recorded with (invented).
@@ -85,6 +102,12 @@ proc confirmedWith*(message: string): ActionRule =
   ActionRule(receipt: rrConfirmed, message: message)
 proc failedWith*(reason: string): ActionRule = ActionRule(receipt: rrFailed, reason: reason)
 proc neverAnswered*(): ActionRule = ActionRule(receipt: rrNever)
+proc answerLost*(reason: string; message = ""): ActionRule =
+  ## Applied, as `confirmedWith(message)`, and its answer lost for `reason`
+  ## (the connection failed, or no answer came in time): the action is not
+  ## confirmed. Sent again under its request id, it is answered with the
+  ## receipt it would have had, and applied once.
+  ActionRule(receipt: rrLost, reason: reason, message: message)
 
 proc ruleFor*(script: ActionScript; kind: OperatorActionKind): ActionRule =
   for (k, rule) in script.rules:
@@ -98,33 +121,68 @@ proc setRule*(script: ActionScript; kind: OperatorActionKind; rule: ActionRule) 
       return
   script.rules.add (kind, rule)
 
+proc note(script: ActionScript; action: OperatorAction; key: string) =
+  ## Records `action` and the request id it came under.
+  script.record.add $action
+  script.keys.add key
+
+proc replayed(script: ActionScript; key: string; done: ActionCallback): bool =
+  ## Answers `done` with the receipt of the write `key` names when the
+  ## script applied it already (the same write sent again under its request
+  ## id), as a server answers for the write it applied; false otherwise.
+  if key.len > 0 and key in script.applied:
+    done(success(script.applied[key]))
+    true
+  else: false
+
 proc answer(script: ActionScript; rule: ActionRule; action: OperatorAction;
-            done: ActionCallback) =
-  ## Answers `done` as `rule` says; an action answered `never` is kept,
-  ## without its secrets, in `pending`, for `settle`.
+            done: ActionCallback; key = "") =
+  ## Answers `done` as `rule` says, keeping the receipt of an applied write
+  ## by its request id; an action answered `never` is kept, without its
+  ## secrets, in `pending`, for `settle` or `loseAnswer`.
   var kept = action
   kept.clearSecrets()
+  let receipt = ActionReceipt(action: kept, message: rule.message)
   case rule.receipt
-  of rrConfirmed: done(success(ActionReceipt(action: kept, message: rule.message)))
+  of rrConfirmed:
+    if key.len > 0: script.applied[key] = receipt
+    done(success(receipt))
+  of rrLost:
+    if key.len > 0: script.applied[key] = receipt
+    done(unconfirmedResult[ActionReceipt](rule.reason))
   of rrFailed: done(failure[ActionReceipt](rule.reason))
-  of rrNever: script.pending.add PendingAction(action: kept, done: done)
+  of rrNever: script.pending.add PendingAction(action: kept, key: key, done: done)
 
 proc receive*(script: ActionScript; action: OperatorAction;
-              done: ActionCallback): ReceiptRule =
-  ## Records `action` and answers `done` as the script says; returns the rule
-  ## applied.
-  script.record.add $action
+              done: ActionCallback; key = ""): ReceiptRule =
+  ## Records `action` under the request id `key` and answers `done` as the
+  ## script says (a write it applied already under `key`: as it answered
+  ## then); returns the rule applied (`rrConfirmed` for that write).
+  script.note(action, key)
+  if script.replayed(key, done): return rrConfirmed
   let rule = script.ruleFor(action.kind)
-  script.answer(rule, action, done)
+  script.answer(rule, action, done, key)
   rule.receipt
 
 proc settle*(script: ActionScript; index: int; ok: bool; reason = "") =
-  ## Answers the `index`th action left pending: confirmed, or failed with
-  ## `reason`.
+  ## Answers the `index`th action left pending: confirmed (a write the
+  ## script then holds as applied), or failed with `reason`.
   let p = script.pending[index]
   script.pending.delete(index)
-  if ok: p.done(success(ActionReceipt(action: p.action)))
+  if ok:
+    let receipt = ActionReceipt(action: p.action)
+    if p.key.len > 0: script.applied[p.key] = receipt
+    p.done(success(receipt))
   else: p.done(failure[ActionReceipt](reason))
+
+proc loseAnswer*(script: ActionScript; index: int; reason: string) =
+  ## Answers the `index`th action left pending as an answer lost for
+  ## `reason` (no answer came within the write's timeout): not confirmed.
+  ## The script holds it as not applied, so sent again under its request id
+  ## it is answered by the script's rule then.
+  let p = script.pending[index]
+  script.pending.delete(index)
+  p.done(unconfirmedResult[ActionReceipt](reason))
 
 # ---------------------------------------------------------------------------
 # Inbox cursors, kept as a server keeps them
@@ -222,6 +280,10 @@ proc newScriptedActionSource*(label = "scripted actions";
 proc record*(source: ScriptedActionSource): seq[string] =
   ## Every action the source received, in order: the story's record.
   source.script.record
+
+proc keys*(source: ScriptedActionSource): seq[string] =
+  ## The request id each action in `record` came under, in order.
+  source.script.keys
 
 proc cursorOf*(source: ScriptedActionSource; name: string): InboxCursor =
   source.cursors.cursorOf(name)
@@ -430,15 +492,25 @@ proc applyEffects(source: ScriptedActionSource; action: OperatorAction) =
     discard   # recorded; nothing a reader sees changes
 
 method submitAction*(source: ScriptedActionSource; action: OperatorAction;
-                     done: ActionCallback) =
+                     done: ActionCallback; idempotencyKey: string) =
   ## Records the action and answers from the script. A confirmed action's
   ## effects are applied first, as a server makes a change and then answers
   ## for it: a read after the receipt sees the change, and the inbox event
-  ## it causes reaches a subscriber before the receipt does.
-  source.script.record.add $action
+  ## it causes reaches a subscriber before the receipt does. An action whose
+  ## answer the script loses is applied the same way. A write applied
+  ## already under `idempotencyKey` is answered as it was then, and applied
+  ## once.
+  source.script.note(action, idempotencyKey)
+  if source.script.replayed(idempotencyKey, done): return
   let rule = source.script.ruleFor(action.kind)
-  if rule.receipt == rrConfirmed and source.effects: source.applyEffects(action)
-  source.script.answer(rule, action, done)
+  if rule.receipt in {rrConfirmed, rrLost} and source.effects:
+    source.applyEffects(action)
+  source.script.answer(rule, action, done, idempotencyKey)
+
+method submitAction*(source: ScriptedActionSource; action: OperatorAction;
+                     done: ActionCallback) =
+  ## The same, for an action sent without a request id.
+  source.submitAction(action, done, "")
 
 proc describeRecord*(source: ScriptedActionSource): string =
   ## The record, one action per line.
@@ -587,12 +659,13 @@ proc answerFor(list: seq[(string, ActionRule)]; trace: string; fallback: ActionR
   fallback
 
 method submitAction*(source: ScriptedTestRunSource; action: OperatorAction;
-                     done: ActionCallback) =
+                     done: ActionCallback; idempotencyKey: string) =
   ## As `ScriptedActionSource`'s, with a replay and a download answered per
   ## trace, and a start that no offered platform can serve refused, naming
   ## each platform; a start refused on some of its platforms is confirmed
   ## for the rest, its receipt naming the refused ones.
-  source.script.record.add $action
+  source.script.note(action, idempotencyKey)
+  if source.script.replayed(idempotencyKey, done): return
   var rule = source.script.ruleFor(action.kind)
   var trace = ""
   for (key, value) in action.params:
@@ -616,8 +689,9 @@ method submitAction*(source: ScriptedTestRunSource; action: OperatorAction;
           words.add "Not started on " & platformLabel(key.split('+')) & ": " & why
         rule = confirmedWith(words.join("; "))
   else: discard
-  if rule.receipt == rrConfirmed and source.effects: source.applyEffects(action)
-  source.script.answer(rule, action, done)
+  if rule.receipt in {rrConfirmed, rrLost} and source.effects:
+    source.applyEffects(action)
+  source.script.answer(rule, action, done, idempotencyKey)
 
 method loadTestPlatforms*(source: ScriptedTestRunSource; done: TestPlatformsCallback) =
   if source.testRunsError.len > 0:

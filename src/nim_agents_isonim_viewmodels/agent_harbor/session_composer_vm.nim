@@ -11,8 +11,12 @@
 ## - `Sending…` while the instruction is out; `Sent` once the source
 ##   answered with a receipt, and the field is emptied (unless the operator
 ##   typed again meanwhile); `Not sent: <reason>` when the source refused it,
-##   the text kept so the operator can send it again;
-## - `Stopping…`, `Stop requested`, `Could not stop: <reason>` the same way.
+##   the text kept so the operator can send it again; `Not confirmed:
+##   <reason>` when it was sent and its answer was lost, the text kept too:
+##   sent again unchanged, it is the same write under the same request id,
+##   so Agent Harbor does not apply it twice;
+## - `Stopping…`, `Stop requested`, `Could not stop: <reason>` (or `Not
+##   confirmed: <reason>`) the same way.
 ##
 ## A second Send while an instruction is still out sends nothing (one
 ## instruction per session in flight: the tracker's target), and an empty
@@ -106,10 +110,12 @@ proc sendLine*(vm: SessionComposerVM): string =
   of astSubmitting: InstructionSendingText
   of astConfirmed: InstructionSentText
   of astFailed: InstructionNotSentPrefix & e.reason
+  of astNotConfirmed: notConfirmedText(e.reason)
 
 proc sendFailed*(vm: SessionComposerVM): bool =
-  ## Tracked: the last instruction was refused (its line in the error role).
-  vm.tracker.statusOf(vm.sendTarget) == astFailed
+  ## Tracked: the last instruction was refused, or its answer was lost (its
+  ## line in the error role).
+  vm.tracker.statusOf(vm.sendTarget) in {astFailed, astNotConfirmed}
 
 proc stopping*(vm: SessionComposerVM): bool =
   vm.tracker.inFlight(vm.stopTarget)
@@ -126,9 +132,11 @@ proc stopLine*(vm: SessionComposerVM): string =
   of astSubmitting: StoppingText
   of astConfirmed: StopRequestedText
   of astFailed: CouldNotStopPrefix & e.reason
+  of astNotConfirmed: notConfirmedText(e.reason)
 
 proc stopFailed*(vm: SessionComposerVM): bool =
-  vm.tracker.statusOf(vm.stopTarget) == astFailed
+  ## Tracked: the last stop was refused, or its answer was lost.
+  vm.tracker.statusOf(vm.stopTarget) in {astFailed, astNotConfirmed}
 
 proc heldItemOf*(inbox: InboxVM; server, sessionId: string):
     tuple[found: bool, item: InboxItem] =

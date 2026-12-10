@@ -4,8 +4,10 @@
 ## Harbor): one step (the decision shown live while
 ## typing, `Enter` sending at once, or when routed if pressed before),
 ## answers that arrive late or after disposal, the draft kept across
-## closing, redirects with the keys and after sending, the launch and
-## initiative forms, Stop, gaze context, and the sheet's width rule.
+## closing, redirects with the keys and after sending, a delivery and a
+## stop whose answer was lost (not confirmed, sent again under its request
+## id), the launch and initiative forms, Stop, gaze context, and the sheet's
+## width rule.
 ##
 ## No test doubles beyond the seams' own implementations: `ScriptedRouter`
 ## (decisions by instruction, a UI action's outcome, held until released
@@ -560,6 +562,28 @@ suite "after sending":
     check vm.rows[0].delivery == dsSent and vm.rows[1].delivery == dsSent
     vm.dispose()
 
+  test "a delivery whose answer was lost is not confirmed, and Enter sends it under its request id":
+    let router = scripted()
+    let vm = composer(router)
+    actions.script.setRule(oaSendInstruction, answerLost("the connection was reset"))
+    vm.setText("Also retry on a 503")
+    vm.submit()                               # applied; its answer lost
+    check vm.phase == cpSendFailed
+    check vm.notConfirmed(tkSession)
+    check vm.headerLine == "Not confirmed"
+    check vm.rows[0].error == "the connection was reset"
+    check vm.sentLine == "Not confirmed by this session"
+    check vm.text == "Also retry on a 503"
+    check actions.keys.len == 1 and actions.keys[0].len > 0
+    vm.submit()                               # Enter: the same write again
+    check sent().len == 2
+    check sent()[1] == sent()[0]
+    check actions.keys[1] == actions.keys[0]  # answered for the write applied
+    check vm.phase == cpSent
+    check not vm.notConfirmed(tkSession)
+    check vm.sentLine == "Sent to this session"
+    vm.dispose()
+
   test "a UI action's result":
     let vm = composer(scripted())
     vm.setText("Show the client beside the test")
@@ -653,6 +677,23 @@ suite "the window":
     vm.stop()
     check vm.stopState.val == ssFailed
     check vm.stopMessage.val == "Could not stop: the session is not running"
+    vm.dispose()
+
+  test "a stop whose answer was lost is not confirmed, and Stop again is the same write":
+    let router = scripted()
+    let vm = composer(router, running = true)
+    actions.script.setRule(oaStopSession,
+      answerLost("no answer within 30 s", "Stopped after the current tool call"))
+    vm.stop()
+    check vm.stopState.val == ssFailed
+    check vm.stopMessage.val == "Not confirmed: no answer within 30 s"
+    check vm.rows[0].canStop                 # it may still be running
+    vm.stop()
+    check sent() == @["stop-session session=sess-upload-retry",
+                      "stop-session session=sess-upload-retry"]
+    check actions.keys[1] == actions.keys[0]
+    check vm.stopState.val == ssStopped
+    check vm.stopMessage.val == "Stopped after the current tool call"
     vm.dispose()
 
   test "gaze: tracking offers what was looked at, paused a note, off nothing":

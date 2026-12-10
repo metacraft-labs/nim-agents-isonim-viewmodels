@@ -427,6 +427,12 @@ method submitAction*(source: PlaybackDataSource; action: OperatorAction;
   ## Confirms and records the action; what it changes is the scenario's.
   discard source.script.receive(action, done)
 
+method submitAction*(source: PlaybackDataSource; action: OperatorAction;
+                     done: ActionCallback; idempotencyKey: string) =
+  ## The same, under its request id: a write the script applied already
+  ## under it is answered as it was then.
+  discard source.script.receive(action, done, idempotencyKey)
+
 method loadTestPlatforms*(source: PlaybackDataSource; done: TestPlatformsCallback) =
   done(success(source.scenario.testPlatforms))
 

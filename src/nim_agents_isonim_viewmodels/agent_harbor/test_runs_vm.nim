@@ -620,6 +620,7 @@ proc send(vm: TestRunsVM; action: OperatorAction): bool =
     if entry.action.kind != oaStartTestRun: return
     case entry.status
     of astFailed: target.refusal.val = NotStartedPrefix & entry.reason
+    of astNotConfirmed: target.refusal.val = notConfirmedText(entry.reason)
     of astConfirmed: target.refusal.val = entry.message
     else: discard)
 

@@ -5,7 +5,9 @@
 ## at a time, in the order asked; the inbox stream's frames are posted as
 ## sent; a server without the stream is said once. Two windows on the one
 ## follower stay on one walk: a step taken in window A is followed by window
-## B's `InboxVM`.
+## B's `InboxVM`. A write carries its request id as `Idempotency-Key`, and
+## one whose answer never comes is unconfirmed once the follower's timeout
+## passes, never refused.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -13,7 +15,9 @@
 ##   Harbor build serves the inbox stream or the cursor routes yet (`ah`
 ##   0.6.17 answers both 404), so nothing real can answer a press; the module
 ##   header says what it serves. These cases move to a real server when one
-##   serves the routes.
+##   serves the routes. The write's case uses the fake's stop, which keeps
+##   the `Idempotency-Key` each write came with and can hold its answer
+##   back.
 ## - The windows' host here is this test: it hands each message the follower
 ##   posts to the windows as the desktop app's hub does (stream messages to
 ##   every window, a read's or a press's answer to the window that asked,
@@ -180,6 +184,49 @@ suite "NodeHarborFollower: the inbox (fake server)":
       check got.filterIt(it.kind == hmStreamGone).len == 1
       check got.filterIt(it.kind == hmConnecting and it.stream == hsInbox).len == 1
       check "404" in got.filterIt(it.kind == hmStreamGone)[0].text
+
+suite "NodeHarborFollower: an action's request id (fake server)":
+  test "a write carries its request id as Idempotency-Key; no answer in time is unconfirmed":
+    needsNode:
+      let fake = startFake()
+      defer: fake.stop()
+      let probe = startProbePiped(fake.baseUrl, "", readTimeoutMs = 2_000,
+                                  actionTimeoutMs = 500)
+      defer: probe.stop()
+      const key = "6f1c2d3e-0000-4000-8000-00000000000a"
+      let stop = HostActionRequest(id: 1, httpMethod: "POST",
+        path: "/api/v1/sessions/s-item-a/stop", what: "stop-session",
+        idempotencyKey: key)
+      probe.command("action " & encodeActionRequest(stop))
+      check probe.waitFor(proc(m: seq[HostMessage]): bool =
+        m.inboxOf(hmActionAnswer).len >= 1, seconds = 15)
+      var answers = probe.messages.inboxOf(hmActionAnswer)
+      check answers[0].loadId == 1
+      check answers[0].ok and not answers[0].unconfirmed
+      check actionKeysSeen() == @[key]
+      # The server takes the stop and never answers: past the follower's
+      # timeout it is unconfirmed, not refused. Sent again, the same key.
+      holdActions.store(true)
+      var again = stop
+      again.id = 2
+      probe.command("action " & encodeActionRequest(again))
+      check probe.waitFor(proc(m: seq[HostMessage]): bool =
+        m.inboxOf(hmActionAnswer).len >= 2, seconds = 15)
+      answers = probe.messages.inboxOf(hmActionAnswer)
+      check answers[1].loadId == 2
+      check not answers[1].ok and not answers[1].missing
+      check answers[1].unconfirmed
+      check answers[1].text == "the stop-session was not answered: no answer within 1 s"
+      check actionKeysSeen() == @[key, key]
+      # A write with no request id carries no header.
+      holdActions.store(false)
+      var bare = stop
+      bare.id = 3
+      bare.idempotencyKey = ""
+      probe.command("action " & encodeActionRequest(bare))
+      check probe.waitFor(proc(m: seq[HostMessage]): bool =
+        m.inboxOf(hmActionAnswer).len >= 3, seconds = 15)
+      check actionKeysSeen() == @[key, key, ""]
 
 suite "two windows on one follower stay on one walk":
   test "a step taken in window A is followed by window B's InboxVM":

@@ -167,7 +167,16 @@ the inbox stream's notices `subscribeInboxNotices`, and
 `submitAction`, the one way an operator's action leaves a viewmodel. Its
 base answers that the source does not provide actions, so a source with no
 way to send one shows the press failed, never sent; the prototypes answer it
-with `ScriptedActionSource`.
+with `ScriptedActionSource`. Every action is sent under a request id that
+`ActionTracker` makes once per action (`submitAction`'s `idempotencyKey`),
+which a source that reaches a server sends as the write's `Idempotency-Key`.
+The answer is a receipt, a refusal, or `unconfirmed`: the action was sent
+and its answer was lost, so Agent Harbor may have applied it. A view shows
+that as `Not confirmed: <reason>` (`astNotConfirmed`), and its Retry sends
+the same action again under the same request id, so it is applied once.
+The scripted sources keep the writes they applied by request id and answer
+a repeated one as before (`answerLost` loses an applied write's answer,
+`loseAnswer` a pending one's).
 
 The test-run family adds `loadTestPlatforms`, `loadTestCatalog` (one
 platform's catalog of a session's change), `loadSessionTestRuns`,

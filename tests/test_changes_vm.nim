@@ -2,7 +2,8 @@
 ## and the tab it opens on (the milestone's "tab order"), the reader's state
 ## across restarts, the Spec Changes tiers and approval states, the Tests,
 ## Implementation Details and Code tabs, a task with no plan, the load
-## states, and the writes that go through the scripted action seam.
+## states, and the writes that go through the scripted action seam (one
+## whose answer was lost, retried under its request id).
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -400,6 +401,32 @@ suite "Spec Changes":
       check card.actionReason == "the data source 'read only' does not provide operator actions"
       check card.stateText == "pending"
       check inner.record.len == 0
+      vm.dispose()
+      disposeRoot()
+
+  test "an approval whose answer was lost is not confirmed; Retry sends it under its request id, applied once":
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedActionSource(changesFixture("populated"))
+      source.script.setRule(oaApproveSpecChange, answerLost("no answer within 30 s"))
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      let key = vm.keyOf("specs/Relay-Metrics.md")
+      check not vm.retryAction(key)                          # nothing sent yet
+      check vm.approve(key)
+      var card: SpecCardView
+      for c in vm.specCards:
+        if c.key == key: card = c
+      check card.action == astNotConfirmed
+      check card.actionReason == "no answer within 30 s"
+      check source.keys.len == 1 and source.keys[0].len > 0
+      check vm.retryAction(key)
+      check source.record.len == 2
+      check source.record[1] == source.record[0]
+      check source.keys[1] == source.keys[0]                 # the same write
+      check "specs | specs/Relay-Metrics.md | approved " & ScriptedApprovalDate &
+        " by operator (feedback fb-relay-7) [success]" in vm.cardLine
+      check not vm.retryAction(key)                          # confirmed: nothing to retry
+      check source.record.len == 2
       vm.dispose()
       disposeRoot()
 

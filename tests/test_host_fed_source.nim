@@ -1000,6 +1000,38 @@ suite "a window's actions, sent by its host":
     check answered.answers.len == 1
     check "does not provide" in answered.answers[0].error
 
+  test "an action's request id goes to the host; an answer that never came back is not confirmed":
+    let asked = ActionsAsked()
+    let source = newHostFedDataSource(Asked().asker, actions = asked.actionAsker)
+    let tracker = newActionTracker()
+    let action = answerQuestion("s1", "q1", text = "use the cache", itemId = "i1")
+    check tracker.submit(source, action)
+    let key = tracker.entryOf(action.targetOf).idempotencyKey
+    check key.len == 36
+    check asked.requests[0].idempotencyKey == key   # the host's Idempotency-Key
+    var lost = actionAnswer(asked.requests[0].id, false,
+      "the answer-question was not answered: socket hang up")
+    lost.unconfirmed = true
+    check source.deliver(lost.viaIpc)
+    check tracker.statusOf(action.targetOf) == astNotConfirmed
+    check tracker.entryOf(action.targetOf).reason ==
+      "the answer-question was not answered: socket hang up"
+    # Retry: a new request to the host, the same write.
+    check tracker.retry(source, action.targetOf)
+    check asked.requests.len == 2
+    check asked.requests[1].id != asked.requests[0].id
+    check asked.requests[1].idempotencyKey == key
+    check source.deliver(actionAnswer(asked.requests[1].id, true,
+      "accepted by Agent Harbor").viaIpc)
+    check tracker.statusOf(action.targetOf) == astConfirmed
+    # A refusal is never taken for a lost answer.
+    let other = stopSession("s2")
+    check tracker.submit(source, other)
+    check asked.requests[2].idempotencyKey notin [key, ""]
+    check source.deliver(actionAnswer(asked.requests[2].id, false,
+      "Agent Harbor refused the stop (HTTP 409)").viaIpc)
+    check tracker.statusOf(other.targetOf) == astFailed
+
 suite "an action's request and answer, as IPC carries them":
   test "a request and an answer round-trip through their text":
     let request = HostActionRequest(id: 7, httpMethod: "PUT",
@@ -1011,6 +1043,31 @@ suite "an action's request and answer, as IPC carries them":
     check back.kind == hmActionAnswer
     check back.loadId == 7 and not back.ok and back.missing
     check back.text == "refused"
+    check not back.unconfirmed
+
+  test "a request id and a lost answer round-trip too":
+    let request = HostActionRequest(id: 8, httpMethod: "POST",
+      path: "/api/v1/sessions/s1/stop", body: "", what: "stop-session",
+      idempotencyKey: "0f8fad5b-d9cb-469f-a165-70867728950e")
+    check decodeActionRequest(encodeActionRequest(request)) == request
+    let lost = HostMessage(kind: hmActionAnswer, loadId: 8, ok: false,
+      text: "the stop-session was not answered: no answer within 30 s",
+      unconfirmed: true)
+    let back = lost.viaIpc
+    check back.unconfirmed and not back.ok and not back.missing
+    check back.text == lost.text
+
+  test "a request id that is no header value is refused":
+    for key in ["two\r\nX-Injected: 1", "with space", "caf\xC3\xA9", "k".repeat(256)]:
+      let request = HostActionRequest(id: 9, httpMethod: "POST",
+        path: "/api/v1/sessions/s1/stop", what: "stop-session", idempotencyKey: key)
+      expect ValueError:
+        checkActionRequest(request)
+      expect ValueError:
+        discard decodeActionRequest(encodeActionRequest(request))
+    checkActionRequest(HostActionRequest(id: 9, httpMethod: "POST",
+      path: "/api/v1/sessions/s1/stop", what: "stop-session",
+      idempotencyKey: "k".repeat(255)))
 
   test "a request the host must not send is refused, naming why":
     for text in [

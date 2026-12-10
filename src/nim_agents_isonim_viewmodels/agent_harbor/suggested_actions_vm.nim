@@ -32,6 +32,7 @@ import isonim/viewmodel
 import nim_agents/suggested_actions
 import nim_agents/agent_harbor/operator_actions
 import ./data_source
+from ./action_tracker import newRequestId
 import ./instruction_router
 import ./session_timeline_vm
 
@@ -70,7 +71,8 @@ proc bump(vm: SuggestedActionsVM) =
   vm.revision.val = vm.revision.val + 1
 
 proc sendReply(vm: SuggestedActionsVM) =
-  ## Tells Agent Harbor what was decided, once.
+  ## Tells Agent Harbor what was decided, once, under a request id of its
+  ## own (`newRequestId`), as every write is sent.
   if vm.replySent: return
   vm.replySent = true
   let d = vm.dec
@@ -87,7 +89,7 @@ proc sendReply(vm: SuggestedActionsVM) =
     if target.isDisposed: return
     if not answer.ok:
       target.dec.applyReplyFailure(answer.error)
-      target.bump())
+      target.bump(), newRequestId())
 
 proc performApproved(vm: SuggestedActionsVM) =
   ## Asks the performer for each approved action in turn; the next is asked

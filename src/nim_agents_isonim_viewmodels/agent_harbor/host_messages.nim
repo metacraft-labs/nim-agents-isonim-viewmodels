@@ -27,11 +27,14 @@
 ##
 ## The operator's actions (CTF-M13) go the other way first: the window
 ## builds an action's request with no key (`HostActionRequest`: the method,
-## the path under `/api/v1/`, the body, an id) and asks the host to send it;
-## the host adds the server and its credentials, sends it, and answers with
-## `hmActionAnswer` by that id: `ok` and the receipt's words, or the
-## refusal, `missing` for a 404. A request whose path is not under
-## `/api/v1/`, or whose method is not `POST` or `PUT`, is refused when it is
+## the path under `/api/v1/`, the body, an id, and the action's request id,
+## which the host sends as the `Idempotency-Key` header) and asks the host
+## to send it; the host adds the server and its credentials, sends it, and
+## answers with `hmActionAnswer` by that id: `ok` and the receipt's words,
+## or the refusal, `missing` for a 404, or `unconfirmed` when no answer came
+## back (the connection failed, or none came within the write's timeout). A
+## request whose path is not under `/api/v1/`, whose method is not `POST`
+## or `PUT`, or whose request id is no header value, is refused when it is
 ## read, so a window cannot make the host send anything else with its key.
 ##
 ## The text is one JSON object per message. Pure: native and JavaScript.
@@ -70,7 +73,8 @@ type
     hmActionAnswer = "action-answer"  ## an action was answered (`loadId` is
                                       ## the window's request id): `ok`, then
                                       ## `text` is the receipt's words or the
-                                      ## refusal; `missing` for a 404
+                                      ## refusal; `missing` for a 404;
+                                      ## `unconfirmed` when no answer came
 
   HostMessage* = object
     kind*: HostMessageKind
@@ -83,6 +87,8 @@ type
     follow*: int            ## which of the window's follows of it
     missing*: bool          ## `hmSessionCount`: the server has no such session;
                             ## `hmActionAnswer`: the refusal was a 404
+    unconfirmed*: bool      ## `hmActionAnswer`: sent, and no answer came back
+                            ## (`text` says why): it may have been applied
 
   HostActionRequest* = object
     ## An action's request as a window asks its host to send it: everything
@@ -92,6 +98,10 @@ type
     path*: string           ## under `/api/v1/`
     body*: string           ## JSON text, or "" for none
     what*: string           ## the action's kind, named in an error
+    idempotencyKey*: string
+      ## The action's request id, which the host sends as the request's
+      ## `Idempotency-Key` header ("" for none): at most
+      ## `MaxIdempotencyKeyLen` visible ASCII characters.
 
 proc toJson*(message: HostMessage): JsonNode =
   result = %*{"kind": $message.kind, "stream": $message.stream}
@@ -118,6 +128,7 @@ proc toJson*(message: HostMessage): JsonNode =
     result["loadId"] = %message.loadId
     result["ok"] = %message.ok
     result["missing"] = %message.missing
+    if message.unconfirmed: result["unconfirmed"] = %true
     result["text"] = %message.text
 
 proc encodeHostMessage*(message: HostMessage): string =
@@ -162,6 +173,9 @@ proc hostMessageFromJson*(node: JsonNode): HostMessage =
   if result.kind == hmActionAnswer:
     let missing = node{"missing"}
     result.missing = not missing.isNil and missing.kind == JBool and missing.getBool
+    let unconfirmed = node{"unconfirmed"}
+    result.unconfirmed = not result.ok and not unconfirmed.isNil and
+      unconfirmed.kind == JBool and unconfirmed.getBool
   if result.kind in {hmSessionCount, hmSessionAgain, hmSessionDone} and
       result.stream != hsSession:
     raise newException(ValueError, "a session's message names no session stream")
@@ -196,22 +210,36 @@ proc decodeHostMessage*(text: string): HostMessage =
 # An action's request, from a window to its host
 # ---------------------------------------------------------------------------
 
-const ActionPathPrefix* = "/api/v1/"
-  ## Every action's path is under it; the host sends nothing else.
+const
+  ActionPathPrefix* = "/api/v1/"
+    ## Every action's path is under it; the host sends nothing else.
+  MaxIdempotencyKeyLen* = 255
+    ## The longest request id a host sends as an `Idempotency-Key`.
 
 proc encodeActionRequest*(request: HostActionRequest): string =
   ## The request's text, as IPC carries it.
-  $(%*{"id": request.id, "method": request.httpMethod, "path": request.path,
-       "body": request.body, "what": request.what})
+  var node = %*{"id": request.id, "method": request.httpMethod, "path": request.path,
+                "body": request.body, "what": request.what}
+  if request.idempotencyKey.len > 0:
+    node["idempotencyKey"] = %request.idempotencyKey
+  $node
 
 proc checkActionRequest*(request: HostActionRequest) =
   ## Raises `ValueError` for a request the host must not send: a method
-  ## other than `POST` or `PUT`, or a path outside `ActionPathPrefix`.
+  ## other than `POST` or `PUT`, a path outside `ActionPathPrefix`, or a
+  ## request id that is no header value (longer than `MaxIdempotencyKeyLen`,
+  ## or holding anything but visible ASCII).
   if request.httpMethod notin ["POST", "PUT"]:
     raise newException(ValueError, "an action request's method is not POST or PUT")
   if not request.path.startsWith(ActionPathPrefix) or ".." in request.path:
     raise newException(ValueError, "an action request's path is not under " &
       ActionPathPrefix)
+  if request.idempotencyKey.len > MaxIdempotencyKeyLen:
+    raise newException(ValueError, "an action request's request id is too long")
+  for c in request.idempotencyKey:
+    if c notin {'!' .. '~'}:
+      raise newException(ValueError,
+        "an action request's request id is not a header value")
 
 proc actionReceiptWords*(answer: JsonNode): string =
   ## What the server said about an accepted action, in a few words, the same
@@ -241,4 +269,5 @@ proc decodeActionRequest*(text: string): HostActionRequest =
   result.path = node.stringField("path")
   result.body = node.stringField("body")
   result.what = node.stringField("what")
+  result.idempotencyKey = node.stringField("idempotencyKey")
   checkActionRequest(result)

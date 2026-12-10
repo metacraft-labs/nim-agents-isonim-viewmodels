@@ -2,7 +2,7 @@
 ## the server the test started, standing in for a desktop app's main process.
 ##
 ## Arguments: `<baseUrl> <apiKey or -> <outFile> [after] [readTimeoutMs]
-## [follow-ended]`.
+## [follow-ended] [finalSettleMs] [actionTimeoutMs]`.
 ## Every message the follower posts is appended to `outFile` as one line of
 ## the text IPC would carry (`encodeHostMessage`), so the test reads exactly
 ## what a window would receive. The probe's own lines are `{"probe": ...}`.
@@ -51,6 +51,7 @@ let
   readTimeout = $argv(4)
   followEnded = $argv(5) == "follow-ended"
   settleText = $argv(6)
+  actionTimeout = $argv(7)
 
 let auth = if key.len == 0 or key == "-": HarborAuth(kind: akNone)
            else: apiKeyAuth(key)
@@ -60,7 +61,9 @@ let follower = newNodeHarborFollower(baseUrl,
   readTimeoutMs = (if readTimeout.len > 0: parseInt(readTimeout) else: 30_000),
   minBackoffMs = 100, maxBackoffMs = 1_000, followEnded = followEnded,
   finalSettleMs = (if settleText.len > 0 and settleText != "undefined" and settleText != "-":
-                     parseInt(settleText) else: DefaultFinalSettleMs))
+                     parseInt(settleText) else: DefaultFinalSettleMs),
+  actionTimeoutMs = (if actionTimeout.len > 0 and actionTimeout != "-":
+                       parseInt(actionTimeout) else: 30_000))
 appendLine(outFile, """{"probe":"started"}""")
 
 onStdinLine(proc(line: cstring) =

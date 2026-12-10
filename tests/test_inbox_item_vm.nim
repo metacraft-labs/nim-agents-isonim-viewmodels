@@ -381,6 +381,63 @@ suite "the answer form":
       question.dispose()
       disposeRoot()
 
+  test "a lost answer is not confirmed, and Retry sends the answer under the same request id":
+    createRoot proc(disposeRoot: proc()) =
+      let (source, question) = pageOf("question")
+      # Agent Harbor takes the answer; the connection fails before it says so.
+      source.script.setRule(oaAnswerQuestion,
+                            answerLost("the connection closed before Agent Harbor answered"))
+      question.setText("Keep the old order behind a flag.")
+      check question.submit()
+      check source.record.len == 1
+      check source.keys.len == 1
+      check source.keys[0].len > 0                  # every write carries a request id
+      check question.phase == ppNotConfirmed
+      check question.phaseText ==
+        "Not confirmed: the connection closed before Agent Harbor answered"
+      check question.canRetry
+      # Not in flight any more: the page can act again.
+      check not question.tracker.inFlight("item::inbox-item-question")
+      check question.retry()
+      check source.record.len == 2
+      check source.record[1] == source.record[0]
+      check source.keys[1] == source.keys[0]
+      # Agent Harbor applied that id already: it answers for it, once.
+      check question.phase == ppAnswered
+      check question.phaseText == AnswerSentText
+      check not question.canRetry
+      check not question.retry()
+      check source.record.len == 2
+      question.dispose()
+      disposeRoot()
+
+  test "a lost answer to an answer still waiting is not confirmed too; a refusal is not":
+    createRoot proc(disposeRoot: proc()) =
+      let (source, question) = pageOf("question")
+      source.script.setRule(oaAnswerQuestion, neverAnswered())
+      question.setText("Keep the old order behind a flag.")
+      check question.submit()
+      check question.phase == ppSubmitting
+      source.script.loseAnswer(0, "no answer within 30 s")
+      check question.phase == ppNotConfirmed
+      check question.phaseText == "Not confirmed: no answer within 30 s"
+      # The same answer pressed again is the same write: its id is kept.
+      source.script.setRule(oaAnswerQuestion, failedWith("the session ended"))
+      check question.submit()
+      check source.keys.len == 2
+      check source.keys[1] == source.keys[0]
+      check question.phase == ppFailed
+      check not question.canRetry                   # refused: the form sends again
+      check not question.retry()
+      source.script.setRule(oaAnswerQuestion, confirmed())
+      question.setText("Keep the new order.")
+      check question.submit()
+      check source.keys.len == 3
+      check source.keys[2] != source.keys[0]        # another answer, another id
+      check question.phase == ppAnswered
+      question.dispose()
+      disposeRoot()
+
   test "the page's buttons: a permission option, a draft, a login cancelled, a priority":
     createRoot proc(disposeRoot: proc()) =
       let (source, permission) = pageOf("permission")
@@ -431,6 +488,30 @@ suite "secrets":
       check sudo.decideApproval("sudo-72", adDeny)
       check "secret" notin source.record[1]
       check not sudo.decideApproval("sudo-99", adApprove)
+      sudo.dispose()
+      disposeRoot()
+
+  test "Retry of an approval whose answer was lost asks for the password again":
+    createRoot proc(disposeRoot: proc()) =
+      let (source, sudo) = pageOf("sudo")
+      source.script.setRule(oaDecideApproval, answerLost("no answer within 30 s"))
+      sudo.setPassword("correct horse")
+      check sudo.decideApproval("sudo-71", adApprove)
+      check sudo.phase == ppNotConfirmed
+      check not sudo.passwordSet.val                # forgotten once answered
+      check sudo.canRetry
+      # Nothing holds the password to send again: the page asks for it.
+      check not sudo.retry()
+      check sudo.validation.val == PasswordAgainText
+      check source.record.len == 1
+      sudo.setPassword("correct horse")
+      check sudo.retry()
+      check source.record.len == 2
+      check source.record[1] == source.record[0]    # `secret supplied`, both times
+      check source.keys[1] == source.keys[0]
+      check "correct horse" notin source.describeRecord
+      check sudo.phase == ppAnswered
+      check not sudo.passwordSet.val
       sudo.dispose()
       disposeRoot()
 
@@ -743,3 +824,64 @@ suite "one clock: nim-everywhere's":
     check past.sent.len == 0
     check accepted
     check future.sent.len == 1
+
+suite "the write contract: a request id per action":
+  test "made once per action, kept for the action sent again after a lost answer":
+    createRoot proc(disposeRoot: proc()) =
+      let source = newScriptedActionSource()
+      let tracker = newActionTracker()
+      let answer = answerQuestion("s-1", "q-1", text = "yes", itemId = "item-1")
+      source.script.setRule(oaAnswerQuestion, answerLost("the connection failed"))
+      check tracker.submit(source, answer)
+      let lost = tracker.entryOf(answer.targetOf)
+      check lost.status == astNotConfirmed
+      check $lost.status == "not confirmed"
+      check lost.reason == "the connection failed"
+      check lost.idempotencyKey.len > 0
+      check source.keys == @[lost.idempotencyKey]
+      check not tracker.inFlight(answer.targetOf)
+      # Retry: the action kept, under its id. The source applied that id
+      # already, so it answers with what it answered then.
+      check tracker.retry(source, answer.targetOf)
+      check source.keys == @[lost.idempotencyKey, lost.idempotencyKey]
+      check tracker.statusOf(answer.targetOf) == astConfirmed
+      check tracker.entryOf(answer.targetOf).idempotencyKey == lost.idempotencyKey
+      # Only a refused or unconfirmed action is retried.
+      check not tracker.retry(source, answer.targetOf)
+      check not tracker.retry(source, "item::no-such-item")
+      # Another action, or the same one after it was confirmed: a new id.
+      source.script.setRule(oaAnswerQuestion, confirmed())
+      check tracker.submit(source, answer)
+      check source.keys[2] != lost.idempotencyKey
+      let other = answerQuestion("s-1", "q-2", text = "no", itemId = "item-2")
+      check tracker.submit(source, other)
+      check source.keys[3] notin source.keys[0 .. 2]
+      # A refused action keeps its id for its Retry.
+      source.script.setRule(oaAnswerQuestion, failedWith("the session ended"))
+      let refused = answerQuestion("s-1", "q-3", text = "maybe", itemId = "item-3")
+      check tracker.submit(source, refused)
+      check tracker.statusOf(refused.targetOf) == astFailed
+      source.script.setRule(oaAnswerQuestion, confirmed())
+      check tracker.retry(source, refused.targetOf)
+      check source.keys[5] == source.keys[4]
+      check tracker.statusOf(refused.targetOf) == astConfirmed
+      disposeRoot()
+
+  test "a source that knows no request id still answers; an id is never empty":
+    createRoot proc(disposeRoot: proc()) =
+      let tracker = newActionTracker()
+      var keys: seq[string]
+      for n in 1 .. 50:
+        let action = answerQuestion("s-1", "q-" & $n, text = "yes", itemId = "item-" & $n)
+        check tracker.submit(newScriptedActionSource(), action)
+        keys.add tracker.entryOf(action.targetOf).idempotencyKey
+      for i, key in keys:
+        check key.len == 36                         # a UUID's text
+        check key notin keys[0 ..< i]
+      # A source with only the request-id-less `submitAction` answers it.
+      let recording = RecordingSource(label: "recording")
+      let action = markViewing("s-1")
+      check tracker.submit(recording, action)
+      check recording.sent == @[action]
+      check tracker.statusOf(action.targetOf) == astConfirmed
+      disposeRoot()

@@ -251,6 +251,106 @@ suite "launching":
     check vm.launchFor.val == "throughput"
     vm.dispose()
 
+suite "a launch whose answer is lost":
+  # Agent Harbor makes the task, and the connection fails before its answer
+  # comes back: the scripted source accepts the launch and drops its answer.
+  const Lost = "the connection closed before Agent Harbor answered"
+
+  test "the lock ends with Not confirmed, and Retry sends it under the same request id":
+    let source = fleet()
+    let vm = center(source)
+    vm.chooseInitiative("reliability")
+    actions.script.setRule(oaLaunchTask, answerLost(Lost, Notice))
+    vm.fill("Add a 408 retry test")
+    vm.composer.submit()
+    check actions.record.len == 1
+    check actions.keys.len == 1
+    check actions.keys[0].len > 0                   # every write carries a request id
+    check not vm.launching                          # the lock ends
+    check vm.launchNotice == ("Not confirmed: " & Lost, true, false)
+    check vm.composer.text == "Add a 408 retry test"  # what was launched, to send again
+    check vm.composer.canSend
+    check vm.canRetry
+    # Retry: the same launch under the same request id, so Agent Harbor answers
+    # with the task it already made rather than making a second.
+    check vm.retry()
+    check actions.record.len == 2
+    check actions.record[1] == actions.record[0]
+    check actions.keys[1] == actions.keys[0]
+    check not vm.launching
+    check vm.launchNotice == (Notice, false, false)
+    check not vm.canRetry
+    check not vm.retry()
+    check actions.record.len == 2
+    check vm.composer.text == ""                    # ready for the next launch
+    check vm.recent.len == 1
+    check recentLine(vm.recent[0]) == "Manager of Upload reliability" & Dot & Notice
+    vm.dispose()
+
+  test "the launch's id is kept when it is pressed again, and a changed launch is a new one":
+    let vm = center(fleet())
+    actions.script.setRule(oaLaunchTask, answerLost(Lost))
+    vm.fill("Add a 408 retry test")
+    vm.composer.submit()
+    check vm.canRetry
+    # Launch pressed again on the same form is the same write: its id is kept.
+    vm.composer.submit()
+    check actions.keys.len == 2
+    check actions.keys[1] == actions.keys[0]
+    check vm.launchNotice == ("Launched", false, false)
+    # Lost again, then changed before it is sent: a new launch, a new id, and
+    # no Retry for the one the form no longer holds.
+    actions.script.setRule(oaLaunchTask, answerLost(Lost))
+    vm.fill("Add a 409 retry test")
+    vm.composer.submit()
+    check vm.canRetry
+    vm.composer.setText("Add a 410 retry test")
+    check not vm.canRetry
+    check not vm.retry()
+    actions.script.setRule(oaLaunchTask, confirmedWith(Notice))
+    vm.composer.submit()
+    check actions.keys.len == 4
+    check actions.keys[3] notin actions.keys[0 .. 2]
+    check vm.launchNotice == (Notice, false, false)
+    vm.dispose()
+
+  test "a lost answer while the launch waits ends the lock too":
+    let vm = center(fleet())
+    actions.script.setRule(oaLaunchTask, neverAnswered())
+    vm.fill("Add a 429 retry test")
+    vm.composer.submit()
+    check vm.launching
+    actions.script.loseAnswer(0, "no answer within 30 s")
+    check not vm.launching
+    check vm.launchNotice == ("Not confirmed: no answer within 30 s", true, false)
+    check vm.canRetry
+    vm.dispose()
+
+  test "control: an answered launch is confirmed at once, under an id of its own":
+    let source = fleet()
+    let vm = center(source)
+    vm.chooseInitiative("reliability")
+    vm.fill("Add a 503 retry test")
+    vm.composer.submit()
+    check not vm.launching
+    check vm.launchNotice == (Notice, false, false)
+    check not vm.canRetry
+    # Its session comes with the frame that introduces it, in its initiative.
+    let launched = session("s-new", "Add a 503 retry test", "reliability", status = fsQueued)
+    discard source.sendFrame(FleetFrame(kind: ffSession, session: launched))
+    var queued = false
+    for row in vm.initiatives.rows:
+      if row.id == "reliability":
+        for item in row.sessions:
+          if item.id == "s-new": queued = item.attention == saQueued
+    check queued
+    vm.fill("Add a 504 retry test")
+    vm.composer.submit()
+    check actions.keys.len == 2
+    check actions.keys[0].len > 0 and actions.keys[1].len > 0
+    check actions.keys[1] != actions.keys[0]        # a new launch, a new id
+    vm.dispose()
+
 suite "states":
   test "loading and error come from the source":
     let loading = center(newPendingDataSource("waiting"))

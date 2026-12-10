@@ -20,7 +20,14 @@
 ## `sendDraft` and `setPriority` are the page's buttons. The page's answer
 ## state (`phase`) is the tracker's state of its last action: submitting,
 ## answered (`Answer sent; waiting for the agent to continue.`), failed
-## (`Failed to submit answer`, with the reason).
+## (`Failed to submit answer`, with the reason), or not confirmed (`Not
+## confirmed: <reason>`: it was sent and its answer was lost, so Agent
+## Harbor may have applied it). Not confirmed offers `retry`, which sends
+## the same action again under the same request id, so Agent Harbor answers
+## for the one it applied rather than applying it twice; the same answer
+## sent again from the unchanged form is that write too. A sudo approval's
+## Retry asks for the password again (`PasswordAgainText`): the page
+## forgets it once the action is answered.
 ##
 ## **A login request** is drawn in one of its states (`loginState`,
 ## `loginText`): pending (the local-desktop handoff), cancelling (the
@@ -94,6 +101,9 @@ const
   SignInFailedText* = "Sign-in failed"
   NoLoginRequestText* = "No pending login requests."
   CancelFailedText* = "Failed to cancel the sign-in"
+  PasswordAgainText* = "Type the sudo password again to retry"
+    ## Why a Retry of a sudo approval sent nothing: the password it carried
+    ## was forgotten once it was answered.
 
 type
   PagePhase* = enum
@@ -101,6 +111,9 @@ type
     ppSubmitting = "submitting"
     ppAnswered = "answered"
     ppFailed = "failed"
+    ppNotConfirmed = "not confirmed"
+      ## Sent, and its answer lost: Agent Harbor may have applied it
+      ## (`retry` sends it again under its request id).
 
   InboxItemVM* = ref object of ViewModel
     source: AgentHarborDataSource
@@ -350,12 +363,14 @@ proc phase*(vm: InboxItemVM): PagePhase =
   of astSubmitting: ppSubmitting
   of astConfirmed: ppAnswered
   of astFailed: ppFailed
+  of astNotConfirmed: ppNotConfirmed
 
 proc phaseText*(vm: InboxItemVM): string =
   ## Tracked: the line under the form for the page's last action. A login
   ## request's Cancel has none while it is in flight or once it is confirmed
   ## (the request's own line says `Cancelling sign-in…`, then `No pending
-  ## login requests.`), and `Failed to cancel the sign-in` when refused.
+  ## login requests.`), and `Failed to cancel the sign-in` when refused. An
+  ## action whose answer was lost: `Not confirmed: <reason>`.
   let entry = vm.tracker.entryOf(vm.pageTarget)
   let cancel = entry.status != astIdle and entry.action.kind == oaCancelLogin
   case vm.phase
@@ -365,6 +380,12 @@ proc phaseText*(vm: InboxItemVM): string =
   of ppFailed:
     let head = if cancel: CancelFailedText else: AnswerFailedText
     if entry.reason.len > 0: head & ": " & entry.reason else: head
+  of ppNotConfirmed: notConfirmedText(entry.reason)
+
+proc canRetry*(vm: InboxItemVM): bool =
+  ## Tracked: the page's last action is not confirmed: `retry` sends it
+  ## again, under its request id.
+  vm.phase == ppNotConfirmed
 
 proc heartbeats*(vm: InboxItemVM): int =
   ## How many viewing heartbeats the page has sent.
@@ -418,6 +439,31 @@ proc send(vm: InboxItemVM; action: OperatorAction): bool =
   vm.lastTarget = action.targetOf
   let target = vm
   result = vm.tracker.submit(vm.source, action, proc(entry: TrackedAction) =
+    target.password = ""
+    target.passwordSet.val = false
+    target.bump())
+  vm.bump()
+
+proc retry*(vm: InboxItemVM): bool =
+  ## `Retry` under an action that is not confirmed: the same action, sent
+  ## again under the request id it was sent under, so Agent Harbor answers
+  ## for the one it may already have applied. A sudo approval needs its
+  ## password again (the page forgot it once answered): until it is typed
+  ## (`setPassword`), false, nothing is sent, and `validation` asks for it
+  ## (`PasswordAgainText`). False, and nothing is sent, unless `canRetry`.
+  if not untrack(proc(): bool = vm.canRetry): return false
+  let target = vm
+  let entry = untrack(proc(): TrackedAction = target.tracker.entryOf(target.pageTarget))
+  var action = entry.action
+  if entry.secretForgotten:
+    if vm.password.len == 0:
+      vm.validation.val = PasswordAgainText
+      vm.focusInput.val = vm.focusInput.val + 1
+      return false
+    action.password = secret(vm.password)
+  vm.validation.val = ""
+  vm.lastTarget = action.targetOf
+  result = vm.tracker.retry(vm.source, action, proc(entry: TrackedAction) =
     target.password = ""
     target.passwordSet.val = false
     target.bump())
@@ -516,9 +562,11 @@ proc setPriority*(vm: InboxItemVM; priority: InboxPriority): bool =
 # ---------------------------------------------------------------------------
 
 proc beat(vm: InboxItemVM) =
+  ## One heartbeat: a write of its own, under a request id of its own.
   inc vm.heartbeats
   vm.source.submitAction(markViewing(vm.sessionId, vm.item.server),
-                         proc(answer: DataResult[ActionReceipt]) = discard)
+                         proc(answer: DataResult[ActionReceipt]) = discard,
+                         newRequestId())
 
 proc scheduleBeats(vm: InboxItemVM) =
   ## Every `ViewingHeartbeatMs` until `stopHeartbeat` cancels it. A periodic

@@ -52,13 +52,13 @@ type Probe* = object
 
 proc startProbePiped*(baseUrl, key: string; after = "";
                      readTimeoutMs = 30_000; followEnded = false;
-                     finalSettleMs = -1): Probe =
+                     finalSettleMs = -1; actionTimeoutMs = 30_000): Probe =
   result.outFile = workDir / ("out-" & $getMonoTime().ticks & ".jsonl")
   writeFile(result.outFile, "")
   result.process = startProcess(nodeExe, args = [probeJs, baseUrl,
     (if key.len > 0: key else: "-"), result.outFile, after, $readTimeoutMs,
     (if followEnded: "follow-ended" else: "-"),
-    (if finalSettleMs >= 0: $finalSettleMs else: "-")],
+    (if finalSettleMs >= 0: $finalSettleMs else: "-"), $actionTimeoutMs],
     options = {poStdErrToStdOut})
 
 proc command*(probe: Probe; line: string) =

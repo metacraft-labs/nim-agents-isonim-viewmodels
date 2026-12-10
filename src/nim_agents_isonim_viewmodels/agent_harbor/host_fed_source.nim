@@ -61,10 +61,12 @@
 ##
 ## - `submitAction` builds the action's request through nim-agents'
 ##   `operator_action_requests`, to the route `routeOf` names, with no server
-##   and no key (`HostActionRequest`: method, path, body, an id of its own),
-##   and asks the host to send it; it answers when the host's
-##   `hmActionAnswer` for that id is delivered: a receipt, or a failure with
-##   the host's reason (`missing` for a 404), never a success for a refusal.
+##   and no key (`HostActionRequest`: method, path, body, an id of its own,
+##   and the action's request id for the host to send as its
+##   `Idempotency-Key`), and asks the host to send it; it answers when the
+##   host's `hmActionAnswer` for that id is delivered: a receipt, or a
+##   failure with the host's reason (`missing` for a 404, `unconfirmed` when
+##   no answer came back), never a success for a refusal.
 ##   An action the window does not send asks nothing and answers a failure
 ##   naming it on the next `tick` or `deliver`. The receipt keeps the action
 ##   with its secrets forgotten; a sudo password travels only in the request.
@@ -327,6 +329,7 @@ proc deliver*(source: HostFedDataSource; message: HostMessage): bool =
       var answer = failure[ActionReceipt](message.text)
       answer.value.action = pending.action
       answer.missing = message.missing
+      answer.unconfirmed = message.unconfirmed
       pending.done(answer)
   of hmFleet:
     var done: FleetCallback
@@ -533,8 +536,9 @@ method subscribeSessionConnection*(source: HostFedDataSource; sessionId: string;
 # ---------------------------------------------------------------------------
 
 method submitAction*(source: HostFedDataSource; action: OperatorAction;
-                     done: ActionCallback) =
-  ## Asks the host to send the action; `done` is called from `deliver`.
+                     done: ActionCallback; idempotencyKey: string) =
+  ## Asks the host to send the action under its request id
+  ## (`idempotencyKey`, "" for none); `done` is called from `deliver`.
   if source.closed:
     done(failure[ActionReceipt]("the host-fed source is closed"))
     return
@@ -556,4 +560,10 @@ method submitAction*(source: HostFedDataSource; action: OperatorAction;
   let id = source.nextAction
   source.pendingActions[id] = PendingAction(done: done, action: kept)
   source.actions(HostActionRequest(id: id, httpMethod: $request.httpMethod,
-    path: request.url, body: request.body, what: $action.kind))
+    path: request.url, body: request.body, what: $action.kind,
+    idempotencyKey: idempotencyKey))
+
+method submitAction*(source: HostFedDataSource; action: OperatorAction;
+                     done: ActionCallback) =
+  ## The same, without a request id.
+  source.submitAction(action, done, "")

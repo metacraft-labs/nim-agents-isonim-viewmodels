@@ -81,7 +81,11 @@
 ## asked of a server: the base answers that the source does not provide it, so
 ## a source that has no way to send an action can never report one sent. The
 ## prototypes' sources answer actions from a script and never reach a server
-## (`scripted_actions.nim`).
+## (`scripted_actions.nim`). Every action is sent under a request id
+## (`submitAction`'s `idempotencyKey`, made by `ActionTracker`), which a
+## source that reaches a server sends as the write's `Idempotency-Key`; the
+## answer is a receipt, a refusal, or `unconfirmed`: the action was sent and
+## its answer was lost, so the server may have applied it.
 ##
 ## **The inbox cursor.** Previous and Next walk a cursor the server keeps
 ## (`POST /api/v1/inbox/cursors/{name}/next` and `/prev`), and a press never
@@ -129,6 +133,12 @@ type
       ## With `ok` false: what was asked for does not exist at the source
       ## (an unknown session, a 404), rather than the read failing. A view
       ## says the thing cannot be loaded, not that the server failed.
+    unconfirmed*: bool
+      ## With `ok` false, the answer to a write (`submitAction`): it was sent
+      ## and its answer was lost -- the connection failed, or no answer came
+      ## within the write's timeout -- so the server may have applied it. A
+      ## view says `Not confirmed`, not that the server refused it, and its
+      ## Retry sends the same action under the same request id.
 
   PlanFile* = object
     ## A milestone plan of a running campaign: the file's own text, unparsed.
@@ -366,6 +376,12 @@ proc failure*[T](error: string): DataResult[T] =
 proc missingResult*[T](reason: string): DataResult[T] =
   ## The answer for something the source does not hold (`missing`).
   DataResult[T](ok: false, error: reason, missing: true)
+
+proc unconfirmedResult*[T](reason: string): DataResult[T] =
+  ## The answer for a write that was sent and whose answer was lost
+  ## (`unconfirmed`): `reason` says how (the connection failed, no answer
+  ## came in time).
+  DataResult[T](ok: false, error: reason, unconfirmed: true)
 
 proc unsupported(source: AgentHarborDataSource; what: string): string =
   "the data source '" & source.label & "' does not provide " & what
@@ -702,6 +718,21 @@ method submitAction*(source: AgentHarborDataSource; action: OperatorAction;
   ## route). The base sends nothing and answers that the source does not
   ## provide actions: a view then shows the press as failed, never as sent.
   done(failure[ActionReceipt](source.unsupported("operator actions")))
+
+method submitAction*(source: AgentHarborDataSource; action: OperatorAction;
+                     done: ActionCallback; idempotencyKey: string) {.base.} =
+  ## The same, under the write's request id, which `ActionTracker` makes
+  ## once per action and keeps when the same action is sent again after its
+  ## answer was lost. A source that sends the action to a server sends the id
+  ## as the request's `Idempotency-Key` header, so the server applies one id
+  ## at most once and a retried write is never applied twice. The answer is
+  ## a receipt, a refusal (the server refused it, or it was never sent), or
+  ## `unconfirmed` (it was sent and its answer was lost).
+  ##
+  ## The base hands the action to `submitAction(action, done)`, without the
+  ## id: a source that knows no request id still answers every action, and
+  ## one that sends actions overrides this form.
+  source.submitAction(action, done)
 
 # ---------------------------------------------------------------------------
 # Test runs and links

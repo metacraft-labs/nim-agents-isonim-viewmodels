@@ -177,6 +177,11 @@ proc load*(vm: TraceOpenerVM; reference: TraceReference; testId = ""; platform =
       let gone = entry.reason.contains(TraceGoneText)
       target.setReplay(reference, unavailable(entry.reason, canRetry = not gone))
       target.announce(reference, rsFailed)
+    of astNotConfirmed:
+      # Its answer was lost: unknown whether the replay started. A retry
+      # asks again, under the same request id.
+      target.setReplay(reference, unavailable(notConfirmedText(entry.reason)))
+      target.announce(reference, rsFailed)
     else: discard)
   if not sent: vm.setReplay(reference, state)
 
@@ -201,6 +206,9 @@ proc download*(vm: TraceOpenerVM; reference: TraceReference) =
       target.setDownload(reference, DownloadState(phase: dpSaved, name: name))
     of astFailed:
       target.setDownload(reference, DownloadState(phase: dpFailed, reason: entry.reason))
+    of astNotConfirmed:
+      target.setDownload(reference, DownloadState(phase: dpFailed,
+                                                  reason: notConfirmedText(entry.reason)))
     else: discard)
   if not sent: vm.setDownload(reference, DownloadState(phase: dpIdle))
 

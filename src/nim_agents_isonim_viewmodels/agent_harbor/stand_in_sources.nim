@@ -433,6 +433,13 @@ method submitAction*(source: StandInDataSource; action: OperatorAction;
     procCall submitAction(AgentHarborDataSource(source), action, done)
   else: source.over.submitAction(action, done)
 
+method submitAction*(source: StandInDataSource; action: OperatorAction;
+                     done: ActionCallback; idempotencyKey: string) =
+  ## The same, the request id handed on to the `over` source.
+  if source.noActions or source.over.isNil:
+    procCall submitAction(AgentHarborDataSource(source), action, done)
+  else: source.over.submitAction(action, done, idempotencyKey)
+
 method subscribeProgress*(source: StandInDataSource;
                           callback: ProgressCallback): ProgressSubscription =
   ## The snapshot source's stream (it sends what `sendProgress` sends) or

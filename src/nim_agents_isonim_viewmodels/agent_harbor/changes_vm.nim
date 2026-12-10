@@ -40,8 +40,10 @@
 ## publishes the path a host opens as a unified-diff editor tab. The writes
 ## (`approve`, `submitRequestChanges`, `confirmRevert`, `applyStaged`,
 ## `discardStaged`) go through the shared `ActionTracker` to the source's
-## `submitAction`; a confirmed one reloads the record, as a server's change
-## reaches a reader.
+## `submitAction`, each under a request id; a confirmed one reloads the
+## record, as a server's change reaches a reader. A write whose answer was
+## lost leaves its card `astNotConfirmed`, and `retryAction` sends it again
+## under the same request id.
 ##
 ## **Undo / Revert asks first.** Reverting a spec change undoes what the
 ## task wrote to the plan, so the press only asks: `requestRevert` marks the
@@ -910,6 +912,22 @@ proc send(vm: ChangesVM; action: OperatorAction): bool =
   vm.tracker.submit(vm.source, action, proc(entry: TrackedAction) =
     if entry.status == astConfirmed: target.reloadRecord())
 
+proc retryAction*(vm: ChangesVM; key: string): bool =
+  ## `Retry` on a card whose last action is not confirmed (its `action`,
+  ## `astNotConfirmed`: it was sent and its answer was lost): the same
+  ## action, sent again under the request id it was sent under, so Agent
+  ## Harbor answers for the one it may already have applied. False, and
+  ## nothing is sent, for any other card.
+  let c = vm.cardOf(key)
+  if not c.found: return false
+  let path = if c.card.tier == stSpec: c.card.entry.spec else: c.card.fromDiff.path
+  let at = vm.actionTarget(path)
+  let t = vm
+  if untrack(proc(): ActionStatus = t.tracker.statusOf(at)) != astNotConfirmed:
+    return false
+  vm.tracker.retry(vm.source, at, proc(entry: TrackedAction) =
+    if entry.status == astConfirmed: t.reloadRecord())
+
 proc approve*(vm: ChangesVM; key: string): bool =
   ## Approves a pending spec change through the feedback request open for
   ## it; false when it has none.
@@ -1122,7 +1140,9 @@ proc sendStart(vm: ChangesVM; key, platform: string; action: OperatorAction): bo
   vm.feed.submit(action, proc(entry: TrackedAction) =
     if target.isDisposed: return
     if entry.status == astFailed:
-      target.setRefusal(sub, NotStartedPrefix & entry.reason))
+      target.setRefusal(sub, NotStartedPrefix & entry.reason)
+    elif entry.status == astNotConfirmed:
+      target.setRefusal(sub, notConfirmedText(entry.reason)))
 
 proc runTest*(vm: ChangesVM; key, platform: string): bool =
   ## Run: the entry's test on one platform (`record=none`, certified results

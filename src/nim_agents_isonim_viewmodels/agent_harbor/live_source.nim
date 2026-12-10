@@ -126,7 +126,8 @@ type
                    ## again from its start: `text` is the history's new count
     mkActionAnswer ## an action was answered (`loadId` is the action's): `ok`,
                    ## then `text` is the receipt's message or the refusal;
-                   ## `missing` for a 404
+                   ## `missing` for a 404; `unconfirmed` when no answer came
+                   ## back (`text` says why)
 
   Message = object
     kind: MessageKind
@@ -134,7 +135,7 @@ type
     session: string        ## the session of an `skSession` stream's message
     follow: int            ## which follow of that session posted it
     event, data, id: string
-    ok, missing: bool
+    ok, missing, unconfirmed: bool
     text: string
     loadId: int
 
@@ -646,7 +647,10 @@ proc sendPosts(args: LoadArgs) =
 proc sendAction(args: LoadArgs) =
   ## An action worker: sends the action's request and posts the answer. A
   ## refusal, an error status or an `accepted: false` answer alike, is
-  ## posted as one (`actionOutcomeOf`), never as accepted.
+  ## posted as one (`actionOutcomeOf`), never as accepted. No answer at all
+  ## (the connection failed, or none came within the transport's timeout)
+  ## is posted as unconfirmed: the server may have applied the action, and
+  ## its Retry sends it again under the same `Idempotency-Key`.
   var message = Message(kind: mkActionAnswer, loadId: args.loadId)
   try:
     let answer = actionOutcomeOf(
@@ -658,6 +662,7 @@ proc sendAction(args: LoadArgs) =
     message.missing = refused.status == 404
   except CatchableError as error:
     message.text = "the " & args.what & " was not answered: " & error.msg
+    message.unconfirmed = true
   if not args.shared.stopping:
     args.shared.post message
 
@@ -903,6 +908,7 @@ proc answerAction(source: LiveDataSource; message: Message) =
     var answer = failure[ActionReceipt](message.text)
     answer.value.action = pending.action
     answer.missing = message.missing
+    answer.unconfirmed = message.unconfirmed
     pending.done(answer)
 
 proc answerRefusedActions(source: LiveDataSource) =
@@ -1199,14 +1205,16 @@ method subscribeSessionConnection*(source: LiveDataSource; sessionId: string;
 # ---------------------------------------------------------------------------
 
 method submitAction*(source: LiveDataSource; action: OperatorAction;
-                     done: ActionCallback) =
+                     done: ActionCallback; idempotencyKey: string) =
   ## Sends the action to the route `routeOf` names
   ## (`operator_action_requests`), each on its own worker, so a stop never
   ## waits behind the instruction it may be stopping; `done` is called from
-  ## `pump()`. A refusal answers a failure with the server's reason
-  ## (`missing` for a 404), and an action the source does not send answers
-  ## a failure naming it, on the next `pump()`. The receipt's action has its
-  ## secrets forgotten; the password travels only in the request.
+  ## `pump()`. The request carries `idempotencyKey` as its `Idempotency-Key`
+  ## header (none when ""). A refusal answers a failure with the server's
+  ## reason (`missing` for a 404), no answer at all an `unconfirmed`
+  ## failure, and an action the source does not send answers a failure
+  ## naming it, on the next `pump()`. The receipt's action has its secrets
+  ## forgotten; the password travels only in the request.
   if source.closed:
     done(failure[ActionReceipt]("the live source is closed"))
     return
@@ -1219,8 +1227,15 @@ method submitAction*(source: LiveDataSource; action: OperatorAction;
     source.refusedActions.add PendingAction(done: done, action: kept,
       error: error.msg)
     return
+  if idempotencyKey.len > 0:
+    request.headers.add header("Idempotency-Key", idempotencyKey)
   inc source.nextLoad
   let id = source.nextLoad
   source.pendingActions[id] = PendingAction(done: done, action: kept)
   source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
     loadId: id, work: lwAction, request: request, what: $action.kind))
+
+method submitAction*(source: LiveDataSource; action: OperatorAction;
+                     done: ActionCallback) =
+  ## The same, without a request id.
+  source.submitAction(action, done, "")

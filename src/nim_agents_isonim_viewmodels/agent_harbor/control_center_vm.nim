@@ -29,6 +29,16 @@
 ## mode presses once sent), and `chooseInitiative` is refused, so the
 ## launch goes through the manager shown and the form says where it went.
 ##
+## **A launch whose answer is lost** (the connection failed after it was
+## sent, or no answer came within the write's timeout) ends the lock too:
+## `Not confirmed: <reason>` under the form, the instruction back in the
+## field, and `retry` (offered while the form still holds that launch,
+## `canRetry`). Agent Harbor may have made the task, so the Retry -- like
+## `Launch` pressed again on the unchanged form -- sends the same launch
+## under the same request id (the `Idempotency-Key` the composer's tracker
+## sends it with), and Agent Harbor answers for the task it made rather
+## than making a second. A launch changed in the form is a new one.
+##
 ## Narrow (`layoutFor`): one column, launching first.
 ##
 ## The waiting sessions are taken from the Initiatives panel's listing: the
@@ -66,8 +76,10 @@
 ## pies.
 
 import isonim/core/[signals, computation, owner]
+from isonim/core/batch import untrack
 import isonim/viewmodel
 import nim_agents/control_center
+import ./action_tracker
 import ./data_source
 import ./source_feed
 import ./source_loads
@@ -129,17 +141,21 @@ type
       ## opens it); "" before the first move.
     requestedSession*: Signal[string]
     requests*: Signal[int]
-    lastNotice: Signal[tuple[line: string, failed: bool]]
+    lastNotice: Signal[tuple[line: string, failed, lost: bool]]
       ## Agent Harbor's answer to the last launch, kept under the form for
-      ## the next one.
+      ## the next one (`lost`: no answer came back, `Not confirmed`).
 
 method submitAction*(source: LaunchAnswers; action: OperatorAction;
-                     done: ActionCallback) =
+                     done: ActionCallback; idempotencyKey: string) =
   let after = source.answered
   if source.sent != nil: source.sent()
   source.inner.submitAction(action, proc(answer: DataResult[ActionReceipt]) =
     done(answer)
-    if after != nil: after())
+    if after != nil: after(), idempotencyKey)
+
+method submitAction*(source: LaunchAnswers; action: OperatorAction;
+                     done: ActionCallback) =
+  source.submitAction(action, done, "")
 
 proc launching*(vm: ControlCenterVM): bool
 
@@ -163,7 +179,7 @@ proc buildControlCenterVM(source: AgentHarborDataSource; listing: FleetListing;
     let vm = ControlCenterVM(policy: policy, narrowBelow: narrowBelow,
       launchFor: createSignal(""), focused: createSignal(""),
       requestedSession: createSignal(""), requests: createSignal(0),
-      lastNotice: createSignal((line: "", failed: false)),
+      lastNotice: createSignal((line: "", failed: false, lost: false)),
       readiness: newReadinessMarks("agent-harbor:"))
     vm.initiatives =
       if listing.isNil: newInitiativesVM(source) else: newInitiativesVM(listing)
@@ -185,10 +201,14 @@ proc buildControlCenterVM(source: AgentHarborDataSource; listing: FleetListing;
       # form ready for the next one (the instruction kept on a failure).
       let d = target.composer.draft
       if d.phase notin {cpSent, cpSendFailed} or d.sentIntent == riInstruct: return
-      let (line, failed, pending) = launchLine(ComposerRecord(text: d.sentText,
+      var (line, failed, pending) = launchLine(ComposerRecord(text: d.sentText,
         intent: d.sentIntent, deliveries: d.deliveries))
       if pending: return
-      target.lastNotice.val = (line: line, failed: failed)
+      # Sent, and its answer lost: not a refusal. Agent Harbor may have
+      # made it; the form holds it for its Retry.
+      let lost = failed and target.composer.notConfirmed(d.deliveries[0].target)
+      if lost: line = notConfirmedText(d.deliveries[0].error)
+      target.lastNotice.val = (line: line, failed: failed, lost: lost)
       target.composer.setText(if failed: d.sentText else: "")
       if not failed:
         # What named the launch just made goes with it (its branch, its
@@ -313,8 +333,9 @@ proc launchForTitle*(vm: ControlCenterVM): string =
 
 proc launchNotice*(vm: ControlCenterVM): tuple[line: string, failed, pending: bool] =
   ## Tracked: `Launching…` while a launch waits for Agent Harbor; then its
-  ## answer (`Started on hub-a · …`, `Could not launch: …`), kept until the
-  ## next launch; empty before the first.
+  ## answer (`Started on hub-a · …`, `Could not launch: …`, or `Not
+  ## confirmed: …` when the answer was lost), kept until the next launch;
+  ## empty before the first.
   let d = vm.composer.draft
   if d.phase == cpSending and d.sentIntent != riInstruct:
     return launchLine(ComposerRecord(text: d.sentText, intent: d.sentIntent,
@@ -329,6 +350,13 @@ proc launching*(vm: ControlCenterVM): bool =
   let d = vm.composer.draft
   d.phase == cpSending and d.sentIntent != riInstruct
 
+proc canRetry*(vm: ControlCenterVM): bool =
+  ## Tracked: the last launch is not confirmed (its answer was lost), and the
+  ## form still holds that launch, unchanged: `retry` sends it again, under
+  ## its request id.
+  vm.lastNotice.val.lost and not vm.launching and
+    vm.composer.tracker.isUnconfirmed(vm.composer.formAction(tkManager))
+
 proc recent*(vm: ControlCenterVM): seq[RecentLaunch] =
   ## Tracked: the recent launches, newest first.
   recentLaunches(vm.composer.draft.recent)
@@ -336,6 +364,16 @@ proc recent*(vm: ControlCenterVM): seq[RecentLaunch] =
 # ---------------------------------------------------------------------------
 # Acting
 # ---------------------------------------------------------------------------
+
+proc retry*(vm: ControlCenterVM): bool =
+  ## `Retry` under a launch that is not confirmed: the same launch, sent
+  ## again under the same request id, so Agent Harbor answers for the task
+  ## it may already have made. False, and nothing is sent, unless
+  ## `canRetry`.
+  if not untrack(proc(): bool = vm.canRetry): return false
+  let before = vm.composer.tracker.sentCount
+  vm.composer.submit()
+  vm.composer.tracker.sentCount > before
 
 proc newTask*(vm: ControlCenterVM) =
   ## `New task`: the launch form.
