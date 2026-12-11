@@ -35,10 +35,10 @@
 ## one too), `missing` for a 404, or `unconfirmed` when no answer came back
 ## after it was sent (the connection failed, or none came within the
 ## write's timeout) or the answer was a 5xx, which does not say whether the
-## write was applied (`unconfirmedStatus`). A request whose path is not under `/api/v1/`,
-## whose method is not `POST` or `PUT`, or whose request id is no header
-## value, is refused when it is read, so a window cannot make the host send
-## anything else with its key.
+## write was applied (`unconfirmedStatus`). A request whose path is not
+## under `/api/v1/`, whose method is not `POST` or `PUT`, or whose request
+## id is no header value, is refused when it is read, so a window cannot
+## make the host send anything else with its key.
 ##
 ## The text is one JSON object per message. Pure: native and JavaScript.
 
@@ -264,7 +264,8 @@ proc unconfirmedStatus*(status: int): bool =
   ## under a new one. A 4xx is a refusal. The same on every host.
   status >= 500
 
-proc unconfirmedWords*(what: string; status: int; reason, detail: string): string =
+proc unconfirmedWords*(what: string; status: int;
+                       reason, detail: string): string =
   ## A 5xx answer to a write, in a few words, the same from every host: the
   ## status, then the reason and the message the server gave, if any.
   result = "Agent Harbor answered the " & what & " with HTTP " & $status
