@@ -56,7 +56,7 @@
 ## the follower's server and credentials and the action's request id as
 ## its `Idempotency-Key`, and posts `hmActionAnswer` with its id
 ## (`unconfirmed` when no answer came within `actionTimeoutMs`, or the
-## answer was a 5xx).
+## answer was a 5xx; a refusal when the request never left).
 ##
 ## Every message goes to the `HostPost` callback, on Node's event loop; the
 ## host forwards each to its windows (over IPC, as `encodeHostMessage`
@@ -160,6 +160,39 @@ proc nodeFetchText(httpMethod, url: cstring; names, values: seq[cstring];
   ## Send the request and call `done` once: the status and body, or status 0
   ## and why the request failed (no answer within `timeoutMs`, when it is
   ## more than 0).
+
+proc nodeFetchWrite(httpMethod, url: cstring; names, values: seq[cstring];
+    body: cstring; done: proc(status: int; body, error: cstring; sent: bool);
+    timeoutMs: int) {.importjs: """
+  ((httpMethod, url, names, values, body, done, timeoutMs) => {
+    const headers = {};
+    names.forEach((n, i) => { headers[n] = values[i]; });
+    const init = {method: httpMethod, headers};
+    if (body.length > 0) init.body = body;
+    if (timeoutMs > 0) init.signal = AbortSignal.timeout(timeoutMs);
+    fetch(url, init)
+      .then(r => r.text().then(text => done(r.status, text, '', true)))
+      .catch(e => {
+        if (e && e.name === 'TimeoutError') {
+          done(0, '', 'no answer within ' + Math.ceil(timeoutMs / 1000) + ' s', true);
+          return;
+        }
+        const c = (e && e.cause) || {};
+        const unsent = c.syscall === 'getaddrinfo' || c.syscall === 'connect' ||
+          ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ENOTFOUND',
+           'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT'].includes(c.code);
+        const why = c.message || (Array.isArray(c.errors) &&
+          c.errors.map(x => x && x.message).filter(Boolean).join('; ')) ||
+          String((e && e.message) || e);
+        done(0, '', why, !unsent);
+      });
+  })(#, #, #, #, #, #, #)""".}
+  ## A write: as `nodeFetchText`, and `done` also says whether the request
+  ## may have left. It did not (`sent` false) when the name lookup or the
+  ## connection failed (the error's cause names `getaddrinfo` or `connect`,
+  ## or a code only those give); it may have after any other failure. The
+  ## reason is the cause's own (`connect ECONNREFUSED 127.0.0.1:4000`), not
+  ## `fetch`'s `fetch failed`.
 
 proc nodeFollowStream(url: cstring; names, values: seq[cstring]; stallMs: int;
     onRefused: proc(status: int; body: cstring);
@@ -489,8 +522,10 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
   ## action goes at once, never behind another, so a stop does not wait for
   ## the instruction it may be stopping. A refusal, a 4xx or an
   ## `accepted: false` answer alike, is posted as one (`actionOutcomeOf`),
-  ## `missing` for a 404. No answer -- the connection failed, none came
-  ## within `actionTimeoutMs`, or one nobody can read -- or a 5xx
+  ## `missing` for a 404, and so is a request that never left (the name
+  ## lookup or the connection failed: `was not sent`). No answer -- the
+  ## connection failed after the request was sent, none came within
+  ## `actionTimeoutMs`, or one nobody can read -- or a 5xx
   ## (`unconfirmedStatus`) is posted `unconfirmed`: the server may have
   ## applied it. A request the host must not send (`checkActionRequest`) is
   ## refused unsent.
@@ -511,9 +546,12 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
     request.body, headers)
   let (names, values) = carried.headerArrays
   let target = follower
-  let answered = proc(status: int; body, error: cstring) =
+  let answered = proc(status: int; body, error: cstring; sent: bool) =
     var message = HostMessage(kind: hmActionAnswer, loadId: request.id)
-    if status == 0:
+    if status == 0 and not sent:
+      # Not applied: a refusal, never unconfirmed.
+      message.text = "the " & request.what & " was not sent: " & $error
+    elif status == 0:
       message.text = "the " & request.what & " was not answered: " & $error
       message.unconfirmed = true
     else:
@@ -535,7 +573,7 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
         message.text = failure.msg
         message.unconfirmed = true
     target.send message
-  nodeFetchText(cstring request.httpMethod, cstring carried.url, names, values,
+  nodeFetchWrite(cstring request.httpMethod, cstring carried.url, names, values,
     cstring request.body, answered, follower.actionTimeoutMs)
 
 # ---------------------------------------------------------------------------

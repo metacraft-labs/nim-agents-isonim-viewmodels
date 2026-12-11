@@ -8,7 +8,7 @@
 ## B's `InboxVM`. A write carries its request id as `Idempotency-Key`; one
 ## whose answer never comes is unconfirmed once the follower's timeout
 ## passes, and so is one answered with a 5xx, never refused; a 4xx is a
-## refusal.
+## refusal, and so is a write whose connection is refused, which never left.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -37,6 +37,7 @@
 import std/[json, monotimes, os, sequtils, strutils, tables, times, unittest]
 import isonim/core/[owner, signals]
 import nim_agents/agent_harbor/inbox_cursor
+from nim_agent_harbor/testing/real_server import freePort
 import nim_agents_isonim_viewmodels
 import nim_agents_isonim_viewmodels/agent_harbor/host_fed_source
 import ./support/[fake_inbox_server, node_probe]
@@ -267,6 +268,27 @@ suite "NodeHarborFollower: an action's request id (fake server)":
         check answers[2].text == "Agent Harbor refused the stop-session " &
           "(HTTP 409, session_not_running): the session is not running"
       check actionKeysSeen() == @[key, key, key]
+
+  test "a write whose connection is refused never left: refused, never unconfirmed":
+    needsNode:
+      # Nothing listens at the address: the request never leaves, so Agent
+      # Harbor cannot have applied it, and a fresh press may send it anew.
+      let probe = startProbePiped("http://127.0.0.1:" & $freePort().int, "",
+                                  readTimeoutMs = 2_000)
+      defer: probe.stop()
+      probe.command("action " & encodeActionRequest(HostActionRequest(id: 1,
+        httpMethod: "POST", path: "/api/v1/sessions/s-item-a/stop",
+        what: "stop-session", idempotencyKey: "6f1c2d3e-0000-4000-8000-00000000000e")))
+      check probe.waitFor(proc(m: seq[HostMessage]): bool =
+        m.inboxOf(hmActionAnswer).len >= 1, seconds = 15)
+      let answers = probe.messages.inboxOf(hmActionAnswer)
+      check answers.len == 1
+      if answers.len == 1:
+        check answers[0].loadId == 1
+        check not answers[0].ok and not answers[0].missing
+        check not answers[0].unconfirmed
+        check answers[0].text.startsWith(
+          "the stop-session was not sent: connect ECONNREFUSED 127.0.0.1:")
 
 suite "two windows on one follower stay on one walk":
   test "a step taken in window A is followed by window B's InboxVM":

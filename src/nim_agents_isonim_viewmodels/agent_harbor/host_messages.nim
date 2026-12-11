@@ -31,10 +31,11 @@
 ## which the host sends as the `Idempotency-Key` header) and asks the host
 ## to send it; the host adds the server and its credentials, sends it, and
 ## answers with `hmActionAnswer` by that id: `ok` and the receipt's words,
-## or the refusal, `missing` for a 404, or `unconfirmed` when no answer came
-## back (the connection failed, or none came within the write's timeout) or
-## the answer was a 5xx, which does not say whether the write was applied
-## (`unconfirmedStatus`). A request whose path is not under `/api/v1/`,
+## or the refusal (a request that never left, its connection not made, is
+## one too), `missing` for a 404, or `unconfirmed` when no answer came back
+## after it was sent (the connection failed, or none came within the
+## write's timeout) or the answer was a 5xx, which does not say whether the
+## write was applied (`unconfirmedStatus`). A request whose path is not under `/api/v1/`,
 ## whose method is not `POST` or `PUT`, or whose request id is no header
 ## value, is refused when it is read, so a window cannot make the host send
 ## anything else with its key.

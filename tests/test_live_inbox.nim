@@ -3,7 +3,8 @@
 ## a second front-end on the same cursor follows a step made in the first,
 ## and a server without the inbox stream says so once. A write carries its
 ## request id as `Idempotency-Key`; a 5xx answer, or none within the
-## transport's deadline, is not confirmed, and a 4xx is refused.
+## transport's deadline, is not confirmed, and a 4xx is refused, as is a
+## write whose connection is refused, which never left.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -226,6 +227,23 @@ suite "LiveDataSource: a write's request id and its answer (fake server)":
       check answers[0].error.splitLines()[0] ==
         "the stop-session was not answered: Harbor control request deadline exceeded"
     check actionKeysSeen() == @[key]
+
+  test "a write whose connection is refused never left: refused, never unconfirmed":
+    # Nothing listens at the address: the request never leaves, so Agent
+    # Harbor cannot have applied it, and a fresh press may send it anew.
+    let source = newLiveDataSource("http://127.0.0.1:" & $freePort().int,
+                                   readTimeoutMs = 2_000)
+    defer: source.close()
+    var answers: seq[DataResult[ActionReceipt]]
+    let collect = proc(answer: DataResult[ActionReceipt]) = answers.add answer
+    source.submitAction(stopSession("s-item-a"), collect,
+                        "6f1c2d3e-0000-4000-8000-00000000000f")
+    check [source].pumpUntil(proc(): bool = answers.len >= 1)
+    check answers.len == 1
+    if answers.len == 1:
+      check not answers[0].ok and not answers[0].missing
+      check not answers[0].unconfirmed
+      check answers[0].error == "the stop-session was not sent: Connection refused"
 
 let binary = serverBinary()
 

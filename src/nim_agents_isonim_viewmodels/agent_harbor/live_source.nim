@@ -125,9 +125,10 @@ type
     mkSessionAgain ## a followed session's stream reconnected and is read
                    ## again from its start: `text` is the history's new count
     mkActionAnswer ## an action was answered (`loadId` is the action's): `ok`,
-                   ## then `text` is the receipt's message or the refusal;
-                   ## `missing` for a 404; `unconfirmed` when no answer came
-                   ## back, or a 5xx (`text` says which)
+                   ## then `text` is the receipt's message or the refusal
+                   ## (one never sent too); `missing` for a 404;
+                   ## `unconfirmed` when no answer came back after it was
+                   ## sent, or a 5xx (`text` says which)
 
   Message = object
     kind: MessageKind
@@ -644,14 +645,31 @@ proc sendPosts(args: LoadArgs) =
     if not shared.stopping:
       shared.post message
 
+when defined(windows):
+  const unsentCodes = [10061'i32, 10065, 10051]
+    ## WSAECONNREFUSED, WSAEHOSTUNREACH, WSAENETUNREACH
+else:
+  from std/posix import ECONNREFUSED, EHOSTUNREACH, ENETUNREACH
+
+proc neverSent(error: ref CatchableError): bool =
+  ## Whether a transport's error says the request never left: the
+  ## connection to the server could not be made (refused, or no route to
+  ## it), so the write cannot have been applied. Any other error may come
+  ## after the request was sent.
+  if not (error of OSError): return false
+  let code = (ref OSError)(error).errorCode.int32
+  when defined(windows): code in unsentCodes
+  else: code == ECONNREFUSED or code == EHOSTUNREACH or code == ENETUNREACH
+
 proc sendAction(args: LoadArgs) =
   ## An action worker: sends the action's request and posts the answer. A
   ## refusal, a 4xx or an `accepted: false` answer alike, is posted as one
-  ## (`actionOutcomeOf`), never as accepted. No answer at all (the
-  ## connection failed, or none came within the transport's timeout), or a
-  ## 5xx (`unconfirmedStatus`), is posted as unconfirmed: the server may
-  ## have applied the action, and its Retry sends it again under the same
-  ## `Idempotency-Key`.
+  ## (`actionOutcomeOf`), never as accepted, and so is a request that never
+  ## left (`neverSent`: `was not sent`). No answer at all (the connection
+  ## failed after the request was sent, or none came within the
+  ## transport's timeout), or a 5xx (`unconfirmedStatus`), is posted as
+  ## unconfirmed: the server may have applied the action, and its Retry
+  ## sends it again under the same `Idempotency-Key`.
   var message = Message(kind: mkActionAnswer, loadId: args.loadId)
   try:
     let answer = actionOutcomeOf(
@@ -667,8 +685,13 @@ proc sendAction(args: LoadArgs) =
       message.text = refused.msg
       message.missing = refused.status == 404
   except CatchableError as error:
-    message.text = "the " & args.what & " was not answered: " & error.msg
-    message.unconfirmed = true
+    if error.neverSent:
+      # Not applied: a refusal, never unconfirmed.
+      message.text = "the " & args.what & " was not sent: " &
+        osErrorMsg(OSErrorCode((ref OSError)(error).errorCode))
+    else:
+      message.text = "the " & args.what & " was not answered: " & error.msg
+      message.unconfirmed = true
   if not args.shared.stopping:
     args.shared.post message
 
