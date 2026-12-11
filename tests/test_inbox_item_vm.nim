@@ -885,3 +885,40 @@ suite "the write contract: a request id per action":
       check recording.sent == @[action]
       check tracker.statusOf(action.targetOf) == astConfirmed
       disposeRoot()
+
+  test "a stream reset keeps an action that is not confirmed: the item's new page offers its Retry, under its first id":
+    createRoot proc(disposeRoot: proc()) =
+      let source = ScriptedActionSource(inboxFixture("populated"))
+      source.script.setRule(oaDecidePermission, neverAnswered())
+      let inbox = newInboxVM(source, showPages = true)
+      inbox.load()
+      check inbox.next()
+      check inbox.current.val.id == PermissionItem
+      check inbox.page.choosePermission("reject_once")
+      # Not applied, and no answer within the write's timeout.
+      source.script.loseAnswer(0, "no answer within 30 s")
+      check inbox.page.phase == ppNotConfirmed
+      check source.keys.len == 1
+      # The stream resets, as it does after the reconnect that lost the
+      # answer: the inbox reads everything again and opens a new page of the
+      # item. Agent Harbor may yet have applied the decision, so it keeps its
+      # state and its request id.
+      let before = inbox.page
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "reconnected")))
+      check inbox.current.val.id == PermissionItem
+      let page = inbox.page
+      check not page.isNil and page != before
+      check page.phase == ppNotConfirmed
+      check page.phaseText == "Not confirmed: no answer within 30 s"
+      check page.canRetry
+      source.script.setRule(oaDecidePermission, confirmed())
+      check page.retry()
+      check source.keys.len == 2
+      check source.keys[1] == source.keys[0]
+      check source.record[1] == source.record[0]
+      check page.phase == ppAnswered
+      # What a reset voids still goes: a settled answer is forgotten.
+      discard source.resetSubscribers.broadcast(success(StreamReset(reason: "again")))
+      check inbox.page.phase == ppIdle
+      inbox.dispose()
+      disposeRoot()

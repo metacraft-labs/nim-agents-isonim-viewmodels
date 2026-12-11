@@ -55,7 +55,8 @@
 ## `HostActionRequest` (built by its `HostFedDataSource` with no key) with
 ## the follower's server and credentials and the action's request id as
 ## its `Idempotency-Key`, and posts `hmActionAnswer` with its id
-## (`unconfirmed` when no answer came within `actionTimeoutMs`).
+## (`unconfirmed` when no answer came within `actionTimeoutMs`, or the
+## answer was a 5xx).
 ##
 ## Every message goes to the `HostPost` callback, on Node's event loop; the
 ## host forwards each to its windows (over IPC, as `encodeHostMessage`
@@ -486,12 +487,13 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
   ## credentials, and its request id as the `Idempotency-Key` header, and
   ## posts the answer as an `hmActionAnswer` carrying `request.id`. Each
   ## action goes at once, never behind another, so a stop does not wait for
-  ## the instruction it may be stopping. A refusal, an error status or an
+  ## the instruction it may be stopping. A refusal, a 4xx or an
   ## `accepted: false` answer alike, is posted as one (`actionOutcomeOf`),
   ## `missing` for a 404. No answer -- the connection failed, none came
-  ## within `actionTimeoutMs`, or one nobody can read -- is posted
-  ## `unconfirmed`: the server may have applied it. A request the host must
-  ## not send (`checkActionRequest`) is refused unsent.
+  ## within `actionTimeoutMs`, or one nobody can read -- or a 5xx
+  ## (`unconfirmedStatus`) is posted `unconfirmed`: the server may have
+  ## applied it. A request the host must not send (`checkActionRequest`) is
+  ## refused unsent.
   if follower.closed: return
   try:
     checkActionRequest(request)
@@ -520,8 +522,14 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
           HttpResponse(status: status, body: $body), request.what))
         message.ok = true
       except HarborActionRefused as refused:
-        message.text = refused.msg
-        message.missing = refused.status == 404
+        if unconfirmedStatus(refused.status):
+          # A 5xx does not say whether the write was applied.
+          message.text = unconfirmedWords(request.what, refused.status,
+                                          refused.reason, refused.detail)
+          message.unconfirmed = true
+        else:
+          message.text = refused.msg
+          message.missing = refused.status == 404
       except HarborError as failure:
         # A 2xx answer nobody can read: applied, perhaps; not confirmed.
         message.text = failure.msg

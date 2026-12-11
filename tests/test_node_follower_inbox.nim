@@ -5,9 +5,10 @@
 ## at a time, in the order asked; the inbox stream's frames are posted as
 ## sent; a server without the stream is said once. Two windows on the one
 ## follower stay on one walk: a step taken in window A is followed by window
-## B's `InboxVM`. A write carries its request id as `Idempotency-Key`, and
-## one whose answer never comes is unconfirmed once the follower's timeout
-## passes, never refused.
+## B's `InboxVM`. A write carries its request id as `Idempotency-Key`; one
+## whose answer never comes is unconfirmed once the follower's timeout
+## passes, and so is one answered with a 5xx, never refused; a 4xx is a
+## refusal.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -15,9 +16,9 @@
 ##   Harbor build serves the inbox stream or the cursor routes yet (`ah`
 ##   0.6.17 answers both 404), so nothing real can answer a press; the module
 ##   header says what it serves. These cases move to a real server when one
-##   serves the routes. The write's case uses the fake's stop, which keeps
-##   the `Idempotency-Key` each write came with and can hold its answer
-##   back.
+##   serves the routes. The writes' cases use the fake's stop, which keeps
+##   the `Idempotency-Key` each write came with, can hold its answer back,
+##   and answers with the status and body a case sets.
 ## - The windows' host here is this test: it hands each message the follower
 ##   posts to the windows as the desktop app's hub does (stream messages to
 ##   every window, a read's or a press's answer to the window that asked,
@@ -227,6 +228,45 @@ suite "NodeHarborFollower: an action's request id (fake server)":
       check probe.waitFor(proc(m: seq[HostMessage]): bool =
         m.inboxOf(hmActionAnswer).len >= 3, seconds = 15)
       check actionKeysSeen() == @[key, key, ""]
+
+  test "a 5xx answer to a write is not confirmed, never refused; a 4xx is refused":
+    needsNode:
+      let fake = startFake()
+      defer: fake.stop()
+      let probe = startProbePiped(fake.baseUrl, "", readTimeoutMs = 2_000)
+      defer: probe.stop()
+      const key = "6f1c2d3e-0000-4000-8000-00000000000b"
+      # A 5xx says nothing of whether Agent Harbor applied the stop (a
+      # gateway's 504 may come after the server took it); a 409 refuses it.
+      let replies = [
+        (503, """{"status":503,"title":"Service Unavailable",""" &
+              """"detail":"the executor did not answer"}""", "application/problem+json"),
+        (504, "upstream timed out", "text/plain"),
+        (409, """{"reason":"session_not_running",""" &
+              """"message":"the session is not running"}""", "application/json")]
+      for i, reply in replies:
+        answerStops(reply[0], reply[1], reply[2])
+        probe.command("action " & encodeActionRequest(HostActionRequest(id: i + 1,
+          httpMethod: "POST", path: "/api/v1/sessions/s-item-a/stop",
+          what: "stop-session", idempotencyKey: key)))
+        let want = i + 1
+        check probe.waitFor(proc(m: seq[HostMessage]): bool =
+          m.inboxOf(hmActionAnswer).len >= want, seconds = 15)
+      let answers = probe.messages.inboxOf(hmActionAnswer)
+      check answers.len == 3
+      if answers.len == 3:
+        check answers[0].loadId == 1
+        check not answers[0].ok and not answers[0].missing
+        check answers[0].unconfirmed
+        check answers[0].text ==
+          "Agent Harbor answered the stop-session with HTTP 503: the executor did not answer"
+        check not answers[1].ok and answers[1].unconfirmed
+        check answers[1].text ==
+          "Agent Harbor answered the stop-session with HTTP 504: upstream timed out"
+        check not answers[2].ok and not answers[2].unconfirmed
+        check answers[2].text == "Agent Harbor refused the stop-session " &
+          "(HTTP 409, session_not_running): the session is not running"
+      check actionKeysSeen() == @[key, key, key]
 
 suite "two windows on one follower stay on one walk":
   test "a step taken in window A is followed by window B's InboxVM":

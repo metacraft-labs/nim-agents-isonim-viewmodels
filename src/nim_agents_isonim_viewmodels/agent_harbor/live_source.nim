@@ -127,7 +127,7 @@ type
     mkActionAnswer ## an action was answered (`loadId` is the action's): `ok`,
                    ## then `text` is the receipt's message or the refusal;
                    ## `missing` for a 404; `unconfirmed` when no answer came
-                   ## back (`text` says why)
+                   ## back, or a 5xx (`text` says which)
 
   Message = object
     kind: MessageKind
@@ -646,11 +646,12 @@ proc sendPosts(args: LoadArgs) =
 
 proc sendAction(args: LoadArgs) =
   ## An action worker: sends the action's request and posts the answer. A
-  ## refusal, an error status or an `accepted: false` answer alike, is
-  ## posted as one (`actionOutcomeOf`), never as accepted. No answer at all
-  ## (the connection failed, or none came within the transport's timeout)
-  ## is posted as unconfirmed: the server may have applied the action, and
-  ## its Retry sends it again under the same `Idempotency-Key`.
+  ## refusal, a 4xx or an `accepted: false` answer alike, is posted as one
+  ## (`actionOutcomeOf`), never as accepted. No answer at all (the
+  ## connection failed, or none came within the transport's timeout), or a
+  ## 5xx (`unconfirmedStatus`), is posted as unconfirmed: the server may
+  ## have applied the action, and its Retry sends it again under the same
+  ## `Idempotency-Key`.
   var message = Message(kind: mkActionAnswer, loadId: args.loadId)
   try:
     let answer = actionOutcomeOf(
@@ -658,8 +659,13 @@ proc sendAction(args: LoadArgs) =
     message.ok = true
     message.text = actionReceiptWords(answer)
   except HarborActionRefused as refused:
-    message.text = refused.msg
-    message.missing = refused.status == 404
+    if unconfirmedStatus(refused.status):
+      message.text = unconfirmedWords(args.what, refused.status,
+                                      refused.reason, refused.detail)
+      message.unconfirmed = true
+    else:
+      message.text = refused.msg
+      message.missing = refused.status == 404
   except CatchableError as error:
     message.text = "the " & args.what & " was not answered: " & error.msg
     message.unconfirmed = true

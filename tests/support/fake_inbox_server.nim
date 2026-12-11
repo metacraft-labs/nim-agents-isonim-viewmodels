@@ -13,12 +13,14 @@
 ## are the published contract's (`InboxCursorPosition`, `InboxCursorAhead`). The tests move to a
 ## real server when one serves the routes.
 ##
-## For the follower's writes it also takes a session's stop
-## (`POST /api/v1/sessions/{id}/stop`), answering it with an empty object
+## For the transports' writes it also takes a session's stop
+## (`POST /api/v1/sessions/{id}/stop`), answering it with an empty object or
+## with the status and body a test sets (`answerStops`, a 5xx or a refusal)
 ## and keeping the `Idempotency-Key` each came with (`actionKeysSeen`), and
 ## can leave a stop unanswered (`holdActions`): what shows the key a write
-## carried, and a write whose answer never comes back, without a server
-## that reports the one or holds the other on request.
+## carried, and a write whose answer never comes back or says nothing of
+## whether it was applied, without a server that reports the key or answers
+## so on request.
 
 import std/[asyncdispatch, asynchttpserver, asyncnet, atomics, json, locks,
             net, os, strutils]
@@ -41,6 +43,8 @@ var
   inboxReads: int              ## guarded by stateLock: reads answered
   actionKeys: seq[string]      ## guarded by stateLock: each stop's
                                ## `Idempotency-Key` ("" for none)
+  stopAnswer: tuple[status: int, body, contentType: string]
+    ## guarded by stateLock: what a stop is answered with (status 0: 200 `{}`)
   holdPosts*: Atomic[bool]
   holdActions*: Atomic[bool]
     ## True: a stop is never answered (until the fake stops).
@@ -149,7 +153,13 @@ proc handle(req: Request) {.async, gcsafe.} =
       while holdActions.load and not stopServer.load:
         await sleepAsync(5)
       if stopServer.load: return
-      await req.respond(Http200, "{}", json)
+      var answer: tuple[status: int, body, contentType: string]
+      withLock stateLock: answer = stopAnswer
+      if answer.status == 0:
+        await req.respond(Http200, "{}", json)
+      else:
+        await req.respond(HttpCode(answer.status), answer.body,
+                          newHttpHeaders([("Content-Type", answer.contentType)]))
     else:
       await req.respond(Http404, "{\"status\":404,\"detail\":\"API route not found\"}", json)
 
@@ -177,6 +187,7 @@ proc startFake*(): FakeHarbor =
     postBodies = @[]
     inboxReads = 0
     actionKeys = @[]
+    stopAnswer = (0, "", "")
   holdPosts.store(false)
   holdActions.store(false)
   stopServer.store(false)
@@ -202,3 +213,8 @@ proc posted*(): seq[JsonNode] =
 proc actionKeysSeen*(): seq[string] =
   ## The `Idempotency-Key` of each stop received, in order ("" for none).
   withLock stateLock: result = actionKeys
+
+proc answerStops*(status: int; body = ""; contentType = "application/json") =
+  ## Every stop received from now on is answered with `status` and `body`
+  ## (`status` 0: `200 {}`, as at the start).
+  withLock stateLock: stopAnswer = (status, body, contentType)

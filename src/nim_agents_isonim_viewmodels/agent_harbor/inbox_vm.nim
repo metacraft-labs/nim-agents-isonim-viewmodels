@@ -42,7 +42,8 @@
 ##
 ## What the data puts in (the snapshot, the cursor, the operator's own
 ## answer awaiting auto-switch, the item pages) is cleared on `restart`; what the reader
-## sets (auto-switch, typing) is kept.
+## sets (auto-switch, typing) is kept, and so is an action not confirmed:
+## a new page of its item offers its Retry, under its request id.
 ##
 ## **Reads.** Every read of the inbox with the cursor -- the load's, and a
 ## reread on a notice or after a refused post -- is one async value
@@ -546,8 +547,9 @@ proc load*(vm: InboxVM) =
 
 proc restart*(vm: InboxVM) =
   ## Starts over, as after a source's reset: the inbox, the cursor, the
-  ## operator's answered items and the settled actions are dropped and load
-  ## again; auto-switch and typing are kept.
+  ## operator's answered items and the confirmed or failed actions are
+  ## dropped and load again; auto-switch, typing and the actions not
+  ## confirmed (with their request ids, for their Retry) are kept.
   vm.snapshot = InboxSnapshot()
   vm.current.val = InboxItemRef()
   vm.fast = newCursor()

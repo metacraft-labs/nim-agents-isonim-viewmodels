@@ -85,7 +85,7 @@
 ## (`submitAction`'s `idempotencyKey`, made by `ActionTracker`), which a
 ## source that reaches a server sends as the write's `Idempotency-Key`; the
 ## answer is a receipt, a refusal, or `unconfirmed`: the action was sent and
-## its answer was lost, so the server may have applied it.
+## its answer was lost, or was a 5xx, so the server may have applied it.
 ##
 ## **The inbox cursor.** Previous and Next walk a cursor the server keeps
 ## (`POST /api/v1/inbox/cursors/{name}/next` and `/prev`), and a press never
@@ -136,7 +136,8 @@ type
     unconfirmed*: bool
       ## With `ok` false, the answer to a write (`submitAction`): it was sent
       ## and its answer was lost -- the connection failed, or no answer came
-      ## within the write's timeout -- so the server may have applied it. A
+      ## within the write's timeout -- or was a 5xx, which does not say
+      ## whether the write was applied; so the server may have applied it. A
       ## view says `Not confirmed`, not that the server refused it, and its
       ## Retry sends the same action under the same request id.
 
@@ -380,7 +381,7 @@ proc missingResult*[T](reason: string): DataResult[T] =
 proc unconfirmedResult*[T](reason: string): DataResult[T] =
   ## The answer for a write that was sent and whose answer was lost
   ## (`unconfirmed`): `reason` says how (the connection failed, no answer
-  ## came in time).
+  ## came in time, a 5xx).
   DataResult[T](ok: false, error: reason, unconfirmed: true)
 
 proc unsupported(source: AgentHarborDataSource; what: string): string =
@@ -727,7 +728,7 @@ method submitAction*(source: AgentHarborDataSource; action: OperatorAction;
   ## as the request's `Idempotency-Key` header, so the server applies one id
   ## at most once and a retried write is never applied twice. The answer is
   ## a receipt, a refusal (the server refused it, or it was never sent), or
-  ## `unconfirmed` (it was sent and its answer was lost).
+  ## `unconfirmed` (it was sent and its answer was lost, or was a 5xx).
   ##
   ## The base hands the action to `submitAction(action, done)`, without the
   ## id: a source that knows no request id still answers every action, and

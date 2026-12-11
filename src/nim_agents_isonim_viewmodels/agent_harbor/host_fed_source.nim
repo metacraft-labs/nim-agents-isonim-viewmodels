@@ -66,7 +66,7 @@
 ##   `Idempotency-Key`), and asks the host to send it; it answers when the
 ##   host's `hmActionAnswer` for that id is delivered: a receipt, or a
 ##   failure with the host's reason (`missing` for a 404, `unconfirmed` when
-##   no answer came back), never a success for a refusal.
+##   no answer came back or it was a 5xx), never a success for a refusal.
 ##   An action the window does not send asks nothing and answers a failure
 ##   naming it on the next `tick` or `deliver`. The receipt keeps the action
 ##   with its secrets forgotten; a sudo password travels only in the request.

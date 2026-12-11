@@ -32,10 +32,12 @@
 ## to send it; the host adds the server and its credentials, sends it, and
 ## answers with `hmActionAnswer` by that id: `ok` and the receipt's words,
 ## or the refusal, `missing` for a 404, or `unconfirmed` when no answer came
-## back (the connection failed, or none came within the write's timeout). A
-## request whose path is not under `/api/v1/`, whose method is not `POST`
-## or `PUT`, or whose request id is no header value, is refused when it is
-## read, so a window cannot make the host send anything else with its key.
+## back (the connection failed, or none came within the write's timeout) or
+## the answer was a 5xx, which does not say whether the write was applied
+## (`unconfirmedStatus`). A request whose path is not under `/api/v1/`,
+## whose method is not `POST` or `PUT`, or whose request id is no header
+## value, is refused when it is read, so a window cannot make the host send
+## anything else with its key.
 ##
 ## The text is one JSON object per message. Pure: native and JavaScript.
 
@@ -74,7 +76,8 @@ type
                                       ## the window's request id): `ok`, then
                                       ## `text` is the receipt's words or the
                                       ## refusal; `missing` for a 404;
-                                      ## `unconfirmed` when no answer came
+                                      ## `unconfirmed` when no answer came,
+                                      ## or a 5xx
 
   HostMessage* = object
     kind*: HostMessageKind
@@ -87,8 +90,9 @@ type
     follow*: int            ## which of the window's follows of it
     missing*: bool          ## `hmSessionCount`: the server has no such session;
                             ## `hmActionAnswer`: the refusal was a 404
-    unconfirmed*: bool      ## `hmActionAnswer`: sent, and no answer came back
-                            ## (`text` says why): it may have been applied
+    unconfirmed*: bool      ## `hmActionAnswer`: sent, and no answer came back,
+                            ## or a 5xx (`text` says which): it may have been
+                            ## applied
 
   HostActionRequest* = object
     ## An action's request as a window asks its host to send it: everything
@@ -249,6 +253,22 @@ proc actionReceiptWords*(answer: JsonNode): string =
     "accepted by Agent Harbor (delivery " & state.getStr() & ")"
   else:
     "accepted by Agent Harbor"
+
+proc unconfirmedStatus*(status: int): bool =
+  ## Whether an error status leaves a write not confirmed rather than
+  ## refused: a 5xx -- the server's own failure, or a gateway's 502, 503 or
+  ## 504 in front of it -- does not say whether the write was applied before
+  ## it failed. It is answered `unconfirmed`, so its Retry sends the write
+  ## again under the same request id and a second press does not send it
+  ## under a new one. A 4xx is a refusal. The same on every host.
+  status >= 500
+
+proc unconfirmedWords*(what: string; status: int; reason, detail: string): string =
+  ## A 5xx answer to a write, in a few words, the same from every host: the
+  ## status, then the reason and the message the server gave, if any.
+  result = "Agent Harbor answered the " & what & " with HTTP " & $status
+  if reason.len > 0: result.add " (" & reason & ")"
+  if detail.len > 0: result.add ": " & detail
 
 proc decodeActionRequest*(text: string): HostActionRequest =
   ## The request a text carries; raises `ValueError` naming what is wrong,

@@ -10,9 +10,9 @@
 ## reason when it refused the action or could not send it, and
 ## `not confirmed` with the reason when the action was sent and its answer
 ## was lost (the connection failed, or no answer came within the write's
-## timeout): Agent Harbor may have applied it. A source that never answers
-## leaves the action `submitting`. Nothing here decides that an action
-## worked.
+## timeout) or was a 5xx: Agent Harbor may have applied it, so a source's
+## restart (`clearSettled`) keeps it. A source that never answers leaves
+## the action `submitting`. Nothing here decides that an action worked.
 ##
 ## **A request id per action.** The tracker makes each action's request id
 ## once (`newRequestId`, a random UUID) and hands it to the source with the
@@ -395,11 +395,13 @@ proc isUnconfirmed*(tracker: ActionTracker; action: OperatorAction): bool =
   entry.status == astNotConfirmed and entry.action == cleared
 
 proc clearSettled*(tracker: ActionTracker) =
-  ## Forgets every settled action, keeping those still submitting: what a
-  ## source's restart voids.
+  ## Forgets every confirmed or failed action: what a source's restart
+  ## voids. Keeps those still submitting, and those not confirmed with
+  ## their request ids: Agent Harbor may have applied them, so after the
+  ## restart their Retry still sends the same write under the same id.
   var kept: seq[TrackedAction]
   for e in tracker.entries:
-    if e.status == astSubmitting: kept.add e
+    if e.status in {astSubmitting, astNotConfirmed}: kept.add e
   if kept.len != tracker.entries.len:
     tracker.entries = kept
     tracker.bump()

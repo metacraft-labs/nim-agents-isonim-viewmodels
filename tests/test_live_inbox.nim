@@ -1,7 +1,9 @@
 ## `LiveDataSource`'s inbox and its cursor, and `InboxVM` over it: a press
 ## switches before the server answers, the posts go out in the order pressed,
 ## a second front-end on the same cursor follows a step made in the first,
-## and a server without the inbox stream says so once.
+## and a server without the inbox stream says so once. A write carries its
+## request id as `Idempotency-Key`; a 5xx answer, or none within the
+## transport's deadline, is not confirmed, and a 4xx is refused.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -12,7 +14,10 @@
 ##   routes yet (`ah` 0.6.17 answers both 404), so nothing real can answer a
 ##   press; it holds a post back on request, the only way to show a press
 ##   that does not wait for its answer. Its cursor and `ahead` shapes are the
-##   published contract's (`InboxCursorPosition`, `InboxCursorAhead`).
+##   published contract's (`InboxCursorPosition`, `InboxCursorAhead`). The
+##   writes' cases use its session stop, which keeps the `Idempotency-Key`
+##   each came with and answers as the case sets (a 503, a refusal) or holds
+##   the answer back: no server reports the key or answers so on request.
 ##   These cases move to a real server when one serves the routes.
 ## - The last case runs against a real `ah server` (nim-agent-harbor's
 ##   `testing/real_server`): it is skipped, with the reason printed, when no
@@ -158,6 +163,69 @@ suite "LiveDataSource: the inbox and its cursor (fake server)":
     check "closed" in postError
     sleep(50)
     check posted().len == 0
+
+suite "LiveDataSource: a write's request id and its answer (fake server)":
+  test "a write carries its request id as Idempotency-Key; a 5xx answer is not confirmed, a 4xx refused":
+    let fake = startFake()
+    defer: fake.stop()
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000)
+    defer: source.close()
+    const key = "6f1c2d3e-0000-4000-8000-00000000000c"
+    var answers: seq[DataResult[ActionReceipt]]
+    let collect = proc(answer: DataResult[ActionReceipt]) = answers.add answer
+    # Answered; then a 503, which says nothing of whether Agent Harbor
+    # applied the stop; then a refusal.
+    let replies = [
+      (0, "", ""),
+      (503, """{"status":503,"detail":"the executor did not answer"}""",
+       "application/problem+json"),
+      (409, """{"reason":"session_not_running",""" &
+            """"message":"the session is not running"}""", "application/json")]
+    var answered: seq[bool]
+    for i, reply in replies:
+      answerStops(reply[0], reply[1], reply[2])
+      source.submitAction(stopSession("s-item-a"), collect, key)
+      let want = i + 1
+      answered.add [source].pumpUntil(proc(): bool = answers.len >= want)
+    check answered == @[true, true, true]
+    check answers.len == 3
+    if answers.len == 3:
+      check answers[0].ok
+      check not answers[1].ok and not answers[1].missing
+      check answers[1].unconfirmed
+      check answers[1].error ==
+        "Agent Harbor answered the stop-session with HTTP 503: the executor did not answer"
+      check not answers[2].ok and not answers[2].unconfirmed
+      check answers[2].error == "Agent Harbor refused the stop-session " &
+        "(HTTP 409, session_not_running): the session is not running"
+    check actionKeysSeen() == @[key, key, key]
+
+  test "a write whose answer never comes is not confirmed once the transport's deadline passes":
+    # The native transport's control deadline is 30 s (nim-agent-harbor's
+    # `nativeHarborTransport`), and the source has no other: this case waits
+    # it out.
+    let fake = startFake()
+    defer: fake.stop()
+    let source = newLiveDataSource(fake.baseUrl, readTimeoutMs = 2_000)
+    defer: source.close()
+    const key = "6f1c2d3e-0000-4000-8000-00000000000d"
+    var answers: seq[DataResult[ActionReceipt]]
+    let collect = proc(answer: DataResult[ActionReceipt]) = answers.add answer
+    holdActions.store(true)
+    source.submitAction(stopSession("s-item-a"), collect, key)
+    let answered = [source].pumpUntil(proc(): bool = answers.len >= 1,
+                                      timeoutMs = 45_000)
+    holdActions.store(false)
+    check answered
+    check answers.len == 1
+    if answers.len == 1:
+      check not answers[0].ok and not answers[0].missing
+      check answers[0].unconfirmed
+      # The reason's first line: a debug build's async code appends its
+      # traceback to the transport's message.
+      check answers[0].error.splitLines()[0] ==
+        "the stop-session was not answered: Harbor control request deadline exceeded"
+    check actionKeysSeen() == @[key]
 
 let binary = serverBinary()
 
