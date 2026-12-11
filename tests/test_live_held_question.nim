@@ -43,10 +43,15 @@
 ##
 ## What it needs, and how it fails without it (a skipped suite would read as
 ## a pass): the server (`ah` on PATH, or `AH_SERVER_BIN`), `mock-agent`
-## (`MOCK_AGENT_BIN`, or on PATH: `cargo build -p mock-agent --bin
-## mock-agent` in an agent-harbor checkout) and the scenario
+## (`MOCK_AGENT_BIN`, on PATH, or the workspace's agent-harbor build:
+## `ah/agent-harbor/target/{debug,release}/mock-agent` above this checkout,
+## from `cargo build -p mock-agent --bin mock-agent` there) and the scenario
 ## (`AH_SCENARIO_DIR`, or `ah/agent-harbor/tests/scenarios/e2e` in the
-## workspace holding this checkout). Each case fails, naming what is missing.
+## workspace holding this checkout). `MOCK_AGENT_BIN`, `AH_SCENARIO_DIR` and
+## `AH_SERVER_BIN` are also what Agent Harbor's CI test kit sets
+## (codetracer-pm spec/GUI/Agent-Harbor-Front-End.md, "The artefact").
+## Each case fails, naming each one that is missing and every place it was
+## looked for.
 ##
 ## Checks sit outside the reactive roots on purpose: a `check` inside a
 ## closure records its failure in a global and the case still reports OK, so
@@ -85,6 +90,33 @@ proc scenarioPath(): string =
     if parent == dir or parent.len == 0: return ""
     dir = parent
 
+proc workspaceAgentHarbor(rel: string): string =
+  ## `ah/agent-harbor/<rel>` in the nearest directory above this checkout
+  ## that has it; "" when none does.
+  var dir = currentSourcePath().parentDir
+  while true:
+    let candidate = dir / "ah" / "agent-harbor" / rel
+    if fileExists(candidate): return candidate
+    let parent = dir.parentDir
+    if parent == dir or parent.len == 0: return ""
+    dir = parent
+
+proc mockAgentPath(): string =
+  ## `mock-agent`: `MOCK_AGENT_BIN`, then `PATH` (`mockAgentBinary`), then the
+  ## workspace's agent-harbor build, release before debug; "" when none has
+  ## it. A `MOCK_AGENT_BIN` that names a missing or non-executable file is
+  ## refused, not passed over: whoever set it meant that binary, and falling
+  ## back would test a different one.
+  let named = getEnv("MOCK_AGENT_BIN")
+  if named.len > 0:
+    return (if fileExists(named) and fpUserExec in getFilePermissions(named): named
+            else: "")
+  result = mockAgentBinary()
+  if result.len == 0:
+    for profile in ["release", "debug"]:
+      result = workspaceAgentHarbor("target" / profile / "mock-agent")
+      if result.len > 0: return
+
 proc pumpUntil(source: LiveDataSource; done: proc(): bool;
                seconds = 60): bool =
   ## Pumps as a UI loop would until `done` holds or the deadline passes.
@@ -122,7 +154,7 @@ proc heldQuestion(events: seq[JsonNode]): JsonNode =
     else: discard
 
 let binary = serverBinary()
-let mockAgent = mockAgentBinary()
+let mockAgent = mockAgentPath()
 let scenario = scenarioPath()
 
 template needsHarness(body: untyped) =
@@ -130,7 +162,16 @@ template needsHarness(body: untyped) =
   if binary.len == 0:
     missing.add "the server: `ah` is not on PATH and AH_SERVER_BIN is unset"
   if mockAgent.len == 0:
-    missing.add "mock-agent: MOCK_AGENT_BIN is unset and it is not on PATH"
+    let named = getEnv("MOCK_AGENT_BIN")
+    if named.len > 0:
+      missing.add "mock-agent: MOCK_AGENT_BIN is set to " & named &
+        ", which is not an executable file (it is not looked for elsewhere " &
+        "while MOCK_AGENT_BIN is set)"
+    else:
+      missing.add "mock-agent: MOCK_AGENT_BIN is unset, it is not on PATH, " &
+        "and no ah/agent-harbor/target/{release,debug}/mock-agent is above " &
+        "this checkout (`cargo build -p mock-agent --bin mock-agent` in the " &
+        "workspace's agent-harbor)"
   if scenario.len == 0:
     missing.add ScenarioFile & ": AH_SCENARIO_DIR is unset and no " &
       "ah/agent-harbor checkout holds it"
