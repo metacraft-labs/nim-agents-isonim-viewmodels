@@ -69,7 +69,9 @@
 ##
 ## Opening a waiting session publishes it on `requestedSession` (with
 ## `requests` moving each time), which a host turns into activating, or
-## opening, the session's tab.
+## opening, the session's tab. An accepted launch does the same with the
+## first session its answer names (`ActionReceipt.sessionIds`): it adds no
+## line under the form, its session opens as a tab.
 ##
 ## Each waiting row carries its session's progress pie (`progress_pie`) and
 ## the pie's words; a front-end draws the words, and the pie where it draws
@@ -105,7 +107,7 @@ type
     inner: AgentHarborDataSource
     sent: proc()
       ## Hears each action as the composer sends it, before the answer.
-    answered: proc()
+    answered: proc(answer: DataResult[ActionReceipt])
 
   WaitingRow* = object
     ## One session that waits for the operator.
@@ -151,13 +153,14 @@ method submitAction*(source: LaunchAnswers; action: OperatorAction;
   if source.sent != nil: source.sent()
   source.inner.submitAction(action, proc(answer: DataResult[ActionReceipt]) =
     done(answer)
-    if after != nil: after(), idempotencyKey)
+    if after != nil: after(answer), idempotencyKey)
 
 method submitAction*(source: LaunchAnswers; action: OperatorAction;
                      done: ActionCallback) =
   source.submitAction(action, done, "")
 
 proc launching*(vm: ControlCenterVM): bool
+proc openSession*(vm: ControlCenterVM; id: string)
 
 proc launchTargets(title, manager: string): seq[RouteTarget] =
   ## What a launch from the control center can reach: the manager it goes
@@ -196,7 +199,7 @@ proc buildControlCenterVM(source: AgentHarborDataSource; listing: FleetListing;
       # sees what is being launched until Agent Harbor answers (the
       # composer folds a sent form; the control center keeps it).
       if target.launching: target.composer.optionsOpen.val = true
-    answers.answered = proc() =
+    answers.answered = proc(answer: DataResult[ActionReceipt]) =
       # The launch answered: keep the answer under the form and make the
       # form ready for the next one (the instruction kept on a failure).
       let d = target.composer.draft
@@ -222,6 +225,11 @@ proc buildControlCenterVM(source: AgentHarborDataSource; listing: FleetListing;
         f.goal = ""
         f.planPath = ""
         target.composer.updateInitiative(f)
+      if answer.ok and d.sentIntent == riLaunchTask and
+          answer.value.sessionIds.len > 0:
+        # An accepted launch opens its session as a tab (the first it
+        # names: a tab holding several is the host's to make).
+        target.openSession(answer.value.sessionIds[0])
       target.composer.optionsOpen.val = true
     vm.composer.chooseIntent(riLaunchTask)
     vm.composer.open()
@@ -400,7 +408,8 @@ proc chooseInitiative*(vm: ControlCenterVM; id: string) =
   vm.composer.setTargets(launchTargets(title, manager))
 
 proc openSession*(vm: ControlCenterVM; id: string) =
-  ## Asks the host to show a waiting session's tab.
+  ## Asks the host to show a session's tab: a waiting one, or the one an
+  ## accepted launch made.
   if id.len == 0: return
   vm.requestedSession.val = id
   vm.requests.val = vm.requests.val + 1

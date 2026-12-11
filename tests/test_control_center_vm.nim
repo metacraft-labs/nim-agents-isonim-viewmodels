@@ -1,8 +1,9 @@
 ## The control center's viewmodel (`ControlCenterVM`) and the gaze mark's
 ## (`GazeStatusVM`), native and JS: the Initiatives panel, the launch form
 ## and the waiting sessions composed over one source; a launch through the
-## chosen initiative's manager, its notice, and its session joining the
-## initiative as `queued` with the frame that introduces it; loading, error
+## chosen initiative's manager, its notice, the session its answer names
+## opening as a tab, and that session joining the initiative as `queued`
+## with the frame that introduces it; loading, error
 ## and an empty fleet; opening a waiting session; disposal; and the gaze
 ## mark's words, tooltip, pause key and the composer following it. Also the
 ## one listing per source (`FleetListing`) that the session tab strip, the
@@ -260,7 +261,7 @@ suite "a launch whose answer is lost":
     let source = fleet()
     let vm = center(source)
     vm.chooseInitiative("reliability")
-    actions.script.setRule(oaLaunchTask, answerLost(Lost, Notice))
+    actions.script.setRule(oaLaunchTask, answerLost(Lost, Notice, sessions = @["s-new"]))
     vm.fill("Add a 408 retry test")
     vm.composer.submit()
     check actions.record.len == 1
@@ -268,6 +269,7 @@ suite "a launch whose answer is lost":
     check actions.keys[0].len > 0                   # every write carries a request id
     check not vm.launching                          # the lock ends
     check vm.launchNotice == ("Not confirmed: " & Lost, true, false)
+    check vm.requests.val == 0                      # no session is known to open
     check vm.composer.text == "Add a 408 retry test"  # what was launched, to send again
     check vm.composer.canSend
     check vm.canRetry
@@ -279,6 +281,8 @@ suite "a launch whose answer is lost":
     check actions.keys[1] == actions.keys[0]
     check not vm.launching
     check vm.launchNotice == (Notice, false, false)
+    check vm.requestedSession.val == "s-new"        # the task's session opens
+    check vm.requests.val == 1
     check not vm.canRetry
     check not vm.retry()
     check actions.record.len == 2
@@ -326,15 +330,20 @@ suite "a launch whose answer is lost":
     check vm.canRetry
     vm.dispose()
 
-  test "control: an answered launch is confirmed at once, under an id of its own":
+  test "control: an answered launch opens its session, confirmed at once under an id of its own":
     let source = fleet()
     let vm = center(source)
+    # Agent Harbor answers with the task it made, naming its session.
+    actions.script.setRule(oaLaunchTask, confirmedWith(Notice, sessions = @["s-new"]))
     vm.chooseInitiative("reliability")
     vm.fill("Add a 503 retry test")
     vm.composer.submit()
     check not vm.launching
     check vm.launchNotice == (Notice, false, false)
     check not vm.canRetry
+    # It opens as a tab: the host is asked for the session the answer names.
+    check vm.requestedSession.val == "s-new"
+    check vm.requests.val == 1
     # Its session comes with the frame that introduces it, in its initiative.
     let launched = session("s-new", "Add a 503 retry test", "reliability", status = fsQueued)
     discard source.sendFrame(FleetFrame(kind: ffSession, session: launched))
@@ -344,11 +353,14 @@ suite "a launch whose answer is lost":
         for item in row.sessions:
           if item.id == "s-new": queued = item.attention == saQueued
     check queued
+    # An answer that names no session opens none.
+    actions.script.setRule(oaLaunchTask, confirmedWith(Notice))
     vm.fill("Add a 504 retry test")
     vm.composer.submit()
     check actions.keys.len == 2
     check actions.keys[0].len > 0 and actions.keys[1].len > 0
     check actions.keys[1] != actions.keys[0]        # a new launch, a new id
+    check vm.requests.val == 1
     vm.dispose()
 
 suite "states":

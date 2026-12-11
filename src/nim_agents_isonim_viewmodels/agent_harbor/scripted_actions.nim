@@ -69,6 +69,8 @@ type
       ## rrFailed: the error the source answers; rrLost: why the answer was lost
     message*: string
       ## rrConfirmed / rrLost: what the receipt says, if anything
+    sessions*: seq[string]
+      ## rrConfirmed / rrLost: the sessions the receipt names (a launch's)
 
   PendingAction* = object
     action*: OperatorAction   ## its secrets forgotten
@@ -97,17 +99,20 @@ proc newActionScript*(rules: openArray[(OperatorActionKind, ActionRule)] = []): 
   for r in rules: result.rules.add r
 
 proc confirmed*(): ActionRule = ActionRule(receipt: rrConfirmed)
-proc confirmedWith*(message: string): ActionRule =
-  ## Confirmed, with what the server says back (a launch's notice).
-  ActionRule(receipt: rrConfirmed, message: message)
+proc confirmedWith*(message: string; sessions: seq[string] = @[]): ActionRule =
+  ## Confirmed, with what the server says back (a launch's notice) and the
+  ## sessions it names (a launch's).
+  ActionRule(receipt: rrConfirmed, message: message, sessions: sessions)
 proc failedWith*(reason: string): ActionRule = ActionRule(receipt: rrFailed, reason: reason)
 proc neverAnswered*(): ActionRule = ActionRule(receipt: rrNever)
-proc answerLost*(reason: string; message = ""): ActionRule =
-  ## Applied, as `confirmedWith(message)`, and its answer lost for `reason`
-  ## (the connection failed, or no answer came in time): the action is not
-  ## confirmed. Sent again under its request id, it is answered with the
-  ## receipt it would have had, and applied once.
-  ActionRule(receipt: rrLost, reason: reason, message: message)
+proc answerLost*(reason: string; message = "";
+                 sessions: seq[string] = @[]): ActionRule =
+  ## Applied, as `confirmedWith(message, sessions)`, and its answer lost for
+  ## `reason` (the connection failed, or no answer came in time): the action
+  ## is not confirmed. Sent again under its request id, it is answered with
+  ## the receipt it would have had, and applied once.
+  ActionRule(receipt: rrLost, reason: reason, message: message,
+             sessions: sessions)
 
 proc ruleFor*(script: ActionScript; kind: OperatorActionKind): ActionRule =
   for (k, rule) in script.rules:
@@ -142,7 +147,8 @@ proc answer(script: ActionScript; rule: ActionRule; action: OperatorAction;
   ## secrets, in `pending`, for `settle` or `loseAnswer`.
   var kept = action
   kept.clearSecrets()
-  let receipt = ActionReceipt(action: kept, message: rule.message)
+  let receipt = ActionReceipt(action: kept, message: rule.message,
+                              sessionIds: rule.sessions)
   case rule.receipt
   of rrConfirmed:
     if key.len > 0: script.applied[key] = receipt

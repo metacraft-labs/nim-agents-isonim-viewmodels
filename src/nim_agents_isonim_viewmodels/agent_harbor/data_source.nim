@@ -229,6 +229,10 @@ type
     ## secrets forgotten) and what the source said.
     action*: OperatorAction
     message*: string
+    sessionIds*: seq[string]
+      ## The sessions the answer names, in its order: a launch's, the
+      ## sessions its task made, each of which opens as a tab; none for any
+      ## other action.
 
   ReviewCallback* = proc(answer: DataResult[TaskReview]) {.closure.}
   SessionDiffCallback* = proc(answer: DataResult[SessionDiff]) {.closure.}
