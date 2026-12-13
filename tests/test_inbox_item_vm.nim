@@ -588,6 +588,11 @@ suite "the viewing heartbeat":
 type RecordingSource = ref object of AgentHarborDataSource
   detail: InboxItemDetail
   sent: seq[OperatorAction]
+  decides: bool  ## whether it decides approval requests (a decider is installed)
+  hold: bool     ## keep each answer until the test gives it (`held`)
+  held: seq[ActionCallback]
+
+method decidesApprovalRequests(source: RecordingSource): bool = source.decides
 
 method loadInboxItemDetail(source: RecordingSource; item: InboxItemRef;
                            done: ItemDetailCallback) =
@@ -596,6 +601,9 @@ method loadInboxItemDetail(source: RecordingSource; item: InboxItemRef;
 method submitAction(source: RecordingSource; action: OperatorAction;
                     done: ActionCallback) =
   source.sent.add action
+  if source.hold:
+    source.held.add done
+    return
   done(success(ActionReceipt(action: action, message: "recorded")))
 
 suite "an agent's approval request (CTF-M13)":
@@ -636,6 +644,113 @@ suite "an agent's approval request (CTF-M13)":
     check sudoDecided
     check source.sent.len == 1
     check source.sent[0].scope == asSudo
+
+suite "an approval request decided by an enrolled front-end (CTF-M13 (d))":
+  # A source whose host supplied a decider (agent-harbor APR-AREQ12: the host
+  # runs `ah approvals decide` as an enrolled front-end) decides an agent's
+  # approval request from the card: Approve, or Reject with a reason. A
+  # source without one keeps the hand-off above.
+  proc approvalDetail(): InboxItemDetail =
+    InboxItemDetail(itemId: "item-approval", sessionId: "s-approval",
+      kind: ikPermissionGate, approvals: @[
+        ApprovalRequest(requestId: "12", scope: asRequest,
+          category: "publication.approve", summary: "Send the release note",
+          status: "pending"),
+        ApprovalRequest(requestId: "sudo-1", scope: asSudo,
+          command: "systemctl restart relay", reason: "load the new limit")])
+
+  test "with a decider: approve, and reject with a reason, go out as the request's verdict":
+    let source = RecordingSource(label: "recording", detail: approvalDetail(),
+                                 decides: true)
+    var canRequest, canSudo, approved, rejectedBare, rejected = false
+    var bareValidation = ""
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxItemVM(source, InboxItemRef(id: "item-approval",
+                                                   server: "fleet"), "s-approval")
+      vm.load()
+      canRequest = vm.canDecideApprovalRequest("12")
+      canSudo = vm.canDecideApprovalRequest("sudo-1")
+      approved = vm.decideApprovalRequest("12", approve = true)
+      rejectedBare = vm.decideApprovalRequest("12", approve = false, reason = "  ")
+      bareValidation = vm.validation.val
+      rejected = vm.decideApprovalRequest("12", approve = false,
+                                          reason = "not this vendor")
+      vm.dispose()
+      disposeRoot()
+    check canRequest
+    check not canSudo                 # a sudo approval has its own buttons
+    check approved
+    check not rejectedBare            # a rejection needs a reason
+    check "reason" in bareValidation
+    check rejected
+    check source.sent.len == 2
+    check source.sent[0].scope == asRequest
+    check source.sent[0].requestId == "12"
+    check source.sent[0].decision == "approve"
+    check source.sent[0].itemId == "item-approval"
+    check source.sent[0].server == "fleet"
+    check source.sent[1].decision == "reject"
+    check source.sent[1].text == "not this vendor"
+
+  test "without a decider: nothing is decided, and the card keeps the hand-off":
+    let source = RecordingSource(label: "recording", detail: approvalDetail())
+    var can, decided = false
+    var validation, handoff = ""
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxItemVM(source, InboxItemRef(id: "item-approval"), "s-approval")
+      vm.load()
+      can = vm.canDecideApprovalRequest("12")
+      decided = vm.decideApprovalRequest("12", approve = true)
+      validation = vm.validation.val
+      handoff = vm.approvalHandoff("12")
+      vm.dispose()
+      disposeRoot()
+    check not can
+    check not decided
+    check "Agent Harbor" in validation
+    check handoff == "agent-harbor://task/s-approval"
+    check source.sent.len == 0
+
+  test "the page says the person is being asked, then what came of it":
+    let source = RecordingSource(label: "recording", detail: approvalDetail(),
+                                 decides: true, hold: true)
+    var asking, approved, refusedText = ""
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxItemVM(source, InboxItemRef(id: "item-approval"), "s-approval")
+      vm.load()
+      check vm.decideApprovalRequest("12", approve = true)
+      asking = vm.phaseText
+      source.held[0](success(ActionReceipt(action: source.sent[0])))
+      approved = vm.phaseText
+      check vm.decideApprovalRequest("12", approve = false, reason = "no")
+      var refusal = failure[ActionReceipt]("not confirmed: polkit did not authenticate you")
+      refusal.value.action = source.sent[1]
+      source.held[1](refusal)
+      refusedText = vm.phaseText
+      vm.dispose()
+      disposeRoot()
+    check asking == ApprovalConfirmingText
+    check approved == ApprovalApprovedText
+    check refusedText == ApprovalNotDecidedText &
+      ": not confirmed: polkit did not authenticate you"
+
+  test "only a known approval request is decided":
+    let source = RecordingSource(label: "recording", detail: approvalDetail(),
+                                 decides: true)
+    var unknown, sudo = true
+    var validation = ""
+    createRoot proc(disposeRoot: proc()) =
+      let vm = newInboxItemVM(source, InboxItemRef(id: "item-approval"), "s-approval")
+      vm.load()
+      unknown = vm.decideApprovalRequest("99", approve = true)
+      validation = vm.validation.val
+      sudo = vm.decideApprovalRequest("sudo-1", approve = true)
+      vm.dispose()
+      disposeRoot()
+    check not unknown
+    check "99" in validation
+    check not sudo
+    check source.sent.len == 0
 
 proc feedbackDue(expiresAtMs: int64): RecordingSource =
   ## A source serving one feedback request whose deadline is `expiresAtMs`.

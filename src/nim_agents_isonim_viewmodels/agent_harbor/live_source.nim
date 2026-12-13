@@ -93,6 +93,7 @@ when defined(js):
 import std/[atomics, json, os, strutils, tables, times]
 import nim_everywhere
 import nim_agent_harbor
+import nim_agents/agent_harbor/approval_requests
 import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
   operator_actions, operator_action_requests]
 import ./[data_source, host_messages, session_follows]
@@ -237,6 +238,12 @@ type
     pendingActions: Table[int, PendingAction]
     refusedActions: seq[PendingAction]
       ## Actions the source does not send, answered on the next `pump()`.
+    approvalDecider: ApprovalRequestDecider
+      ## Decides an agent's approval request for this source, when the host
+      ## supplied one (`useApprovalDecider`); nil otherwise.
+    decidedActions: seq[DecidedAction]
+      ## Approval requests the decider has answered, answered on the next
+      ## `pump()`.
     streamArgs: StreamArgs
       ## The settings the source's streams start with.
     inboxStarted, posterStarted: bool
@@ -259,6 +266,12 @@ type
     done: ActionCallback
     action: OperatorAction
     error: string
+
+  DecidedAction = object
+    ## An approval request's verdict the decider has answered.
+    done: ActionCallback
+    action: OperatorAction
+    outcome: ApprovalRequestOutcome
 
   Retired = object
     ## A closed source's workers that had not finished, and their channel.
@@ -916,6 +929,32 @@ proc answerRefusedActions(source: LiveDataSource) =
     answer.value.action = pending.action
     pending.done(answer)
 
+proc answerDecidedActions(source: LiveDataSource) =
+  ## The approval requests the decider has answered since the last pump: a
+  ## decision as success, a refusal as a failure in the decider's words.
+  let decidedNow = source.decidedActions
+  source.decidedActions = @[]
+  for d in decidedNow:
+    if source.closed: return
+    var answer =
+      case d.outcome.kind
+      of aoDecided:
+        success(ActionReceipt(action: d.action, message: "approval request " &
+          d.action.requestId & (if d.outcome.approved: " approved" else: " rejected")))
+      of aoRefused:
+        failure[ActionReceipt](d.outcome.reason)
+    answer.value.action = d.action
+    d.done(answer)
+
+proc useApprovalDecider*(source: LiveDataSource; decider: ApprovalRequestDecider) =
+  ## Has `decider` decide the agent's approval requests this source is asked
+  ## to decide (`decideApprovalRequest`), instead of refusing them. The host
+  ## supplies it; nil removes it.
+  source.approvalDecider = decider
+
+method decidesApprovalRequests*(source: LiveDataSource): bool =
+  source.approvalDecider != nil and source.approvalDecider.available
+
 proc pump*(source: LiveDataSource): int =
   ## Delivers what the workers have posted, on the caller's thread: frames
   ## and resets to the subscribers, listings to the loads waiting for them.
@@ -983,6 +1022,7 @@ proc pump*(source: LiveDataSource): int =
           except CatchableError as error:
             done(failure[FleetSnapshot]("unreadable session list: " & error.msg))
   if not source.closed: source.answerRefusedActions()
+  if not source.closed: source.answerDecidedActions()
   if not source.closed: source.answerSessionLoads()
   if not source.closed: source.deliverInboxTime()
   if not source.closed: source.joinEndedSessions()
@@ -1000,6 +1040,7 @@ proc close*(source: LiveDataSource) =
   source.pendingPosts.clear()
   source.pendingActions.clear()
   source.refusedActions = @[]
+  source.decidedActions = @[]
   # Ending, not just dropping, the subscriptions: a subscriber's handle then
   # reads inactive, so it can tell a closed source from a quiet one.
   source.frameSubscribers.endAll()
@@ -1212,6 +1253,25 @@ method submitAction*(source: LiveDataSource; action: OperatorAction;
     return
   var kept = action
   kept.clearSecrets()
+  if action.kind == oaDecideApproval and action.scope == asRequest and
+      source.approvalDecider != nil:
+    # An agent's approval request goes to the host's decider, never to the
+    # server from here: only the decider can have it signed (APR-AREQ12).
+    var verdict: ApprovalRequestVerdict
+    try:
+      verdict = approvalRequestVerdictOf(action)
+    except ValueError as error:
+      source.refusedActions.add PendingAction(done: done, action: kept,
+        error: error.msg)
+      return
+    let target = source
+    source.approvalDecider.decide(verdict, proc(outcome: ApprovalRequestOutcome) =
+      # Kept for the next `pump()`, even when the decider answers at once,
+      # and dropped once the source is closed.
+      if not target.closed:
+        target.decidedActions.add DecidedAction(done: done, action: kept,
+                                                outcome: outcome))
+    return
   var request: HttpRequest
   try:
     request = clientOf(source.conn).operatorActionRequest(action)

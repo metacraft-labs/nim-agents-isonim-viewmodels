@@ -69,7 +69,7 @@
 ## `readiness` records when the page is shown (element `inbox-item`), per
 ## load; an item the source does not hold marks nothing.
 
-import std/times
+import std/[strutils, times]
 import isonim/core/[signals, computation, owner, clock, batch]
 import isonim/viewmodel
 import nim_everywhere/time
@@ -88,6 +88,14 @@ const
   AnswerSentText* = "Answer sent; waiting for the agent to continue."
   AnswerFailedText* = "Failed to submit answer"
   SubmittingText* = "Submitting\xE2\x80\xA6"
+  ApprovalConfirmingText* = "Confirm it is you in the system's dialog\xE2\x80\xA6"
+    ## An approval request's verdict waiting on the operating system's
+    ## confirmation of the person (polkit's dialog or password prompt).
+  ApprovalApprovedText* = "Approved."
+  ApprovalRejectedText* = "Rejected."
+  ApprovalNotDecidedText* = "Not decided"
+    ## Followed by Agent Harbor's reason (not confirmed, no decision key, a
+    ## revoked front-end, ...); the request stays pending.
   ExpiredBadge* = "Expired"
   LocalSignInText* = "A sign-in window has opened on this desktop."
   CancellingSignInText* = "Cancelling sign-in\xE2\x80\xA6"
@@ -358,6 +366,20 @@ proc phaseText*(vm: InboxItemVM): string =
   ## login requests.`), and `Failed to cancel the sign-in` when refused.
   let entry = vm.tracker.entryOf(vm.pageTarget)
   let cancel = entry.status != astIdle and entry.action.kind == oaCancelLogin
+  if entry.status != astIdle and entry.action.kind == oaDecideApproval and
+      entry.action.scope == asRequest:
+    # An approval request's verdict waits on the person: the operating
+    # system's confirmation (a polkit dialog, a password prompt) is up while
+    # it is in flight.
+    return case vm.phase
+      of ppIdle: ""
+      of ppSubmitting: ApprovalConfirmingText
+      of ppAnswered:
+        (if entry.action.decision == $adApprove: ApprovalApprovedText
+         else: ApprovalRejectedText)
+      of ppFailed:
+        (if entry.reason.len > 0: ApprovalNotDecidedText & ": " & entry.reason
+         else: ApprovalNotDecidedText)
   case vm.phase
   of ppIdle: ""
   of ppSubmitting: (if cancel: "" else: SubmittingText)
@@ -485,6 +507,44 @@ proc decideApproval*(vm: InboxItemVM; requestId: string;
                                                      server = vm.item.server))
   vm.validation.val = "Unknown approval: " & requestId
   false
+
+proc canDecideApprovalRequest*(vm: InboxItemVM; requestId: string): bool =
+  ## Whether the card offers Approve and Reject for the agent's approval
+  ## request `requestId`: the source decides approval requests through its
+  ## host's decider (`decidesApprovalRequests`; agent-harbor APR-AREQ12).
+  ## False for a sudo or network approval, which has its own buttons, and
+  ## for a request this page does not hold.
+  if vm.state.val != asReady or not vm.source.decidesApprovalRequests:
+    return false
+  for a in vm.detail.approvals:
+    if a.requestId == requestId: return a.decidedInAgentHarbor
+  false
+
+proc decideApprovalRequest*(vm: InboxItemVM; requestId: string; approve: bool;
+                            reason = ""): bool =
+  ## Approves the agent's approval request `requestId`, or rejects it with
+  ## `reason`, through the source's decider: the host has Agent Harbor
+  ## confirm the person and sign the decision. False, and nothing is sent,
+  ## when the source has no decider (the request is then decided in Agent
+  ## Harbor, `approvalHandoff`), for a rejection without a reason, and for a
+  ## request this page does not hold; `validation` says which.
+  if vm.state.val != asReady: return false
+  var found = false
+  for a in vm.detail.approvals:
+    if a.requestId == requestId and a.decidedInAgentHarbor:
+      found = true
+  if not found:
+    vm.validation.val = "Unknown approval request: " & requestId
+    return false
+  if not vm.source.decidesApprovalRequests:
+    vm.validation.val = "Decide this approval request in Agent Harbor"
+    return false
+  if not approve and reason.strip.len == 0:
+    vm.validation.val = "A rejection needs a reason"
+    return false
+  vm.send(operator_actions.decideApprovalRequest(vm.sessionId, requestId, approve,
+                                                 reason.strip, itemId = vm.item.id,
+                                                 server = vm.item.server))
 
 proc cancelLogin*(vm: InboxItemVM): bool =
   ## Withdraws the login request. False, and nothing is sent, unless Cancel

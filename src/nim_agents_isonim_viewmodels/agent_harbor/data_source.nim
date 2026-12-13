@@ -696,6 +696,13 @@ method loadInboxItemDetail*(source: AgentHarborDataSource; item: InboxItemRef;
   ## does not hold.
   done(failure[InboxItemDetail](source.unsupported("inbox item pages")))
 
+method decidesApprovalRequests*(source: AgentHarborDataSource): bool {.base.} =
+  ## Whether the source decides an agent's approval request itself, through
+  ## a decider its host supplied (nim-agents `approval_requests`; agent-harbor
+  ## APR-AREQ12). The base does not: such a request is decided in Agent
+  ## Harbor's own UI, and a view hands it off there.
+  false
+
 method submitAction*(source: AgentHarborDataSource; action: OperatorAction;
                      done: ActionCallback) {.base.} =
   ## Asks the server to do what the operator pressed (`routeOf` names the
