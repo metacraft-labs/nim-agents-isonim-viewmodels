@@ -9,8 +9,10 @@
 ## - **what the data puts in**: the load state, the item's page
 ##   (`detail`), the reason it cannot be loaded;
 ## - **what the reader sets**: the typed text, the chosen options, a
-##   confirmation's decision, a sudo password (kept only until the action is
-##   answered), whether the page is visible.
+##   confirmation's decision, a sudo password (kept only until the action
+##   that carries it is sent, and dropped when the page is hidden, the
+##   source resets or the viewmodel is disposed), whether the page is
+##   visible.
 ##
 ## **Answering.** `submit` builds the action the item's kind needs (an
 ## answer, the next instruction after an ended turn, a feedback response),
@@ -55,10 +57,12 @@
 ## (Unix milliseconds, the unit of a request's deadline): the installed
 ## fake context's `nowMs`, otherwise the host's clock.
 ##
-## **Secrets.** A sudo password is held on the viewmodel only between
-## `setPassword` and the answer to the action that carries it, and is never
-## published through a signal (`passwordSet` says only whether one is
-## typed).
+## **Secrets.** A sudo password is held on the viewmodel only until the
+## action that carries it is sent (the approval reads it into that action
+## first). It is also dropped when the page is hidden, the source resets
+## or the viewmodel is disposed, so a receipt that never arrives cannot
+## leave it behind. It is never published through a signal (`passwordSet`
+## says only whether one is typed).
 ##
 ## **Loading.** The page's load is an async value (`source_loads.nim`,
 ## `createSourceLookup`): `state`, `error` and `unresolvable` are derived
@@ -123,6 +127,9 @@ type
       ## Per load: `inbox-item` is shown.
     detail: InboxItemDetail
     password: string
+    resets: Subscription[StreamReset]
+      ## The source's resets, opened on `load`: one drops a password still
+      ## held. Cancelled when the page is disposed.
     lastTarget: string
     visible: bool
     timer: TimerHandle
@@ -147,6 +154,8 @@ type
       ## Moves when a host should put the focus in the page's input.
 
 proc stopHeartbeat(vm: InboxItemVM)
+proc forgetPassword(vm: InboxItemVM)
+proc followResets(vm: InboxItemVM)
 
 proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
                      sessionId: string; tracker: ActionTracker = nil): InboxItemVM =
@@ -162,8 +171,12 @@ proc newInboxItemVM*(source: AgentHarborDataSource; item: InboxItemRef;
                          text: createSignal(""), choices: createSignal(newSeq[string]()),
                          decision: createSignal(""), passwordSet: createSignal(false),
                          validation: createSignal(""), focusInput: createSignal(0))
-    # Disposing the page stops its heartbeat.
-    onCleanup proc() = vm.stopHeartbeat()
+    # Disposing the page drops a sudo password it still holds, leaves the
+    # source's resets and stops its heartbeat.
+    onCleanup proc() =
+      vm.forgetPassword()
+      vm.resets.cancel()
+      vm.stopHeartbeat()
     let target = vm
     vm.page = createSourceLookup[InboxItemRef, InboxItemDetail](
       proc(): Option[InboxItemRef] =
@@ -188,7 +201,9 @@ proc bump(vm: InboxItemVM) =
 
 proc load*(vm: InboxItemVM) =
   ## Loads the item's page; `asLoading` until the source answers. A load
-  ## while one is out replaces it. Starts the readiness marks again.
+  ## while one is out replaces it. Starts the readiness marks again, and
+  ## follows the source's resets (a reload replaces that subscription).
+  vm.followResets()
   vm.readiness.beginLoad()
   if untrack(proc(): bool = vm.loaded.val):
     vm.page.refresh(pending = true)
@@ -419,10 +434,28 @@ proc setDecision*(vm: InboxItemVM; decision: string) =
   vm.validation.val = ""
 
 proc setPassword*(vm: InboxItemVM; password: string) =
-  ## The sudo password typed into an approval; kept until its action is
-  ## answered.
+  ## The sudo password typed into an approval. Held until the action that
+  ## carries it is sent, and dropped on hide, reset and dispose.
   vm.password = password
   vm.passwordSet.val = password.len > 0
+
+proc forgetPassword(vm: InboxItemVM) =
+  ## Drops the typed sudo password. `passwordSet` is the only thing a view
+  ## can see of it, and it says the field is empty.
+  vm.password = ""
+  vm.passwordSet.val = false
+
+proc followResets(vm: InboxItemVM) =
+  ## Follows the source's resets for as long as the page is loaded. A reset
+  ## drops a password still held; an error answer (a source with no resets)
+  ## changes nothing. Replaces the previous subscription.
+  vm.resets.cancel()
+  if vm.source.isNil: return
+  let target = vm
+  vm.resets = vm.source.subscribeResets(
+    proc(answer: DataResult[StreamReset]): ProgressDelivery =
+      if answer.ok: target.forgetPassword()
+      pdUnchanged)
 
 proc wallNowMs(): int64 =
   ## The wall-clock moment in Unix milliseconds on nim-everywhere's clock:
@@ -434,15 +467,17 @@ proc wallNowMs(): int64 =
   if not fake.isNil: fake.nowMs else: int64(epochTime() * 1000)
 
 proc send(vm: InboxItemVM; action: OperatorAction): bool =
-  ## Hands `action` to the tracker; the password is forgotten once the
-  ## source answers.
+  ## Hands `action` to the tracker. The password is forgotten as soon as
+  ## the tracker takes the action, not when the source answers: the
+  ## approval path has already copied it into `action`, and a receipt that
+  ## never arrives must not leave it on the page. A press the tracker
+  ## refuses sends nothing and keeps the password for the retry.
   vm.validation.val = ""
   vm.lastTarget = action.targetOf
   let target = vm
   result = vm.tracker.submit(vm.source, action, proc(entry: TrackedAction) =
-    target.password = ""
-    target.passwordSet.val = false
     target.bump())
+  if result: vm.forgetPassword()
   vm.bump()
 
 proc submit*(vm: InboxItemVM; nowMs = -1'i64): bool =
@@ -597,7 +632,10 @@ proc stopHeartbeat(vm: InboxItemVM) =
 
 proc setVisible*(vm: InboxItemVM; visible: bool) =
   ## The host shows or hides the page: visible starts the heartbeat (one at
-  ## once, then one every `ViewingHeartbeatMs`), hidden stops it.
+  ## once, then one every `ViewingHeartbeatMs`), hidden stops it. Hiding
+  ## also drops a sudo password the page is still holding, including a host
+  ## that sets the page hidden when it already is.
+  if not visible: vm.forgetPassword()
   if visible == vm.visible: return
   if visible:
     vm.visible = true
