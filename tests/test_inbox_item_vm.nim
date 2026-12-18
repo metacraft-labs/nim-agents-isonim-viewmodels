@@ -434,6 +434,59 @@ suite "secrets":
       sudo.dispose()
       disposeRoot()
 
+  test "a sudo password is dropped once its action is sent, and on hide, reset and dispose":
+    # The receipt never arrives, so the answer callback that used to forget
+    # the password never runs. The two queued sudo requests share an item,
+    # and one action per item is in flight, so this page's item id is
+    # cleared and each request is its own target: the second approval is
+    # sent while the first is still outstanding, and must carry no password.
+    # Hiding the page, a source reset and disposing it drop a password that
+    # was typed and not yet sent.
+    createRoot proc(disposeRoot: proc()) =
+      proc carriesNoSecret(source: ScriptedActionSource; vm: InboxItemVM;
+                           requestId: string): bool =
+        let before = source.record.len
+        vm.decideApproval(requestId, adApprove) and
+          source.record.len == before + 1 and "secret" notin source.record[^1]
+
+      let (source, sudo) = pageOf("sudo")
+      source.script.setRule(oaDecideApproval, neverAnswered())
+      sudo.item.id = ""
+      sudo.setPassword("x")
+      check sudo.passwordSet.val
+      check sudo.decideApproval("sudo-71", adApprove)
+      check "secret supplied" in source.record[0]
+      check "x" notin source.describeRecord
+      check not sudo.passwordSet.val
+      check carriesNoSecret(source, sudo, "sudo-72")
+
+      let (hiddenSource, hidden) = pageOf("sudo")
+      hiddenSource.script.setRule(oaDecideApproval, neverAnswered())
+      hidden.setPassword("x")
+      hidden.setVisible(false)
+      check not hidden.passwordSet.val
+      check carriesNoSecret(hiddenSource, hidden, "sudo-71")
+
+      let (resetSource, resetVm) = pageOf("sudo")
+      resetSource.script.setRule(oaDecideApproval, neverAnswered())
+      resetVm.setPassword("x")
+      discard resetSource.resetSubscribers.broadcast(
+        success(StreamReset(reason: "the source started over")))
+      check not resetVm.passwordSet.val
+      check carriesNoSecret(resetSource, resetVm, "sudo-71")
+
+      let (goneSource, gone) = pageOf("sudo")
+      goneSource.script.setRule(oaDecideApproval, neverAnswered())
+      gone.setPassword("x")
+      gone.dispose()
+      check not gone.passwordSet.val
+      check carriesNoSecret(goneSource, gone, "sudo-71")
+
+      sudo.dispose()
+      hidden.dispose()
+      resetVm.dispose()
+      disposeRoot()
+
 suite "no write reaches anything but the seam":
   test "a source without actions answers that it does not provide them, and the page shows the press failed":
     createRoot proc(disposeRoot: proc()) =
