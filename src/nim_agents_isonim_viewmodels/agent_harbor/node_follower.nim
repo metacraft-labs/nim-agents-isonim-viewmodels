@@ -249,7 +249,6 @@ proc followSse(request: HttpRequest; stallMs: int;
   ## failure or `stallMs` without a byte calls `onEnd` once, with why.
   let (names, values) = request.headerArrays
   var reader = initSseReader()
-  var frame: SseFrame
   var pending = ""
   var stopped = false
   var controller: JsObjectRef
@@ -258,19 +257,13 @@ proc followSse(request: HttpRequest; stallMs: int;
       if not stopped: onRefused(status, $body),
     proc(text: cstring) =
       if stopped: return
-      pending.add $text
-      while not stopped:
-        let at = pending.find('\n')
-        if at < 0: break
-        var line = pending[0 ..< at]
-        pending = pending[at + 1 .. ^1]
-        if line.endsWith('\r'): line.setLen(line.len - 1)
-        if reader.feedLine(line, frame):
-          let keep = onFrame(frame)
-          frame = SseFrame()
-          if not keep:
-            stopped = true
-            if not controller.isNil: nodeStop(controller),
+      # nim-agent-harbor's `feedChunk` finds the chunk's lines by index and
+      # cuts the consumed prefix once. Cutting `pending` after every line
+      # re-copied the rest of the chunk per line: a session's history held
+      # the app's main process, and so every window's feed, for minutes.
+      if not reader.feedChunk(pending, $text, onFrame):
+        stopped = true
+        if not controller.isNil: nodeStop(controller),
     proc(error: cstring) =
       if not stopped: onEnd($error))
   controller
