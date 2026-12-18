@@ -22,7 +22,7 @@
 ## timing is invented. Expected lines are written out by hand from the events each
 ## test sends, never computed through the fold.
 
-import std/[json, sequtils, sets, strutils, unittest]
+import std/[json, sequtils, sets, strutils, times, unittest]
 import isonim/core/[owner, signals, clock, batch]
 import nim_agents_isonim_viewmodels
 import nim_agents/agent_harbor/trace_links
@@ -375,7 +375,9 @@ suite "over the session-run playback":
     let late = lateTexts("command-fails")
     check late == followed
     check "Command trace: 3 processes, stage 1 failed" in late
-    check "Environment: PATH=/usr/bin \xC2\xB7 UPLOAD_CLIENT_ENV=test \xC2\xB7 UPLOAD_API_TOKEN=[private]" in late
+    # Only an allow-list of names keeps its value (nim-agents edb3261):
+    # UPLOAD_CLIENT_ENV is not on it.
+    check "Environment: PATH=/usr/bin \xC2\xB7 UPLOAD_CLIENT_ENV=[private] \xC2\xB7 UPLOAD_API_TOKEN=[private]" in late
 
   test "the other session's events never show":
     createRoot proc(disposeRoot: proc()) =
@@ -1121,3 +1123,37 @@ suite "the connection badge, from the source":
       of "reading-back": check badge == "Reconnecting"
       of "failed": check badge == "Disconnected"
       else: check badge == "Connected"
+
+suite "cost":
+  # Folding a session's history costs time in its length, not in its length
+  # squared. `foldEvent` read the timeline's newest entry through
+  # `fold.timeline`, a copy of the whole timeline, after every event: a
+  # desktop window spent minutes folding one long session's history.
+  # 4x the events takes about 4x the time when linear and about 16x when
+  # every event copies the timeline; the bound sits between, with a floor for
+  # timer noise. A file read every second, so no two events group into one
+  # line and every event makes an entry.
+  proc loadSeconds(events: int): float =
+    var history: seq[JsonNode]
+    for i in 0 ..< events:
+      history.add stamp(i * 120, fileRead("src/file" & $i & ".py"))
+    result = Inf
+    for _ in 0 ..< 2:
+      var seconds = 0.0
+      var ready = false
+      createRoot proc(disposeRoot: proc()) =
+        let vm = newSessionTimelineVM(sourceWith(history), Session)
+        let t0 = epochTime()
+        vm.load()
+        seconds = epochTime() - t0
+        ready = vm.state.val == asReady
+        disposeRoot()
+      doAssert ready
+      result = min(result, seconds)
+
+  test "a history 4x longer folds in well under 16x the time":
+    let small = loadSeconds(600)
+    let large = loadSeconds(2400)
+    checkpoint "600 events: " & formatFloat(small * 1000, ffDecimal, 1) &
+      " ms, 2400 events: " & formatFloat(large * 1000, ffDecimal, 1) & " ms"
+    check large < 8 * small + 0.1

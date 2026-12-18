@@ -355,8 +355,11 @@ proc foldEvent(vm: SessionTimelineVM; event: JsonNode): TimelineChange =
   inc vm.folded
   # Which item the event made or changed, so a message's link spans (named
   # by the event's place in the history) find its line.
-  let made = if result.newItems > 0 and vm.fold.timeline.entries.len > 0:
-               vm.fold.timeline.entries[^1].id
+  # `lastEntryId`, not `timeline.entries[^1]`: `timeline` is a copy of the
+  # whole timeline, and taking it on every event made folding a history of
+  # n events cost O(n^2) (a desktop window froze opening a long session).
+  let made = if result.newItems > 0 and vm.fold.entryCount > 0:
+               vm.fold.lastEntryId
              elif result.updated.len > 0: result.updated[^1]
              else: ""
   if made.len > 0: vm.ordinals.add (vm.folded, made)
@@ -471,8 +474,12 @@ proc foldHistory(vm: SessionTimelineVM; history: SessionEventHistory) =
   ## The history's answer, then the frames that came while it loaded
   ## (`applyFrame` skips those the history held). Called in the batch that
   ## makes the history ready, so `state` already reads `asReady`.
+  # One batch: the fold derives its lines once, not after every event (an
+  # open group re-derived per item made a long history O(n^2)).
+  vm.fold.beginBatch()
   for event in history.rawEvents:
     discard vm.foldEvent(event)
+  vm.fold.endBatch()
   let pending = vm.pending
   vm.pending = @[]
   for frame in pending: discard vm.applyFrame(frame)
