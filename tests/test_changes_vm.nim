@@ -1590,6 +1590,75 @@ suite "the Tests tab's runs per platform":
           vm.dispose()
       disposeRoot()
 
+  test "W10, W3: while one catalog read has failed, an entry no answered catalog names gives the notice, not that no catalog names it":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = recordedTabFailing(WindowsKey)
+      let notice = TestRunsUnavailablePrefix & "Windows x86-64: " & FailedCatalogError
+      check vm.testsNotice == notice
+      # No catalog that answered names the runbook entry, and the failed one
+      # might: its reason is the notice, never the join's sentence.
+      let joined = vm.entryTest(runbookEntry)
+      check joined.testId == ""
+      check joined.reason.len > 0
+      check vm.runAbsence(runbookEntry, LinuxKey) == notice
+      check vm.recordAbsence(runbookEntry, LinuxKey) == notice
+      check vm.openTitle(runbookEntry, LinuxKey) == notice
+      check vm.openMode(runbookEntry, LinuxKey).absence == notice
+      check vm.runAbsence(runbookEntry, LinuxKey) != joined.reason
+      check vm.testCells(runbookEntry).len == 0
+      check not vm.toggleEntry(runbookEntry)
+      check vm.testsLink(runbookEntry) == showTestsPanelRequest()
+      # Once every catalog reads, the entry is W3 again, with the join's reason.
+      vm.scripted.catalogErrors = @[]
+      vm.retryTestRuns()
+      check vm.testsNotice == ""
+      check vm.runAbsence(runbookEntry, LinuxKey) == vm.entryTest(runbookEntry).reason
+      vm.dispose()
+      disposeRoot()
+
+  test "test_changes_vm_tests_agree (R21), W10: on a platform whose catalog read failed, the tab and the Tests panel allow the same presses":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-recorded")
+      source.catalogErrors.add (LinuxKey, FailedCatalogError)
+      let tracker = newActionTracker()
+      let feed = newTestRunFeed(source, testRunsScope(), tracker)
+      let tab = newChangesVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      let panel = newTestRunsVM(source, testRunsScope(), tracker = tracker, feed = feed)
+      tab.load()
+      check feed.state.val == asReady
+      let unavailable = TestRunsUnavailablePrefix & "Linux x86-64: " & FailedCatalogError
+      var compared, onFailed = 0
+      for key in tab.entries:
+        let testId = tab.entryTest(key).testId
+        if testId.len == 0: continue
+        for c in tab.testCells(key):
+          checkpoint(key & " on " & c.platform)
+          # The same presses, and the same open mode.
+          check tab.canRun(key, c.platform) == panel.canRun(testId, c.platform)
+          check tab.canRecord(key, c.platform) == panel.canRecord(testId, c.platform)
+          let tabOpen = tab.openMode(key, c.platform)
+          let panelOpen = panel.openMode(testId, c.platform)
+          check tabOpen.kind == panelOpen.kind
+          check (tabOpen.absence.len == 0) == (panelOpen.absence.len == 0)
+          check (c.open.absence.len == 0) == (panelOpen.absence.len == 0)
+          if c.platform == LinuxKey:
+            # The decided exception: the reasons differ, the tab's W10 line
+            # and the panel's discovery wording.
+            check not tab.canRun(key, c.platform)
+            check tab.runAbsence(key, c.platform) == unavailable
+            check panel.runAbsence(testId, c.platform) == NotDiscoveredText
+            inc onFailed
+          else:
+            check tab.runAbsence(key, c.platform) == panel.runAbsence(testId, c.platform)
+            check tab.recordAbsence(key, c.platform) == panel.recordAbsence(testId, c.platform)
+          inc compared
+      check compared == 16
+      check onFailed == 4
+      tab.dispose()
+      panel.dispose()
+      feed.close()
+      disposeRoot()
+
   test "W2: Open in Test Results asks the host to select the test":
     createRoot proc(disposeRoot: proc()) =
       let vm = tabOver("tests-platforms")
