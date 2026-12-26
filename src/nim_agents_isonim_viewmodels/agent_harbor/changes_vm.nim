@@ -749,28 +749,40 @@ proc load*(vm: ChangesVM) =
   # The diff's answer is withdrawn until this load's: the spec files and the
   # files the reader opened still out for it now write nothing (a file
   # still loading is asked again for the new answer, `foldDiff`).
-  vm.diffAnswer.val = nil
-  if untrack(proc(): bool = vm.loaded.val):
-    vm.recordLoad.refresh(pending = true)
-    vm.diffLoad.refresh(pending = true)
-  else:
-    vm.loaded.val = true
+  # The withdrawal and the new loads are one batch: a signal write outside
+  # a batch updates every reader before it returns, so between them `state`
+  # would read the record and the diff ready with no answer shown, which is
+  # its "the diff could not be read" ready, and a view would draw an empty
+  # panel in the middle of a reload. A source that answers at once still
+  # answers inside the batch, and the batch ends with its state.
+  batch proc() =
+    vm.diffAnswer.val = nil
+    if untrack(proc(): bool = vm.loaded.val):
+      vm.recordLoad.refresh(pending = true)
+      vm.diffLoad.refresh(pending = true)
+    else:
+      vm.loaded.val = true
 
 proc restart*(vm: ChangesVM) =
   ## Starts over: what the data put in is dropped and loads again; what the
   ## reader set is kept (a card, a file or a milestone that no longer exists
   ## is simply not shown).
-  vm.review = TaskReview()
-  vm.recordLoaded = false
-  vm.diff = SessionDiff()
-  vm.diffOk = false
-  vm.diffError = ""
-  vm.fileStates = @[]
-  # The spec files read whole stay until `load` withdraws the diff's answer
-  # and the next answer drops them (`foldDiff`): dropping them here, with
-  # the old answer still shown, could read the panel ready on the fallback.
-  vm.bump()
-  vm.load()
+  # One batch with the load, for the reason `load` gives: the data is
+  # dropped while the old answers are still shown, and a reader updated in
+  # between would see the panel ready with nothing in it.
+  batch proc() =
+    vm.review = TaskReview()
+    vm.recordLoaded = false
+    vm.diff = SessionDiff()
+    vm.diffOk = false
+    vm.diffError = ""
+    vm.fileStates = @[]
+    # The spec files read whole stay until `load` withdraws the diff's
+    # answer and the next answer drops them (`foldDiff`): dropping them
+    # here, with the old answer still shown, could read the panel ready on
+    # the fallback.
+    vm.bump()
+    vm.load()
 
 proc reloadRecord(vm: ChangesVM) =
   ## The record again, after a confirmed write; the diff, its file loads

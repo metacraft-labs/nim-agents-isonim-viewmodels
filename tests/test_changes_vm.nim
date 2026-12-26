@@ -1246,9 +1246,12 @@ index 5555555..6666666 100644
       let source = heldChanges()
       source.holding.incl slFileContent
       let vm = newChangesVM(source, relayScope())
-      var drawn: seq[seq[string]]
+      # Every ready drawing, with the base it was drawn for (read untracked:
+      # a base selected is drawn once its diff answers, not when it is set).
+      var drawn: seq[(string, seq[string])]
       createEffect proc() =
-        if vm.state.val == asReady: drawn.add vm.cardLine
+        if vm.state.val == asReady:
+          drawn.add (untrack(proc(): string = vm.base.val), vm.cardLine)
       vm.load()
       check source.heldFileContents.len == 2
       vm.selectBase("session")
@@ -1258,8 +1261,40 @@ index 5555555..6666666 100644
       source.heldFileContents.releaseFrom(2)
       check vm.state.val == asReady
       check vm.cardLine[0 .. 2] == named
-      for lines in drawn:
-        check "requirements | specs/Relay-Backpressure.md | modified [quiet]" notin lines
+      # The session's own diff changes no spec file: its drawing is the
+      # record's five entries. The merge base's is all its named cards.
+      check drawn.len > 0
+      for (base, lines) in drawn:
+        if base == MergeBase:
+          check lines.len == 8 and lines[0 .. 2] == named
+        else:
+          check lines.len == 5
+          for line in lines: check line.startsWith("specs | ")
+      vm.dispose()
+      disposeRoot()
+
+  test "a reload never reads ready before its answers":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      var drawn: seq[seq[string]]
+      createEffect proc() =
+        if vm.state.val == asReady: drawn.add vm.cardLine
+      vm.load()
+      check vm.state.val == asLoading             # the spec reads are out
+      vm.load()                                   # a plain reload
+      check vm.state.val == asLoading
+      check drawn.len == 0
+      source.heldFileContents.releaseFrom(2)
+      check vm.state.val == asReady
+      # A reload and a restart of a ready panel, every read answering.
+      source.holding.excl slFileContent
+      vm.load()
+      vm.restart()
+      check vm.state.val == asReady
+      check drawn.len > 0
+      for lines in drawn: check lines.len == 8 and lines[0 .. 2] == named
       vm.dispose()
       disposeRoot()
 
@@ -1268,6 +1303,12 @@ index 5555555..6666666 100644
       let source = heldChanges()
       source.holding.incl slFileContent
       let vm = newChangesVM(source, relayScope())
+      # What a view draws: the loading notice until the panel is ready,
+      # then the cards. A restart must not read ready before its own reads
+      # answer, so the only cards ever drawn are the named ones.
+      var drawn: seq[seq[string]]
+      createEffect proc() =
+        if vm.state.val == asReady: drawn.add vm.cardLine
       vm.load()
       source.heldFileContents.release(0)      # one read answered, one out
       vm.restart()
@@ -1280,6 +1321,8 @@ index 5555555..6666666 100644
       source.heldFileContents.releaseFrom(2)
       check vm.state.val == asReady
       check vm.cardLine[0 .. 2] == named
+      check drawn.len > 0
+      for lines in drawn: check lines.len == 8 and lines[0 .. 2] == named
       vm.dispose()
       disposeRoot()
 
