@@ -215,6 +215,12 @@ type
       ## recorded needs no catalog, so that open control stays available,
       ## with its usual title.
 
+  SpecReadQuestion = object
+    ## What `specReadLoad` reads for one answer of the diff: these spec
+    ## files, at this snapshot.
+    paths: seq[string]
+    snapshotId: string
+
   PendingTraceOpen = object
     testId, platform, traceBefore: string
 
@@ -255,8 +261,14 @@ type
       ## answer shown, by path after the change: the text, or `none` for a
       ## read that failed, was missing or is not supported. A file is listed
       ## once its read has answered; dropped with the diff it was read for.
-    specReadsWaiting: Signal[int]
-      ## How many of those reads are still out (`specReadsPending`).
+    specReadAnswer: Signal[SourceAnswer[SpecReadQuestion]]
+      ## The spec files to read whole for the diff's answer shown, and the
+      ## snapshot to read them at: the question of `specReadLoad`, a new
+      ## answer with each answer of the diff (nil while the diff loads
+      ## again, and after its read failed).
+    specReadLoad: AsyncValue[seq[FanOutChunk[string]]]
+      ## Those reads, one per file, asked for each answer of the diff; done
+      ## once all have answered (`specReadsPending`).
     tabChosen: bool
     openCards: HashSet[string]
     diffCards: HashSet[string]
@@ -319,15 +331,17 @@ type
       ## Moves each time it is asked.
 
 proc specReadsPending(vm: ChangesVM): bool =
-  ## Tracked: the panel waits for the changed spec files read whole. This is
-  ## the one place that wait is decided: `state` stays `asLoading` and the
-  ## tiers stay empty while it holds, so the cards are drawn once, from the
-  ## answers, and never renamed in front of the reader. The wait is
+  ## Tracked: the panel waits for the changed spec files read whole
+  ## (`specReadLoad` asked for the diff's answer shown and not done yet).
+  ## This is the one place that wait is decided: `state` stays `asLoading`
+  ## and the tiers stay empty while it holds, so the cards are drawn once,
+  ## from the answers, and never renamed in front of the reader. The wait is
   ## unbounded, as the panel's wait for its diff read is: a read that never
   ## answers keeps the panel loading. A limit on it belongs here.
-  vm.specReadsWaiting.val > 0
+  not vm.specReadAnswer.val.isNil and not vm.specReadLoad.done
 
 proc foldRecord(vm: ChangesVM; review: TaskReview)
+proc foldSpecRead(vm: ChangesVM; q: SpecReadQuestion; chunk: FanOutChunk[string])
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff])
 proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile])
 proc settleLoad(vm: ChangesVM)
@@ -360,7 +374,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               testsRequest: createSignal(TestsRequest(kind: tqNone)), testsRequests: createSignal(0),
               loaded: createSignal(false),
               diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
-              specReadsWaiting: createSignal(0),
+              specReadAnswer: createSignal(SourceAnswer[SpecReadQuestion](nil)),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
               revision: createSignal(0), readerRevision: createSignal(0),
               readiness: newReadinessMarks("agent-harbor:"),
@@ -399,6 +413,20 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
         vm.foldFile(files, chunk),
       proc(_: seq[ChangedFile]) = vm.settleLoad(),
       marks = vm.readiness, element = "changes-spec-files")
+    # The spec files read whole, as IsoNim's own fan-out: one read per file
+    # for each answer of the diff, a second answer to one read and every
+    # answer for a replaced answer dropped by it, `done` once all answered.
+    # A failed, missing or unsupported read is an answer: the file is
+    # unread, and its lines fall back.
+    let specReadAnswer = vm.specReadAnswer
+    vm.specReadLoad = createChainedFanOut[SpecReadQuestion, string, string](
+      proc(): SourceAnswer[SpecReadQuestion] = specReadAnswer.val,
+      proc(q: SpecReadQuestion): seq[string] = q.paths,
+      proc(q: SpecReadQuestion; path: string; done: FileContentCallback) =
+        vm.source.loadFileContent(vm.scope.sessionId, path, q.snapshotId, done),
+      proc(q: SpecReadQuestion; chunk: FanOutChunk[string]) =
+        vm.foldSpecRead(q, chunk),
+      proc(_: SpecReadQuestion) = vm.settleLoad())
     let recordLoad = vm.recordLoad
     let diffLoad = vm.diffLoad
     let specFileLoad = vm.specFileLoad
@@ -631,34 +659,20 @@ proc fetchFile(vm: ChangesVM; path: string) =
         if target.isDisposed: return
         target.setFileState(path, fileView(f, answer))))
 
-proc askSpecRead(vm: ChangesVM; asked: SourceAnswer[seq[ChangedFile]];
-                 path, snapshotId: string) =
-  ## Reads one changed spec file whole after the change, for the diff's
-  ## answer `asked`. Its own proc so each read's closure holds its own path.
-  ## An answer that comes after a newer load of the diff (a reload, a base
-  ## change, a restart) or after the panel's disposal moves nothing, as
-  ## `fetchFile`'s; a second answer to the same read is ignored. A failed,
-  ## missing or unsupported read is an answer: the file stays unread.
-  let target = vm
-  let diffAnswer = vm.diffAnswer
-  vm.source.loadFileContent(vm.scope.sessionId, path, snapshotId,
-    whileAnswered(proc(): SourceAnswer[seq[ChangedFile]] = diffAnswer.val, asked,
-      proc(answer: DataResult[string]) =
-        if target.isDisposed: return
-        for (p, _) in target.specReads:
-          if p == path: return
-        target.specReads.add (path, (if answer.ok: some(answer.value)
-                                     else: none(string)))
-        target.specReadsWaiting.val = target.specReadsWaiting.val - 1
-        target.bump()
-        target.settleLoad()))
+proc foldSpecRead(vm: ChangesVM; q: SpecReadQuestion; chunk: FanOutChunk[string]) =
+  ## One spec file read whole, for the diff's answer shown (the fan-out
+  ## passes on no other): its text, or `none` when the read failed.
+  let text =
+    if chunk.outcome.kind == OutcomeKind.answered: some(chunk.outcome.value)
+    else: none(string)
+  vm.specReads.add (q.paths[chunk.index], text)
+  vm.bump()
 
 proc specReadPaths(diff: SessionDiff): seq[string] =
   ## The changed spec files read whole, the way nim-agents picks spec files
   ## (`isSpecFile` on either path): all but a binary one (no lines) and a
   ## deleted one (nothing after the change; its hunks hold it whole). Each
-  ## path once: a path listed twice would wait for an answer the second
-  ## read's guard drops.
+  ## path once: the fan-out reads every path listed, a repeated one twice.
   for f in diff.diff.files:
     if f.binary or f.status == csDeleted: continue
     if (f.path.isSpecFile or f.oldPath.isSpecFile) and f.path notin result:
@@ -672,15 +686,6 @@ proc readSnapshotOf(diff: SessionDiff): string =
   ## pass every check and place a line under the wrong requirement.
   if diff.snapshot.id.len > 0: diff.snapshot.id else: diff.snapshot.contentId
 
-proc fetchSpecReads(vm: ChangesVM; asked: SourceAnswer[seq[ChangedFile]];
-                    paths: seq[string]) =
-  ## Reads `paths` whole, for the diff's answer `asked`, pinned to the
-  ## snapshot its hunks count in (`readSnapshotOf`). That is what is
-  ## guaranteed: each file read is the one the hunks were made against, or
-  ## no file at all. `paths` is empty when the diff names no snapshot.
-  let snapshotId = readSnapshotOf(vm.diff)
-  for path in paths: vm.askSpecRead(asked, path, snapshotId)
-
 proc foldRecord(vm: ChangesVM; review: TaskReview) =
   vm.review = review
   vm.recordLoaded = true
@@ -688,11 +693,12 @@ proc foldRecord(vm: ChangesVM; review: TaskReview) =
 
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
   ## The diff's file list; its spec and governance files without hunks are
-  ## read next (`specFileLoad`), and its spec files whole
-  ## (`fetchSpecReads`), for this answer. The files read whole for an
-  ## earlier answer are dropped: they may not be this diff's.
+  ## read next (`specFileLoad`), and its spec files whole (`specReadLoad`,
+  ## pinned to the snapshot its hunks count in, `readSnapshotOf`: each file
+  ## read is the one the hunks were made against, or no file at all), for
+  ## this answer. The files read whole for an earlier answer are dropped:
+  ## they may not be this diff's.
   vm.specReads = @[]
-  vm.specReadsWaiting.val = 0
   if answer.ok:
     vm.diff = answer.value
     vm.diffOk = true
@@ -703,16 +709,15 @@ proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
       if f.path.isSpecFile or f.oldPath.isSpecFile or f.path.isGovernanceFile or
           f.oldPath.isGovernanceFile:
         specFiles.add f
-    # The reads are counted before the answer is shown, so nothing settles
-    # the panel ready while they are still to be asked.
-    let shown = answerOf(specFiles)
     # No snapshot named: nothing is read, and the spec files fall back.
-    let paths =
-      if readSnapshotOf(answer.value).len > 0: specReadPaths(answer.value)
-      else: @[]
-    vm.specReadsWaiting.val = paths.len
-    vm.diffAnswer.val = shown
-    vm.fetchSpecReads(shown, paths)
+    let snapshotId = readSnapshotOf(answer.value)
+    let paths = if snapshotId.len > 0: specReadPaths(answer.value) else: @[]
+    # Both questions are shown in one batch, so no reader sees the diff's
+    # answer before its spec reads are asked.
+    batch proc() =
+      vm.specReadAnswer.val = answerOf(SpecReadQuestion(paths: paths,
+                                                        snapshotId: snapshotId))
+      vm.diffAnswer.val = answerOf(specFiles)
     # By hand: the async value would mark a diff that cannot be read too.
     vm.readiness.markComplete("changes-diff")
   else:
@@ -757,6 +762,7 @@ proc load*(vm: ChangesVM) =
   # answers inside the batch, and the batch ends with its state.
   batch proc() =
     vm.diffAnswer.val = nil
+    vm.specReadAnswer.val = nil
     if untrack(proc(): bool = vm.loaded.val):
       vm.recordLoad.refresh(pending = true)
       vm.diffLoad.refresh(pending = true)
