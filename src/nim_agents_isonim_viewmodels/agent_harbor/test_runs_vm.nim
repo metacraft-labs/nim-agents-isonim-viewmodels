@@ -442,6 +442,10 @@ proc platformHeads*(vm: TestRunsVM): seq[PlatformHeadView] =
     if read.loaded:
       if read.error.len > 0:
         head.catalogWord = "Discovery failed on " & head.label & ": " & read.error
+      elif read.missing:
+        # No catalog at the source for the platform: worded as before the
+        # feed told it from a failed read, so the panel's heads do not move.
+        head.catalogWord = "Discovery failed on " & head.label & ": " & read.missingReason
       elif read.catalog.state == csDiscovering:
         head.catalogWord = DiscoveringPrefix & head.label & "\xE2\x80\xA6"
       elif read.catalog.state == csFailed:
@@ -495,7 +499,11 @@ proc notice*(vm: TestRunsVM): string =
     elif vm.testCount == 0:
       var discovering = false
       for c in vm.feed.catalogs:
-        if not c.loaded or c.catalog.state == csDiscovering: discovering = true
+        # A failed or `missing` read counts as it did before the feed told
+        # them apart (its head already says why), so this notice does not
+        # move.
+        if not c.loaded or c.catalog.state == csDiscovering or c.error.len > 0 or c.missing:
+          discovering = true
       if discovering: "" else: TestsEmptyNotice
     elif vm.groups.len == 0: NoMatchNotice
     else: ""

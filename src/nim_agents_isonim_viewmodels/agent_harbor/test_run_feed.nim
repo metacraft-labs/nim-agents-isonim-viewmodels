@@ -22,8 +22,12 @@
 ## the stream's loss and resumption set `notice`. A reset of the source
 ## (`subscribeResets`) loads again. The platforms and the runs are what the
 ## feed cannot do without: a failure of either is the feed's error. A
-## catalog that fails is that platform's (`csFailed` with the reason); a
-## record that cannot be read leaves the entries unjoined.
+## catalog read that fails is that platform's: its catalog is `csFailed`
+## with the reason, and the read keeps the error (`CatalogRead.error`). A
+## catalog the source does not hold for an offered platform (a `missing`
+## answer) is not a failure: the read is `missing`, with no tests, so the
+## platform keeps its own reasons (no backend serves it, `not discovered`).
+## A record that cannot be read leaves the entries unjoined.
 ##
 ## **Rules**, one function each, every surface calling the same one:
 ##
@@ -110,7 +114,13 @@ type
     platform*: TestPlatform
     loaded*: bool                 ## the source answered
     catalog*: PlatformCatalog
-    error*: string                ## the read failed: why
+      ## The answer; after a failed read, `csFailed` with the error as its
+      ## reason.
+    error*: string                ## the read failed: why ("" otherwise)
+    missing*: bool
+      ## The source holds no catalog for the platform (`DataResult.missing`):
+      ## not a failure; the platform has no tests listed.
+    missingReason*: string        ## the source's words for a `missing` answer
 
   FeedListener* = proc() {.closure.}
 
@@ -133,7 +143,10 @@ type
     platformsAnswer: Signal[SourceAnswer[seq[PlatformOffer]]]
       ## The platforms' answer the catalogs are read for (nil while a load
       ## is out): the question of `catalogLoad`.
-    catalogLoad: AsyncValue[seq[FanOutChunk[PlatformCatalog]]]
+    catalogLoad: AsyncValue[seq[FanOutChunk[DataResult[PlatformCatalog]]]]
+      ## Each chunk's value is the source's answer when it found the
+      ## catalog or answered `missing`; only a failed read is a failed
+      ## chunk (the fan-out keeps no `missing` of its own).
     offers: seq[PlatformOffer]
     catalogs: seq[CatalogRead]
     runs: seq[TestRunState]
@@ -160,7 +173,8 @@ type
       ## Per `load`, when each read first shows its answer: `test-platforms`,
       ## `test-runs`, `test-catalogs` (first: the first platform's catalog;
       ## complete: every offered platform's) and, for a scope naming a task,
-      ## `test-record`. A failed read marks nothing.
+      ## `test-record`. A failed read marks nothing; a `missing` catalog is
+      ## an answer and marks as one.
     state*: Memo[AsyncState]
       ## `asLoading` until the platforms and the runs have answered, then
       ## `asReady`; `asError` when either read failed (derived from the
@@ -178,7 +192,7 @@ type
 
 proc changed(feed: TestRunFeed)
 proc foldOffers(feed: TestRunFeed; offers: seq[PlatformOffer])
-proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[PlatformCatalog])
+proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[DataResult[PlatformCatalog]])
 proc foldRuns(feed: TestRunFeed; runs: seq[TestRunState])
 proc foldRecord(feed: TestRunFeed; review: TaskReview)
 proc closeSubscriptions(feed: TestRunFeed)
@@ -240,12 +254,19 @@ proc buildReads(f: TestRunFeed) =
   # (a fan-out chained on it): a reload withdraws the answer, so a catalog
   # still out for the previous one folds nothing.
   let platformsAnswer = f.platformsAnswer
-  f.catalogLoad = createChainedFanOut[seq[PlatformOffer], PlatformOffer, PlatformCatalog](
+  # A found or `missing` answer is passed on whole, as `createSourceLookup`
+  # does, so a `missing` catalog is not folded as a failed read.
+  f.catalogLoad = createChainedFanOut[seq[PlatformOffer], PlatformOffer,
+                                      DataResult[PlatformCatalog]](
     proc(): SourceAnswer[seq[PlatformOffer]] = platformsAnswer.val,
     proc(offers: seq[PlatformOffer]): seq[PlatformOffer] = offers,
-    proc(_: seq[PlatformOffer]; offer: PlatformOffer; done: TestCatalogCallback) =
-      f.source.loadTestCatalog(f.scope.sessionId, offer.platform.features, done),
-    proc(_: seq[PlatformOffer]; chunk: FanOutChunk[PlatformCatalog]) =
+    proc(_: seq[PlatformOffer]; offer: PlatformOffer;
+         done: proc(answer: DataResult[DataResult[PlatformCatalog]]) {.closure.}) =
+      f.source.loadTestCatalog(f.scope.sessionId, offer.platform.features,
+        proc(answer: DataResult[PlatformCatalog]) =
+          if answer.ok or answer.missing: done(success(answer))
+          else: done(failure[DataResult[PlatformCatalog]](answer.error))),
+    proc(_: seq[PlatformOffer]; chunk: FanOutChunk[DataResult[PlatformCatalog]]) =
       f.foldCatalog(chunk),
     marks = f.readiness, element = "test-catalogs")
   let platformLoad = f.platformLoad
@@ -370,19 +391,30 @@ proc foldOffers(feed: TestRunFeed; offers: seq[PlatformOffer]) =
   feed.platformsAnswer.val = answerOf(offers)
   feed.changed()
 
-proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[PlatformCatalog]) =
+proc foldCatalog(feed: TestRunFeed; chunk: FanOutChunk[DataResult[PlatformCatalog]]) =
   ## One offered platform's catalog read, answered (its index is the
-  ## offer's, and `catalogs` was built from the same answer).
+  ## offer's, and `catalogs` was built from the same answer): the catalog;
+  ## `missing`, not a failure; or a failed read, `csFailed` with the reason.
   let at = chunk.index
   feed.catalogs[at].loaded = true
   case chunk.outcome.kind
   of OutcomeKind.answered:
-    feed.catalogs[at].catalog = chunk.outcome.value
-    # The catalog is the offered platform's, whatever the answer spells its
-    # platform as.
-    feed.catalogs[at].catalog.platform = feed.catalogs[at].platform
+    let answer = chunk.outcome.value
+    if answer.ok:
+      feed.catalogs[at].catalog = answer.value
+      # The catalog is the offered platform's, whatever the answer spells
+      # its platform as.
+      feed.catalogs[at].catalog.platform = feed.catalogs[at].platform
+    else:
+      feed.catalogs[at].missing = true
+      feed.catalogs[at].missingReason = answer.error
+      feed.catalogs[at].catalog = PlatformCatalog(platform: feed.catalogs[at].platform,
+                                                  state: csDiscovered)
   else:
-    feed.catalogs[at].error = chunk.outcome.error
+    let error = chunk.outcome.error
+    feed.catalogs[at].error = error
+    feed.catalogs[at].catalog = PlatformCatalog(platform: feed.catalogs[at].platform,
+                                                state: csFailed, reason: error)
   feed.changed()
 
 proc foldRuns(feed: TestRunFeed; runs: seq[TestRunState]) =
@@ -477,7 +509,7 @@ proc memoize(feed: TestRunFeed) =
   var seen = initHashSet[string]()
   feed.memoListed = initTable[string, HashSet[string]]()
   for c in feed.catalogs:
-    let usable = c.loaded and c.error.len == 0
+    let usable = c.loaded and c.error.len == 0 and not c.missing
     if usable: held.add c.catalog
     # A platform's rule reads its first catalog, as `catalogOf` does.
     let key = platformKey(c.platform)

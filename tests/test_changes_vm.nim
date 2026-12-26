@@ -1060,6 +1060,19 @@ proc standInTab(fixture: string; load: StandInLoad; reason: string): ChangesVM =
 proc scripted(vm: ChangesVM): ScriptedTestRunSource =
   ScriptedTestRunSource(vm.feed.source)
 
+const FailedCatalogError = "the test catalog could not be read: answered 503"
+
+proc recordedTabFailing(platform: string): ChangesVM =
+  ## The Tests tab of `tests-recorded` (a trace recorded on Linux x86-64)
+  ## with the catalog read of the platform key `platform` failing, and every
+  ## start held as sent.
+  let source = changesTestsFixture("tests-recorded")
+  source.catalogErrors.add (platform, FailedCatalogError)
+  source.script.setRule(oaStartTestRun, neverAnswered())
+  result = newChangesVM(source, testRunsScope())
+  result.load()
+  result.selectTab(rtTests)
+
 proc entries(vm: ChangesVM): seq[string] =
   for g in vm.tests:
     for e in g.entries: result.add entryKey(e)
@@ -1379,6 +1392,202 @@ suite "the Tests tab's runs per platform":
       check vm.testsNotice == ""
       check vm.testCells(boundEntry).len == 4
       vm.dispose()
+      disposeRoot()
+
+  test "W10, W7: one platform's failed catalog read is that platform's; the others draw as usual":
+    createRoot proc(disposeRoot: proc()) =
+      const CatalogError = "the test catalog could not be read: answered 503"
+      let source = changesTestsFixture("tests-platforms")
+      source.catalogErrors.add (WindowsKey, CatalogError)
+      let vm = newChangesVM(source, testRunsScope())
+      vm.load()
+      vm.selectTab(rtTests)
+      let unavailable = TestRunsUnavailablePrefix & "Windows x86-64: " & CatalogError
+      check vm.state.val == asReady
+      check vm.testsNotice == unavailable
+      # The feed keeps the failure as that platform's: failed, with the reason.
+      check vm.feed.catalogOf(WindowsKey).catalog.state == csFailed
+      check vm.feed.catalogOf(WindowsKey).catalog.reason == CatalogError
+      check not vm.feed.catalogOf(WindowsKey).missing
+      # The other platforms draw as usual; only the failed one's cell is
+      # unavailable, and every control on it says why.
+      check vm.cellLine(boundEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                         "macOS arm64 passed", "Windows x86-64 passed"]
+      for c in vm.testCells(boundEntry):
+        if c.platform == WindowsKey:
+          check c.unavailable == unavailable
+          check c.runAbsence == unavailable
+          check c.recordAbsence == unavailable
+          check c.open.absence == unavailable
+        else:
+          check c.unavailable == ""
+      check vm.canRun(boundEntry, LinuxKey)
+      check vm.runAbsence(boundEntry, WindowsKey) == unavailable
+      check vm.toggleEntry(boundEntry)
+      check vm.isOpen(boundEntry)
+      # The other catalogs name the test: the link selects it.
+      check vm.testsLink(boundEntry) == selectTestRequest(boundTest)
+      # Retry once the catalog reads.
+      source.catalogErrors = @[]
+      vm.retryTestRuns()
+      check vm.testsNotice == ""
+      check vm.runAbsence(boundEntry, WindowsKey) == ""
+      vm.dispose()
+      disposeRoot()
+
+  test "W7: a platform the source holds no catalog for is not a failed read; it keeps its own reason":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-platforms")
+      # An offered platform no backend serves, with no catalog at the source
+      # (its catalog read answers `missing`).
+      source.offers.add PlatformOffer(platform: testPlatform(WindowsArm))
+      let armKey = platformKey(WindowsArm)
+      let vm = newChangesVM(source, testRunsScope())
+      vm.load()
+      vm.selectTab(rtTests)
+      check vm.testsNotice == ""
+      check vm.feed.catalogOf(armKey).missing
+      check vm.feed.catalogOf(armKey).missingReason.len > 0
+      # Not a failed read: no error, and the catalog is not failed.
+      check vm.feed.catalogOf(armKey).error == ""
+      check vm.feed.catalogOf(armKey).catalog.state != csFailed
+      check vm.cellLine(boundEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                         "macOS arm64 passed", "Windows x86-64 passed",
+                                         "Windows arm64 not run"]
+      for c in vm.testCells(boundEntry):
+        check c.unavailable == ""
+        if c.platform == armKey:
+          check c.runAbsence == "No backend serves arch.aarch64 os.windows"
+      check vm.canRun(boundEntry, LinuxKey)
+      vm.dispose()
+      disposeRoot()
+
+  test "W10: every platform's catalog read failed: one notice naming each platform's reason":
+    createRoot proc(disposeRoot: proc()) =
+      let source = changesTestsFixture("tests-platforms")
+      # Each platform fails with its own reason, named after the platform,
+      # so the check below does not depend on the offer's order.
+      for o in source.offers:
+        source.catalogErrors.add (platformKey(o.platform),
+                                  "answered 503 for " & platformKey(o.platform))
+      let vm = newChangesVM(source, testRunsScope())
+      vm.load()
+      vm.selectTab(rtTests)
+      check source.offers.len == 4
+      let notice = vm.testsNotice
+      check notice.startsWith(TestRunsUnavailablePrefix)
+      let reasons = notice[TestRunsUnavailablePrefix.len .. ^1].split("; ")
+      check reasons.len == source.offers.len
+      for o in source.offers:
+        let key = platformKey(o.platform)
+        check vm.feed.platformLabelOf(key) & ": answered 503 for " & key in reasons
+      # No catalog names the test: no cells, every reason is the notice
+      # (not that the catalog names no such test), and the link shows the
+      # panel with nothing selected.
+      check vm.testCells(depthEntry).len == 0
+      check vm.runAbsence(depthEntry, LinuxKey) == vm.testsNotice
+      check not vm.toggleEntry(depthEntry)
+      check vm.testsLink(depthEntry) == showTestsPanelRequest()
+      vm.dispose()
+      # A failed runs read alone still draws the notice (unchanged).
+      let noRuns = standInTab("tests-platforms", slSessionTestRuns,
+                              "the test runs could not be read: answered 503")
+      check noRuns.testsNotice == TestRunsUnavailablePrefix &
+        "the test runs could not be read: answered 503"
+      noRuns.dispose()
+      disposeRoot()
+
+  test "W10, W6: on a platform whose catalog read failed, Enter opens the recorded trace; the control is drawn available":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = recordedTabFailing(LinuxKey)
+      let unavailable = TestRunsUnavailablePrefix & "Linux x86-64: " & FailedCatalogError
+      check vm.testsNotice == unavailable
+      var linux: ChangesTestCell
+      for c in vm.testCells(depthEntry):
+        if c.platform == LinuxKey: linux = c
+      check linux.unavailable == unavailable
+      # Opening a trace already recorded needs no catalog: available, with
+      # its usual title, and the tab's reads say the same as the cell.
+      check linux.open.kind == omOpenExisting
+      check linux.open.absence == ""
+      check linux.openTitle.len > 0
+      check linux.openTitle != unavailable
+      check vm.openMode(depthEntry, LinuxKey) == linux.open
+      check vm.openTitle(depthEntry, LinuxKey) == linux.openTitle
+      # Enter on the sub-row, and Ctrl+Enter, open it; nothing is sent.
+      check vm.toggleEntry(depthEntry)
+      vm.focus.val = depthEntry & "@" & LinuxKey
+      check vm.toggleFocused()
+      check vm.traceRequests.val == 1
+      check vm.requestedTrace.val.reference.id == OneTraceId
+      check vm.requestedTrace.val.platform == LinuxKey
+      check vm.openFocused(redirected = true)
+      check vm.traceRequests.val == 2
+      check vm.scripted.record.len == 0
+      vm.dispose()
+      disposeRoot()
+
+  test "W10: on that platform Run, Record and an open control that records refuse with W10's reason and send nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = recordedTabFailing(LinuxKey)
+      let unavailable = TestRunsUnavailablePrefix & "Linux x86-64: " & FailedCatalogError
+      check vm.runAbsence(depthEntry, LinuxKey) == unavailable
+      check vm.recordAbsence(depthEntry, LinuxKey) == unavailable
+      check not vm.runTest(depthEntry, LinuxKey)
+      check not vm.recordTest(depthEntry, LinuxKey)
+      check vm.toggleEntry(depthEntry)
+      vm.focus.val = depthEntry & "@" & LinuxKey
+      check not vm.runFocused()
+      check not vm.recordFocused()
+      # With Shift the open control would record again: W10's reason.
+      vm.shiftHeld.val = true
+      check vm.openMode(depthEntry, LinuxKey).kind == omRefreshAndOpen
+      check vm.openMode(depthEntry, LinuxKey).absence == unavailable
+      check vm.openTitle(depthEntry, LinuxKey) == unavailable
+      check not vm.toggleFocused()
+      check not vm.openTrace(depthEntry, LinuxKey)
+      check vm.scripted.record.len == 0
+      check vm.traceRequests.val == 0
+      check vm.waitingToOpen == 0
+      # Another platform's Run still sends. This relies on the fixture having
+      # no active run on macOS arm64 (its only run there has finished), so no
+      # run in progress blocks the start.
+      vm.shiftHeld.val = false
+      check vm.runTest(depthEntry, MacKey)
+      check vm.scripted.record.len == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "W10: with one catalog read failed, each control on every platform acts exactly when its cell draws it available":
+    createRoot proc(disposeRoot: proc()) =
+      # The fixture's offered platforms, read from its source: the cells are
+      # one per offered platform, in the offer's order.
+      var platforms: seq[string]
+      for o in changesTestsFixture("tests-recorded").offers:
+        platforms.add platformKey(o.platform)
+      check platforms.len == 4
+      for platform in platforms:
+        for control in ["run", "record", "open", "open with Shift"]:
+          # A tab of its own per press, so one press cannot block another.
+          let vm = recordedTabFailing(LinuxKey)
+          vm.shiftHeld.val = control == "open with Shift"
+          var cell: ChangesTestCell
+          for c in vm.testCells(depthEntry):
+            if c.platform == platform: cell = c
+          let drawn =
+            case control
+            of "run": cell.runAbsence.len == 0
+            of "record": cell.recordAbsence.len == 0
+            else: cell.open.absence.len == 0
+          let acted =
+            case control
+            of "run": vm.runTest(depthEntry, platform)
+            of "record": vm.recordTest(depthEntry, platform)
+            else: vm.openTrace(depthEntry, platform)
+          checkpoint(platform & ": " & control)
+          check acted == drawn
+          check (vm.scripted.record.len + vm.traceRequests.val > 0) == acted
+          vm.dispose()
       disposeRoot()
 
   test "W2: Open in Test Results asks the host to select the test":

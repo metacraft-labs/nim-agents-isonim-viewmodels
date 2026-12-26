@@ -197,6 +197,13 @@ type
     refusal*: string
       ## `Not started: <reason>` for the last press on it that was refused.
     focused*: bool            ## the keyboard is on its sub-row
+    unavailable*: string
+      ## `Test runs unavailable: <platform>: <error>` when this platform's
+      ## catalog read failed (W10, for that platform only); "" when it was
+      ## read. The view marks the cell unavailable: Run, Record and an open
+      ## control that would record give this reason. Opening a trace already
+      ## recorded needs no catalog, so that open control stays available,
+      ## with its usual title.
 
   PendingTraceOpen = object
     testId, platform, traceBefore: string
@@ -1029,19 +1036,42 @@ proc testRunsReady(vm: ChangesVM): bool =
   vm.feed.state.val == asReady
 
 proc testsNotice*(vm: ChangesVM): string =
-  ## Tracked: `Test runs unavailable: <reason>` when the test-run data
-  ## cannot be read (W10); "" otherwise.
-  if vm.feed.state.val == asError: TestRunsUnavailablePrefix & vm.feed.error.val
-  else: ""
+  ## Tracked: `Test runs unavailable: <reason>` when a read of the test-run
+  ## data failed (W10); "" otherwise. The reason is the feed's error when
+  ## its platforms or runs read failed, else each platform whose catalog
+  ## read failed, `<platform>: <error>`, joined by `; `: one platform's
+  ## failure names that platform only, and every platform failing names
+  ## each one's reason. A catalog the source does not hold (`missing`) is
+  ## not a failure, and the platform keeps its own reasons (W7).
+  if vm.feed.state.val == asError:
+    return TestRunsUnavailablePrefix & vm.feed.error.val
+  var failed: seq[string]
+  for c in vm.feed.catalogs:
+    if c.loaded and c.error.len > 0:
+      failed.add vm.feed.platformLabelOf(platformKey(c.platform)) & ": " & c.error
+  if failed.len > 0: TestRunsUnavailablePrefix & failed.join("; ") else: ""
+
+proc unavailableOn(vm: ChangesVM; platform: string): string =
+  ## Tracked: `Test runs unavailable: <platform>: <error>` when the catalog
+  ## read of the platform key `platform` failed; "" otherwise.
+  for c in vm.feed.catalogs:
+    if c.loaded and c.error.len > 0 and platformKey(c.platform) == platform:
+      return TestRunsUnavailablePrefix & vm.feed.platformLabelOf(platform) & ": " & c.error
+  ""
 
 proc retryTestRuns*(vm: ChangesVM) =
   ## Reads the test-run data again (W10's Retry); the change stays shown.
   vm.feed.load()
 
 proc testOf(vm: ChangesVM; key: string): tuple[testId, why: string] =
-  ## The entry's test id, or why its cells cannot be pressed.
+  ## The entry's test id, or why its cells cannot be pressed. When no
+  ## catalog names the test while a catalog read failed, the reason is the
+  ## failure: the unread catalog may name it, so "no test in the catalog"
+  ## would blame the plan for the read.
   let joined = vm.entryTest(key)
   if joined.testId.len == 0:
+    let notice = vm.testsNotice
+    if notice.len > 0: return ("", notice)
     return ("", (if joined.reason.len > 0: joined.reason else: NotInCatalogText))
   if not vm.testRunsReady:
     let notice = vm.testsNotice
@@ -1067,41 +1097,79 @@ proc isOpen*(vm: ChangesVM; key: string): bool =
   discard vm.readerRevision.val
   key in vm.openEntries and vm.canOpenEntry(key)
 
+# The tab's rule for each control of a known test on one platform: the
+# feed's rule, except that a platform whose catalog read failed gives W10's
+# reason for every control that starts a run. The cells, the reads below and
+# the presses all decide through these, so a control drawn unavailable never
+# acts and one drawn available is never refused.
+
+proc testRunAbsence(vm: ChangesVM; testId, platform: string): string =
+  let unavailable = vm.unavailableOn(platform)
+  if unavailable.len > 0: unavailable else: vm.feed.runAbsence(testId, platform)
+
+proc testRecordAbsence(vm: ChangesVM; testId, platform: string): string =
+  let unavailable = vm.unavailableOn(platform)
+  if unavailable.len > 0: unavailable else: vm.feed.recordAbsence(testId, platform)
+
+proc testOpenMode(vm: ChangesVM; testId, platform: string): OpenMode =
+  ## Opening a trace already recorded runs nothing and reads no catalog, so
+  ## it keeps the feed's answer (never blocked); the recording modes start
+  ## a run and take W10's reason.
+  result = vm.feed.openMode(testId, platform, vm.shiftHeld.val)
+  if result.kind != omOpenExisting:
+    let unavailable = vm.unavailableOn(platform)
+    if unavailable.len > 0: result.absence = unavailable
+
+proc testOpenTitle(vm: ChangesVM; testId, platform: string): string =
+  let unavailable = vm.unavailableOn(platform)
+  if unavailable.len > 0 and vm.testOpenMode(testId, platform).kind != omOpenExisting:
+    unavailable
+  else:
+    vm.feed.openTitle(testId, platform, vm.shiftHeld.val, vm.placement.val)
+
 proc runAbsence*(vm: ChangesVM; key, platform: string): string =
   ## Tracked: why Run cannot be pressed on the entry's platform (the feed's
-  ## rule); "" when it can.
+  ## rule, or W10's reason on a platform whose catalog read failed); "" when
+  ## it can.
   let t = vm.testOf(key)
-  if t.testId.len == 0: t.why else: vm.feed.runAbsence(t.testId, platform)
+  if t.testId.len == 0: t.why else: vm.testRunAbsence(t.testId, platform)
 
 proc canRun*(vm: ChangesVM; key, platform: string): bool =
   vm.runAbsence(key, platform).len == 0
 
 proc recordAbsence*(vm: ChangesVM; key, platform: string): string =
   ## Tracked: why Record cannot be pressed on the entry's platform (the
-  ## feed's rule); "" when it can.
+  ## feed's rule, or W10's reason on a platform whose catalog read failed);
+  ## "" when it can.
   let t = vm.testOf(key)
-  if t.testId.len == 0: t.why else: vm.feed.recordAbsence(t.testId, platform)
+  if t.testId.len == 0: t.why else: vm.testRecordAbsence(t.testId, platform)
 
 proc canRecord*(vm: ChangesVM; key, platform: string): bool =
   vm.recordAbsence(key, platform).len == 0
 
 proc openMode*(vm: ChangesVM; key, platform: string): OpenMode =
   ## Tracked: what the entry's open control does on the platform now (the
-  ## feed's rule, with Shift as the host reports it).
+  ## feed's rule, with Shift as the host reports it). On a platform whose
+  ## catalog read failed, a recording mode gives W10's reason; opening a
+  ## trace already recorded stays available.
   let t = vm.testOf(key)
   if t.testId.len == 0: OpenMode(kind: omRecordAndOpen, absence: t.why)
-  else: vm.feed.openMode(t.testId, platform, vm.shiftHeld.val)
+  else: vm.testOpenMode(t.testId, platform)
 
 proc openTitle*(vm: ChangesVM; key, platform: string): string =
-  ## Tracked: the open control's title (L11; the feed's sentence).
+  ## Tracked: the open control's title (L11; the feed's sentence, or W10's
+  ## reason where the control would record on a platform whose catalog read
+  ## failed).
   let t = vm.testOf(key)
-  if t.testId.len == 0: t.why
-  else: vm.feed.openTitle(t.testId, platform, vm.shiftHeld.val, vm.placement.val)
+  if t.testId.len == 0: t.why else: vm.testOpenTitle(t.testId, platform)
 
 proc testCells*(vm: ChangesVM; key: string): seq[ChangesTestCell] =
   ## Tracked: the entry's cells, one per offered platform in the offer's
   ## order (W1, W4); none for an entry the catalog does not know (W3) or
-  ## while the test-run data is not ready (W10).
+  ## while the test-run data is not ready (W10). A platform whose catalog
+  ## read failed keeps its cell, marked `unavailable` with that reason on
+  ## Run, Record and a recording open control (opening a recorded trace
+  ## stays available); the other platforms' cells are as usual.
   discard vm.readerRevision.val
   discard vm.tracker.revision.val
   let t = vm.testOf(key)
@@ -1112,12 +1180,11 @@ proc testCells*(vm: ChangesVM; key: string): seq[ChangesTestCell] =
                             label: vm.feed.platformLabelOf(cell.platform),
                             statusWord: statusWord(cell.status),
                             durationText: cellDurationText(cell),
-                            runAbsence: vm.feed.runAbsence(t.testId, cell.platform),
-                            recordAbsence: vm.feed.recordAbsence(t.testId, cell.platform),
+                            runAbsence: vm.testRunAbsence(t.testId, cell.platform),
+                            recordAbsence: vm.testRecordAbsence(t.testId, cell.platform),
                             recordWaiting: vm.feed.recordWaiting(t.testId, cell.platform),
-                            open: vm.feed.openMode(t.testId, cell.platform, vm.shiftHeld.val),
-                            openTitle: vm.feed.openTitle(t.testId, cell.platform,
-                                                         vm.shiftHeld.val, vm.placement.val),
+                            open: vm.testOpenMode(t.testId, cell.platform),
+                            openTitle: vm.testOpenTitle(t.testId, cell.platform),
                             refusal: vm.refusalOf(key, cell.platform),
                             focused: focus == subRowKey(key, cell.platform))
     case cell.recording
@@ -1125,6 +1192,8 @@ proc testCells*(vm: ChangesVM; key: string): seq[ChangesTestCell] =
     of recDiscarded: v.recordingWord = RecordingDiscardedText
     else: discard
     if cell.status in {tsQueued, tsRunning}: v.cancelTitle = CancelInTestsPanelText
+    v.unavailable = vm.unavailableOn(cell.platform)
+    if v.unavailable.len > 0: v.recordWaiting = false
     result.add v
 
 proc toggleEntry*(vm: ChangesVM; key: string): bool =
@@ -1158,14 +1227,14 @@ proc runTest*(vm: ChangesVM; key, platform: string): bool =
   ## Run: the entry's test on one platform (`record=none`, certified results
   ## reused). False, and nothing is sent, when Run cannot be pressed there.
   let t = vm.testOf(key)
-  if t.testId.len == 0 or vm.feed.runAbsence(t.testId, platform).len > 0: return false
+  if t.testId.len == 0 or vm.testRunAbsence(t.testId, platform).len > 0: return false
   vm.sendStart(key, platform, vm.feed.runRequest([t.testId], [platform]))
 
 proc recordTest*(vm: ChangesVM; key, platform: string): bool =
   ## Record: the entry's test on one platform (`record=all`, `reuse=never`).
   ## False, and nothing is sent, when Record cannot be pressed there.
   let t = vm.testOf(key)
-  if t.testId.len == 0 or vm.feed.recordAbsence(t.testId, platform).len > 0: return false
+  if t.testId.len == 0 or vm.testRecordAbsence(t.testId, platform).len > 0: return false
   vm.sendStart(key, platform, vm.feed.recordRequest([t.testId], [platform]))
 
 proc publishTrace(vm: ChangesVM; testId, platform: string; cell: TestCell;
@@ -1184,7 +1253,7 @@ proc openTrace*(vm: ChangesVM; key, platform: string; redirected = false): bool 
   ## once the new trace is created. `redirected` flips where it opens.
   let t = vm.testOf(key)
   if t.testId.len == 0: return false
-  let mode = vm.feed.openMode(t.testId, platform, vm.shiftHeld.val)
+  let mode = vm.testOpenMode(t.testId, platform)
   if mode.absence.len > 0: return false
   let cell = vm.feed.cellOf(t.testId, platform)
   if mode.kind == omOpenExisting:
