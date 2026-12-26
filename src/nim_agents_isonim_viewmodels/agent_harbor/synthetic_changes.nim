@@ -14,7 +14,11 @@
 ## modified, a renamed, a deleted, a binary and a deeply nested file; the
 ## uncommitted diff (`RelayUncommitted`) changes one of those files again and
 ## adds a test. Two of the plan's key source files are in the change, so they
-## come first in the Code tab.
+## come first in the Code tab. The two changed spec files are also served
+## whole after the change (`RelayBackpressureResult`, `RelayMetricsResult`),
+## at the session head's snapshot; the panel rebuilds each file before the
+## change from its hunks, so tier 1 names each requirement card by the
+## requirement its changed lines stand under.
 ##
 ## `changesFixture` builds the source of each story (`ChangesFixtureNames`);
 ## every source that holds a change is a `ScriptedActionSource`, so a
@@ -34,6 +38,9 @@ const
     ## The feedback request open for approving `specs/Relay-Metrics.md`.
   SinceMain* = DiffBase(id: MergeBase, label: "Since main")
   SessionChanges* = DiffBase(id: "session", label: "Session changes")
+  RelayHeadSnapshot* = SnapshotRef(id: "snap-relay-head",
+                                   contentId: "tree-0c0ffee")
+    ## The session head (its working tree): every diff's new side.
 
   RelayPlan* = """
 #+TITLE: Relay Backpressure Milestones
@@ -220,6 +227,35 @@ index 0000000..eeeeeee
 +    assert q.limit == 1
 """
 
+  RelayBackpressureResult* = """# Relay backpressure
+
+The relay forwards telemetry frames from the probes to the ground stations.
+
+## Requirements
+
+### RELAY-AREQ1 Forward every frame
+- A frame a probe sends reaches a ground station, or is counted as shed.
+
+### RELAY-AREQ2 Bounded queues
+Every relay queue holds at most 256 frames, and says when it is full.
+### RELAY-AREQ3 Ordered delivery
+Frames of one probe arrive in the order they were sent.
+### RELAY-AREQ4 Shed the oldest frame
+When a queue is full, the relay drops its oldest frame and counts it.
+### Flow control
+A ground station that falls behind is told to slow down.
+"""
+    ## `specs/Relay-Backpressure.md` at the session head: the file the
+    ## committed hunk's new line numbers (10 to 17) count in. Its lines 1 to
+    ## 9 are the file's before the change too (the hunk starts at line 10).
+
+  RelayMetricsResult* = """# Relay metrics
+- `relay_frames_forwarded`: frames sent on.
+- `relay_queue_depth`: frames waiting, per queue.
+"""
+    ## `specs/Relay-Metrics.md` at the session head: its added line stands
+    ## under no requirement, so it makes no tier-1 card.
+
   MalformedPlan* = """
 #+TITLE: Relay Backpressure Milestones
 
@@ -332,15 +368,26 @@ proc relayRequests*(): seq[SpecApprovalRequest] =
   @[SpecApprovalRequest(milestoneId: "RB-M2", spec: "specs/Relay-Metrics.md",
                         feedbackId: RelayApprovalRequest)]
 
+proc addRelayChange(source: ScriptedActionSource; bases: seq[DiffBase] = @[]) =
+  ## The change against the merge base, its new side at the head's
+  ## snapshot, with its two changed spec files whole at that snapshot.
+  source.addDiff(RelaySessionId, SinceMain, relayChange(), bases,
+                 snapshot = RelayHeadSnapshot)
+  source.addFileContent(RelaySessionId, RelayHeadSnapshot,
+                        "specs/Relay-Backpressure.md", RelayBackpressureResult)
+  source.addFileContent(RelaySessionId, RelayHeadSnapshot,
+                        "specs/Relay-Metrics.md", RelayMetricsResult)
+
 proc populatedChangesSource*(label = "invented change: relay backpressure"): ScriptedActionSource =
   ## The populated change: the plan, its approval request, and the change
   ## against the merge base and as the session's own diff.
   result = newScriptedActionSource(label)
   result.withPlan(relayRecord(), relayRequests())
   let bases = @[SinceMain, SessionChanges]
-  result.addDiff(RelaySessionId, SinceMain, relayChange(), bases)
+  result.addRelayChange(bases)
   result.addDiff(RelaySessionId, SessionChanges,
-                 parseUnifiedDiff(RelayUncommitted, coUncommitted), bases)
+                 parseUnifiedDiff(RelayUncommitted, coUncommitted), bases,
+                 snapshot = RelayHeadSnapshot)
 
 proc changesFixture*(name: string): AgentHarborDataSource =
   ## The source of the Changes story `name` (`ChangesFixtureNames`). Raises
@@ -361,7 +408,7 @@ proc changesFixture*(name: string): AgentHarborDataSource =
   of "malformed":
     let s = newScriptedActionSource("invented change: records that cannot approve")
     s.withPlan(relayRecord(MalformedPlan))
-    s.addDiff(RelaySessionId, SinceMain, relayChange())
+    s.addRelayChange()
     s
   of "all-passing", "all-pending":
     let s = populatedChangesSource()
@@ -375,7 +422,7 @@ proc changesFixture*(name: string): AgentHarborDataSource =
     s
   of "no-plan":
     let s = newScriptedActionSource("invented change: a task with no plan")
-    s.addDiff(RelaySessionId, SinceMain, relayChange())
+    s.addRelayChange()
     s
   of "no-spec-changes":
     let s = newScriptedActionSource("invented change: code only")

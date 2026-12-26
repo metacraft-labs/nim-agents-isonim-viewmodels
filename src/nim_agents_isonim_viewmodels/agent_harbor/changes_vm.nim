@@ -21,7 +21,17 @@
 ## diff's file list (`loadChangeDiff`) together, then, for each answer of
 ## the diff, the hunks of the changed spec and governance files
 ## (`loadFileDiff`, a fan-out), which tiers 1 and 2 are read from; it is
-## ready when all have answered. Each read is an IsoNim async value over the
+## ready when all have answered. A changed line's requirement is decided in
+## its spec file read whole, so each changed spec file is also read whole
+## after the change (`loadFileContent`, pinned to the diff's `snapshot`, the
+## files its hunks' new line numbers count in), and the file before the
+## change is that file with its hunks undone, when they apply exactly
+## (`undoHunks`). The panel is ready, and the tiers are drawn once, when
+## those reads have answered too (`specReadsPending`): a card is never drawn
+## and then renamed. A diff that names no snapshot asks no read, and a read
+## that fails, is missing or is not supported answers at once: either way
+## that file is unread, and its changed lines go to its card whose
+## requirement is unknown. Each read is an IsoNim async value over the
 ## seam (`source_loads.nim`), so an answer for a replaced load, or one that
 ## comes after the panel was disposed, moves nothing, and `state` and
 ## `error` are derived from them. A failed record read is the panel's
@@ -240,6 +250,13 @@ type
     diffOk: bool
     diffError: string
     fileStates: seq[(string, FileDiffView)]
+    specReads: seq[(string, Option[string])]
+      ## The changed spec files read whole after the change, for the diff's
+      ## answer shown, by path after the change: the text, or `none` for a
+      ## read that failed, was missing or is not supported. A file is listed
+      ## once its read has answered; dropped with the diff it was read for.
+    specReadsWaiting: Signal[int]
+      ## How many of those reads are still out (`specReadsPending`).
     tabChosen: bool
     openCards: HashSet[string]
     diffCards: HashSet[string]
@@ -301,6 +318,15 @@ type
     testsRequests*: Signal[int]
       ## Moves each time it is asked.
 
+proc specReadsPending(vm: ChangesVM): bool =
+  ## Tracked: the panel waits for the changed spec files read whole. This is
+  ## the one place that wait is decided: `state` stays `asLoading` and the
+  ## tiers stay empty while it holds, so the cards are drawn once, from the
+  ## answers, and never renamed in front of the reader. The wait is
+  ## unbounded, as the panel's wait for its diff read is: a read that never
+  ## answers keeps the panel loading. A limit on it belongs here.
+  vm.specReadsWaiting.val > 0
+
 proc foldRecord(vm: ChangesVM; review: TaskReview)
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff])
 proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile])
@@ -334,6 +360,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               testsRequest: createSignal(TestsRequest(kind: tqNone)), testsRequests: createSignal(0),
               loaded: createSignal(false),
               diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
+              specReadsWaiting: createSignal(0),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
               revision: createSignal(0), readerRevision: createSignal(0),
               readiness: newReadinessMarks("agent-harbor:"),
@@ -382,7 +409,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
       elif record == asIdle: asIdle
       elif record != asReady or diff != asReady: asLoading
       elif diffAnswer.val.isNil: asReady   # the diff could not be read
-      elif specFileLoad.done: asReady
+      elif specFileLoad.done and not vm.specReadsPending: asReady
       else: asLoading)
     vm.error = createMemo(proc(): string = recordLoad.error)
     # The opens waiting for their recording are checked by an effect over
@@ -437,9 +464,109 @@ proc reviewDiff(vm: ChangesVM): ChangeDiff =
       if path == f.path and view.state == fdLoaded:
         f = view.file
 
+proc linesOf(text: string): seq[string] =
+  ## A file's lines as a hunk numbers them from 1 (as nim-agents' tier 1
+  ## splits a file read whole): split at every line end, without the empty
+  ## piece after the last one.
+  result = text.splitLines
+  if text.len == 0 or text[^1] in {'\n', '\r'}: result.setLen(result.len - 1)
+
+proc undoHunks(file: ChangedFile; resulting: string): Option[string] =
+  ## The file before the change, rebuilt from the file after it
+  ## (`resulting`) by undoing `file`'s hunks: the lines between hunks are
+  ## kept, each hunk's added lines dropped and its removed lines put back.
+  ## `none` unless it is exact: every context and added line must be the
+  ## resulting file's line at its new number, every context and removed line
+  ## must land at its old number, each hunk must start where its header
+  ## says on both sides (the lines before it copied unchanged), and the
+  ## hunks must come in file order.
+  ## A file whose hunks are not loaded, or one `mergeBaseRelative` joined
+  ## from two diffs (its hunks count in two different files), is `none`
+  ## too. Never a guess: a side that cannot be rebuilt exactly is unread.
+  ## The text ends every line with a line feed; tier 1 reads only its lines.
+  if not file.hasHunks: return none(string)
+  var committed, uncommitted = false
+  for h in file.hunks:
+    if h.origin == coCommitted: committed = true
+    if h.origin == coUncommitted: uncommitted = true
+  if committed and uncommitted: return none(string)
+  let after = linesOf(resulting)
+  var before: seq[string]
+  var used = 0   # how many of `after`'s lines are behind us
+  for h in file.hunks:
+    # The lines before the hunk, unchanged, up to where its header puts it
+    # in each file: line `start - 1` ends the gap, or line `start` itself
+    # for a side with no lines (git's convention for `-n,0` and `+n,0`).
+    # Without this, a hunk with no context and no added line would be
+    # placed by its old numbers alone, and a drift between its two sides
+    # would go unseen.
+    let newGap = if h.newCount == 0: h.newStart else: h.newStart - 1
+    let oldGap = if h.oldCount == 0: h.oldStart else: h.oldStart - 1
+    if used > newGap or newGap > after.len: return none(string)
+    while used < newGap:
+      before.add after[used]
+      inc used
+    if before.len != oldGap: return none(string)
+    for l in h.lines:
+      case l.kind
+      of dlNoNewline: discard
+      of dlContext, dlRemoved:
+        # The unchanged lines up to this one are in both files.
+        while before.len + 1 < l.oldLine:
+          if used >= after.len: return none(string)
+          before.add after[used]
+          inc used
+        if before.len + 1 != l.oldLine: return none(string)
+        if l.kind == dlContext:
+          if used + 1 != l.newLine or used >= after.len or
+              after[used] != l.text: return none(string)
+          inc used
+        before.add l.text
+      of dlAdded:
+        while used + 1 < l.newLine:
+          if used >= after.len: return none(string)
+          before.add after[used]
+          inc used
+        if used + 1 != l.newLine or used >= after.len or after[used] != l.text:
+          return none(string)
+        inc used
+  while used < after.len:
+    before.add after[used]
+    inc used
+  var text = ""
+  for line in before: text.add line & "\n"
+  some(text)
+
+proc specReadOf(vm: ChangesVM; path: string): Option[string] =
+  for (p, text) in vm.specReads:
+    if p == path: return text
+  none(string)
+
+proc wholeFiles(vm: ChangesVM; diff: ChangeDiff): seq[WholeFile] =
+  ## The changed spec files of `diff` read whole, as nim-agents' `WholeFile`
+  ## wants each side: an added file's base is "", a deleted file's result is
+  ## "" and its base is its removed lines; any other file's result is its
+  ## read and its base that read with the hunks undone. A side that was not
+  ## read, or not rebuilt exactly, is `none`.
+  for f in diff.files:
+    if f.binary or not (f.path.isSpecFile or f.oldPath.isSpecFile): continue
+    var w = WholeFile(path: f.path)
+    if f.status == csDeleted:
+      w.resulting = some("")
+      w.base = undoHunks(f, "")
+    else:
+      w.resulting = vm.specReadOf(f.path)
+      if f.status == csAdded: w.base = some("")
+      elif w.resulting.isSome: w.base = undoHunks(f, w.resulting.get)
+    result.add w
+
 proc tierCards(vm: ChangesVM): seq[SpecCard] =
-  specCards(vm.milestonesInScope, vm.reviewDiff, hasPlan = vm.review.hasPlan,
-            staged = vm.review.record.stagedCards)
+  ## The Spec Changes tab's cards; none while the spec files' reads are out
+  ## (`specReadsPending`), so the tab is drawn once, from their answers.
+  if vm.specReadsPending: return @[]
+  let diff = vm.reviewDiff
+  specCards(vm.milestonesInScope, diff, hasPlan = vm.review.hasPlan,
+            staged = vm.review.record.stagedCards, files = vm.wholeFiles(diff))
 
 proc tabList(vm: ChangesVM): seq[ReviewTab] =
   tabsOf(vm.recordLoaded and vm.review.hasPlan)
@@ -504,6 +631,56 @@ proc fetchFile(vm: ChangesVM; path: string) =
         if target.isDisposed: return
         target.setFileState(path, fileView(f, answer))))
 
+proc askSpecRead(vm: ChangesVM; asked: SourceAnswer[seq[ChangedFile]];
+                 path, snapshotId: string) =
+  ## Reads one changed spec file whole after the change, for the diff's
+  ## answer `asked`. Its own proc so each read's closure holds its own path.
+  ## An answer that comes after a newer load of the diff (a reload, a base
+  ## change, a restart) or after the panel's disposal moves nothing, as
+  ## `fetchFile`'s; a second answer to the same read is ignored. A failed,
+  ## missing or unsupported read is an answer: the file stays unread.
+  let target = vm
+  let diffAnswer = vm.diffAnswer
+  vm.source.loadFileContent(vm.scope.sessionId, path, snapshotId,
+    whileAnswered(proc(): SourceAnswer[seq[ChangedFile]] = diffAnswer.val, asked,
+      proc(answer: DataResult[string]) =
+        if target.isDisposed: return
+        for (p, _) in target.specReads:
+          if p == path: return
+        target.specReads.add (path, (if answer.ok: some(answer.value)
+                                     else: none(string)))
+        target.specReadsWaiting.val = target.specReadsWaiting.val - 1
+        target.bump()
+        target.settleLoad()))
+
+proc specReadPaths(diff: SessionDiff): seq[string] =
+  ## The changed spec files read whole, the way nim-agents picks spec files
+  ## (`isSpecFile` on either path): all but a binary one (no lines) and a
+  ## deleted one (nothing after the change; its hunks hold it whole). Each
+  ## path once: a path listed twice would wait for an answer the second
+  ## read's guard drops.
+  for f in diff.diff.files:
+    if f.binary or f.status == csDeleted: continue
+    if (f.path.isSpecFile or f.oldPath.isSpecFile) and f.path notin result:
+      result.add f.path
+
+proc readSnapshotOf(diff: SessionDiff): string =
+  ## The snapshot the spec files are read at: the one the diff's new line
+  ## numbers count in, by id, else by content id; "" when the diff names
+  ## neither. The head is never read in its place: it may have moved since
+  ## the diff was read, and a change outside the hunks' lines would then
+  ## pass every check and place a line under the wrong requirement.
+  if diff.snapshot.id.len > 0: diff.snapshot.id else: diff.snapshot.contentId
+
+proc fetchSpecReads(vm: ChangesVM; asked: SourceAnswer[seq[ChangedFile]];
+                    paths: seq[string]) =
+  ## Reads `paths` whole, for the diff's answer `asked`, pinned to the
+  ## snapshot its hunks count in (`readSnapshotOf`). That is what is
+  ## guaranteed: each file read is the one the hunks were made against, or
+  ## no file at all. `paths` is empty when the diff names no snapshot.
+  let snapshotId = readSnapshotOf(vm.diff)
+  for path in paths: vm.askSpecRead(asked, path, snapshotId)
+
 proc foldRecord(vm: ChangesVM; review: TaskReview) =
   vm.review = review
   vm.recordLoaded = true
@@ -511,7 +688,11 @@ proc foldRecord(vm: ChangesVM; review: TaskReview) =
 
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
   ## The diff's file list; its spec and governance files without hunks are
-  ## read next (`specFileLoad`), for this answer.
+  ## read next (`specFileLoad`), and its spec files whole
+  ## (`fetchSpecReads`), for this answer. The files read whole for an
+  ## earlier answer are dropped: they may not be this diff's.
+  vm.specReads = @[]
+  vm.specReadsWaiting.val = 0
   if answer.ok:
     vm.diff = answer.value
     vm.diffOk = true
@@ -522,7 +703,16 @@ proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
       if f.path.isSpecFile or f.oldPath.isSpecFile or f.path.isGovernanceFile or
           f.oldPath.isGovernanceFile:
         specFiles.add f
-    vm.diffAnswer.val = answerOf(specFiles)
+    # The reads are counted before the answer is shown, so nothing settles
+    # the panel ready while they are still to be asked.
+    let shown = answerOf(specFiles)
+    # No snapshot named: nothing is read, and the spec files fall back.
+    let paths =
+      if readSnapshotOf(answer.value).len > 0: specReadPaths(answer.value)
+      else: @[]
+    vm.specReadsWaiting.val = paths.len
+    vm.diffAnswer.val = shown
+    vm.fetchSpecReads(shown, paths)
     # By hand: the async value would mark a diff that cannot be read too.
     vm.readiness.markComplete("changes-diff")
   else:
@@ -576,6 +766,9 @@ proc restart*(vm: ChangesVM) =
   vm.diffOk = false
   vm.diffError = ""
   vm.fileStates = @[]
+  # The spec files read whole stay until `load` withdraws the diff's answer
+  # and the next answer drops them (`foldDiff`): dropping them here, with
+  # the old answer still shown, could read the panel ready on the fallback.
   vm.bump()
   vm.load()
 
@@ -818,6 +1011,8 @@ proc selectBase*(vm: ChangesVM; base: string) =
   if base == vm.base.val: return
   vm.base.val = base
   vm.fileStates = @[]
+  # The spec files read whole are dropped with the old answer (`foldDiff`),
+  # as `restart` says.
   # Once loaded, whatever the state: a load still out was asked for the
   # previous base, and inside a batch the state may not be settled yet.
   if untrack(proc(): bool = vm.loaded.val): vm.load()

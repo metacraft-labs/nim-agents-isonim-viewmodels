@@ -37,7 +37,8 @@
 ##   runs can be held over the prototypes' scripted sources. It holds and
 ##   fails every load a viewmodel waits on (`StandInLoad`), releases a held
 ##   call with the answer its source gives at that moment (`release`), and
-##   can have no way to send an action (`noActions`).
+##   can have no way to send an action (`noActions`) or to read a file
+##   whole (`noFileContents`).
 ## - `StandInCommandSource` (`newStandInCommandSource`): the scripted
 ##   command source with its discovery answers held (`holdsDiscovery`,
 ##   `heldDiscoveries`) until `answerDiscovery` answers one with the
@@ -78,6 +79,7 @@ type
     slReviewRecord = "review record" ## `loadReviewRecord`
     slChangeDiff = "change diff"     ## `loadChangeDiff`
     slFileDiff = "file diff"         ## `loadFileDiff`
+    slFileContent = "file content"   ## `loadFileContent`
     slInboxRead = "inbox read"       ## `loadInboxRead`
     slCursorPost = "cursor post"     ## `postInboxCursor`
     slItemDetail = "item detail"     ## `loadInboxItemDetail`
@@ -88,7 +90,8 @@ type
     load*: StandInLoad
     sessionId*: string               ## a session's loads and a change's diffs
     base*: string                    ## `loadChangeDiff`, `loadFileDiff`
-    path*: string                    ## `loadFileDiff`
+    path*: string                    ## `loadFileDiff`, `loadFileContent`
+    snapshotId*: string              ## `loadFileContent`
     cursorName*: string              ## `loadInboxRead`, `postInboxCursor`
     post*: CursorPost                ## `postInboxCursor`
     item*: InboxItemRef              ## `loadInboxItemDetail`
@@ -219,6 +222,9 @@ type
     noActions*: bool
       ## True: no way to send an action (the seam's base answer, "does not
       ## provide operator actions").
+    noFileContents*: bool
+      ## True: no way to read a file whole (the seam's base answer, "does
+      ## not provide file contents").
     keepsProgressCallbacks*: bool
       ## Also keep every progress callback raw (`rawProgressCallbacks`).
     sendAfterPlans*: seq[ProgressEvent]
@@ -233,6 +239,7 @@ type
     failure*: string
     noProgressEvents*: bool
     noActions*: bool
+    noFileContents*: bool
     keepsProgressCallbacks*: bool
     sendAfterPlans*: seq[ProgressEvent]
       ## Still to send; emptied when sent, and may be refilled.
@@ -246,6 +253,7 @@ type
     heldReviewRecords*: HeldCalls[TaskReview]
     heldChangeDiffs*: HeldCalls[SessionDiff]
     heldFileDiffs*: HeldCalls[ChangedFile]
+    heldFileContents*: HeldCalls[string]
     heldInboxReads*: HeldCalls[InboxRead]
     heldCursorPosts*: HeldCalls[CursorAnswer]
     heldItemDetails*: HeldCalls[InboxItemDetail]
@@ -263,12 +271,14 @@ proc standInSourceParams*(initiatives: seq[Initiative] = @[];
                           keepsProgressCallbacks = false;
                           sendAfterPlans: seq[ProgressEvent] = @[];
                           over: AgentHarborDataSource = nil;
-                          noActions = false): StandInSourceParams =
+                          noActions = false;
+                          noFileContents = false): StandInSourceParams =
   ## The parameters; the defaults answer every load at once and keep an
   ## open, quiet progress stream, as the snapshot source does.
   StandInSourceParams(label: label, snapshot: snapshot, initiatives: initiatives,
     sessionEvents: sessionEvents, over: over, holding: holding, failing: failing,
     failure: failure, noProgressEvents: noProgressEvents, noActions: noActions,
+    noFileContents: noFileContents,
     keepsProgressCallbacks: keepsProgressCallbacks, sendAfterPlans: sendAfterPlans)
 
 proc newStandInDataSource*(params: StandInSourceParams): StandInDataSource =
@@ -278,7 +288,7 @@ proc newStandInDataSource*(params: StandInSourceParams): StandInDataSource =
     initiatives: params.initiatives, sessionEvents: params.sessionEvents,
     over: params.over, holding: params.holding, failing: params.failing,
     failure: params.failure, noProgressEvents: params.noProgressEvents,
-    noActions: params.noActions,
+    noActions: params.noActions, noFileContents: params.noFileContents,
     keepsProgressCallbacks: params.keepsProgressCallbacks,
     sendAfterPlans: params.sendAfterPlans)
 
@@ -395,6 +405,23 @@ method loadFileDiff*(source: StandInDataSource; sessionId, base, path: string;
       if source.over.isNil:
         procCall loadFileDiff(SnapshotDataSource(source), sessionId, base, path, d)
       else: source.over.loadFileDiff(sessionId, base, path, d))
+
+method loadFileContent*(source: StandInDataSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) =
+  ## One file read whole at a snapshot: held, failed, or answered at once;
+  ## the seam's "does not provide" answer (in this stand-in's label) when
+  ## `noFileContents`.
+  if source.noFileContents:
+    procCall loadFileContent(AgentHarborDataSource(source), sessionId, path,
+                             snapshotId, done)
+    return
+  source.serve(slFileContent, source.heldFileContents,
+    StandInRequest(sessionId: sessionId, path: path, snapshotId: snapshotId), done,
+    proc(d: FileContentCallback) =
+      if source.over.isNil:
+        procCall loadFileContent(SnapshotDataSource(source), sessionId, path,
+                                 snapshotId, d)
+      else: source.over.loadFileContent(sessionId, path, snapshotId, d))
 
 method loadInboxRead*(source: StandInDataSource; cursorName: string;
                       done: InboxReadCallback) =

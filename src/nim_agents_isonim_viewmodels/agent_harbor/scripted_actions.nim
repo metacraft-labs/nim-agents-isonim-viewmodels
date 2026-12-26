@@ -15,7 +15,8 @@
 ##   `OperatorAction`'s `$` writes it, so a password is recorded as
 ##   `secret supplied` and never as its text;
 ## - `ScriptedActionSource`: the data source of the Changes and Inbox
-##   prototypes. It serves given review records, change diffs, an inbox and
+##   prototypes. It serves given review records, change diffs, the files
+##   those diffs change read whole after the change, an inbox and
 ##   its item pages, keeps the inbox cursors per cursor name as a server
 ##   would (nim-agents' `walkNext` / `walkPrev`, with a version and the
 ##   targets of the next presses, and a notice to every subscriber when one
@@ -203,6 +204,8 @@ type
       ## By task id.
     diffs*: seq[(string, string, SessionDiff)]
       ## By session id and base id.
+    fileContents*: seq[(string, string, string, string)]
+      ## Files read whole: session id, snapshot id, path, the text.
     inbox*: InboxSnapshot
     details*: seq[InboxItemDetail]
     cursors*: CursorBook
@@ -231,12 +234,23 @@ proc setCursor*(source: ScriptedActionSource; name: string; cursor: InboxCursor)
   source.cursors.place(name, cursor)
 
 proc addDiff*(source: ScriptedActionSource; sessionId: string; base: DiffBase;
-              diff: ChangeDiff; bases: seq[DiffBase] = @[]) =
+              diff: ChangeDiff; bases: seq[DiffBase] = @[];
+              snapshot = SnapshotRef()) =
   ## Serves `diff` as the change of `sessionId` against `base`, offering
-  ## `bases` in the base selector (just `base` when empty).
+  ## `bases` in the base selector (just `base` when empty), its new side at
+  ## `snapshot` (unknown when empty).
   source.diffs.add (sessionId, base.id,
                     SessionDiff(diff: diff, base: base,
-                                bases: (if bases.len > 0: bases else: @[base])))
+                                bases: (if bases.len > 0: bases else: @[base]),
+                                snapshot: snapshot))
+
+proc addFileContent*(source: ScriptedActionSource; sessionId: string;
+                     snapshot: SnapshotRef; path, text: string) =
+  ## Serves `text` as the file `path` of `sessionId` at `snapshot`, read by
+  ## its id or its content id.
+  source.fileContents.add (sessionId, snapshot.id, path, text)
+  if snapshot.contentId.len > 0 and snapshot.contentId != snapshot.id:
+    source.fileContents.add (sessionId, snapshot.contentId, path, text)
 
 method loadReviewRecord*(source: ScriptedActionSource; scope: ReviewScope;
                          done: ReviewCallback) =
@@ -288,6 +302,27 @@ method loadFileDiff*(source: ScriptedActionSource; sessionId, base, path: string
   var file = found.file
   file.hasHunks = true
   done(success(file))
+
+proc headOf(source: ScriptedActionSource; sessionId: string): string =
+  ## The snapshot id a read with no snapshot names: the session's head,
+  ## which is the result side of its first diff (the merge base's).
+  for (id, _, d) in source.diffs:
+    if id == sessionId: return d.snapshot.id
+  ""
+
+method loadFileContent*(source: ScriptedActionSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) =
+  ## A file read whole at a snapshot ("": the session's head); `missing` for
+  ## one the source was not given.
+  let at = if snapshotId.len > 0: snapshotId else: source.headOf(sessionId)
+  if at.len > 0:
+    for (id, snap, p, text) in source.fileContents:
+      if id == sessionId and snap == at and p == path:
+        done(success(text))
+        return
+  done(missingResult[string]("no file " & path & " at snapshot " &
+                             (if at.len > 0: at else: "head") & " of session " &
+                             sessionId & " in " & source.label))
 
 method loadInbox*(source: ScriptedActionSource; done: InboxCallback) =
   done(success(source.inbox))

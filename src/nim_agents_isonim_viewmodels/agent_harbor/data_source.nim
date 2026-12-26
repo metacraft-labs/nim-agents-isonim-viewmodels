@@ -71,17 +71,17 @@
 ## failing source an error), and the snapshot source what a story or a test
 ## sets (`setSessionConnection`).
 ##
-## **Changes and the inbox.** A change's review record (`loadReviewRecord`),
-## its diff relative to a base (`loadChangeDiff`, the file list; and
-## `loadFileDiff`, one file's hunks, loaded when a reader opens the file), the
-## operator's inbox in the server's order (`loadInbox`, then its events through
-## `subscribeInbox`), the inbox cursor the server keeps per user and cursor
-## name, one item's page (`loadInboxItemDetail`), and the
-## operator's actions (`submitAction`). An action is the only way anything is
-## asked of a server: the base answers that the source does not provide it, so
-## a source that has no way to send an action can never report one sent. The
-## prototypes' sources answer actions from a script and never reach a server
-## (`scripted_actions.nim`).
+## **Changes and the inbox.** A change's review record (`loadReviewRecord`), its
+## diff relative to a base (`loadChangeDiff`, the file list; `loadFileDiff`, one
+## file's hunks, loaded when a reader opens the file; and `loadFileContent`, one
+## file read whole at a snapshot), the operator's inbox in the server's order
+## (`loadInbox`, then its events through `subscribeInbox`), the inbox cursor the
+## server keeps per user and cursor name, one item's page
+## (`loadInboxItemDetail`), and the operator's actions (`submitAction`). An
+## action is the only way anything is asked of a server: the base answers that
+## the source does not provide it, so a source that has no way to send an action
+## can never report one sent. The prototypes' sources answer actions from a
+## script and never reach a server (`scripted_actions.nim`).
 ##
 ## **The inbox cursor.** Previous and Next walk a cursor the server keeps
 ## (`POST /api/v1/inbox/cursors/{name}/next` and `/prev`), and a press never
@@ -205,13 +205,23 @@ type
     id*: string
     label*: string
 
+  SnapshotRef* = object
+    ## A snapshot of a session's files as the session's file list names it:
+    ## `id` is what `loadFileContent` takes, `contentId` the identity of the
+    ## tree it holds. Both "" when the source does not say.
+    id*: string
+    contentId*: string
+
   SessionDiff* = object
     ## The answer to `loadChangeDiff`: the change's file list against `base`
     ## (its files' hunks are loaded one file at a time, `loadFileDiff`), and
-    ## the bases the base selector offers.
+    ## the bases the base selector offers. `snapshot` is the files the
+    ## hunks' new line numbers count in, readable whole through
+    ## `loadFileContent`; empty when the source does not name it.
     diff*: ChangeDiff
     base*: DiffBase
     bases*: seq[DiffBase]
+    snapshot*: SnapshotRef
 
   ActionReceipt* = object
     ## The answer to a submitted action: the action as received (its
@@ -222,6 +232,7 @@ type
   ReviewCallback* = proc(answer: DataResult[TaskReview]) {.closure.}
   SessionDiffCallback* = proc(answer: DataResult[SessionDiff]) {.closure.}
   FileDiffCallback* = proc(answer: DataResult[ChangedFile]) {.closure.}
+  FileContentCallback* = proc(answer: DataResult[string]) {.closure.}
   InboxCallback* = proc(answer: DataResult[InboxSnapshot]) {.closure.}
   InboxReadCallback* = proc(answer: DataResult[InboxRead]) {.closure.}
   CursorAnswerCallback* = proc(answer: DataResult[CursorAnswer]) {.closure.}
@@ -631,6 +642,15 @@ method loadFileDiff*(source: AgentHarborDataSource; sessionId, base,
   ## does not touch.
   done(failure[ChangedFile](source.unsupported("file diffs")))
 
+method loadFileContent*(source: AgentHarborDataSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) {.base.} =
+  ## One file of a session read whole, as raw text, at `snapshotId` (a
+  ## `SnapshotRef.id` or `contentId` of the session's file list; "" reads
+  ## the session's head), from
+  ## `GET /api/v1/sessions/{id}/files/content/{filePath}?snapshotId=<id>`;
+  ## `missing` for a file the snapshot does not hold.
+  done(failure[string](source.unsupported("file contents")))
+
 method loadInbox*(source: AgentHarborDataSource; done: InboxCallback) {.base.} =
   ## The operator's inbox, in the server's order (`GET /api/v1/inbox`).
   done(failure[InboxSnapshot](source.unsupported("the inbox")))
@@ -864,6 +884,10 @@ method loadFileDiff*(source: PendingDataSource; sessionId, base, path: string;
                      done: FileDiffCallback) =
   discard
 
+method loadFileContent*(source: PendingDataSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) =
+  discard
+
 method submitAction*(source: PendingDataSource; action: OperatorAction;
                      done: ActionCallback) =
   ## Accepted; never answered: an action that stays `submitting`.
@@ -942,6 +966,10 @@ method loadChangeDiff*(source: FailingDataSource; sessionId, base: string;
 method loadFileDiff*(source: FailingDataSource; sessionId, base, path: string;
                      done: FileDiffCallback) =
   done(failure[ChangedFile](source.error))
+
+method loadFileContent*(source: FailingDataSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) =
+  done(failure[string](source.error))
 
 method loadInbox*(source: FailingDataSource; done: InboxCallback) =
   done(failure[InboxSnapshot](source.error))

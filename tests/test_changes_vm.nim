@@ -15,21 +15,24 @@
 ##   front of that scripted source, for what it cannot stage:
 ##   - with no way to send an action (`noActions`): a source that must
 ##     never show one as sent;
+##   - with no way to read a file whole (`noFileContents`): the scripted
+##     source serves its spec files whole, so only the seam's base answer
+##     shows a source that cannot, whose cards must still be drawn;
 ##   - failing the session's test-runs read while the platforms and the
 ##     catalogs answer (`standInTab`): the scripted source's
 ##     `testRunsError` fails every test-run read at once and its
 ##     `catalogErrors` fail only catalogs, so it cannot fail the runs alone;
 ##   - holding the catalogs' reads until the test answers them: the scripted
 ##     source answers at once, so it cannot show the catalogs still loading;
-##   - holding its file reads, and its record and diff reads, while each is
-##     in `holding` (`heldChanges`), and failing them while each is in
-##     `failing`, each held read answered when the test says with the
-##     scripted source's answer at that time: a server whose reads answer
-##     late, which the scripted source (answering at once) cannot show, and
-##     the only way to deliver an answer for a replaced load, one inside the
-##     batch of a reload, or one after the panel was disposed (no other seam
-##     source holds a change's reads: `PendingDataSource` never answers
-##     them).
+##   - holding its file reads, its whole-file reads (`slFileContent`) and
+##     its record and diff reads while each is in `holding` (`heldChanges`),
+##     and failing them while each is in `failing`, each held read answered
+##     when the test says with the scripted source's answer at that time: a
+##     server whose reads answer late, which the scripted source (answering
+##     at once) cannot show, and the only way to deliver an answer for a
+##     replaced load, one inside the batch of a reload, one after the panel
+##     was disposed, or one answer twice (no other seam source holds a
+##     change's reads: `PendingDataSource` never answers them).
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
 ## - `ScriptedTestRunSource` (through `changesTestsFixture`) is the
 ##   prototypes' production source for the Tests tab's runs per platform: the
@@ -98,6 +101,23 @@ proc keyOf(vm: ChangesVM; title: string): string =
 
 proc paths(vm: ChangesVM): seq[string] =
   for row in vm.files: result.add row.file.path
+
+proc wholeFileReads(source: StandInDataSource): seq[string] =
+  ## `path@snapshot id` of each whole-file read the stand-in holds, in call
+  ## order.
+  for i in 0 .. source.heldFileContents.high:
+    let r = source.heldFileContents.request(i)
+    result.add r.path & "@" & r.snapshotId
+
+proc standInOver(diff: ChangeDiff; files: seq[(string, string)] = @[]): StandInDataSource =
+  ## A task with no plan whose change is `diff` at the head's snapshot, with
+  ## `files` (path, text) served there, its whole-file reads held.
+  let scripted = newScriptedActionSource("invented change: one spec file")
+  scripted.addDiff(RelaySessionId, SinceMain, diff, snapshot = RelayHeadSnapshot)
+  for (path, text) in files:
+    scripted.addFileContent(RelaySessionId, RelayHeadSnapshot, path, text)
+  newStandInDataSource(standInSourceParams(
+    label = scripted.label, over = scripted, holding = {slFileContent}))
 
 suite "the tabs":
   test "test_changes_vm_tab_order: Spec Changes, Tests, Implementation Details, Code, opening on the first with content":
@@ -989,6 +1009,394 @@ suite "load states":
       check vm.rollUp(ended = true) == ""
       loading.dispose()
       failing.dispose()
+      vm.dispose()
+      disposeRoot()
+
+suite "requirement cards read from the spec file whole":
+  # Tier 1 names a card by the requirement its changed lines stand under in
+  # the spec file read whole: the file after the change is read
+  # (`loadFileContent`) and the file before it is that file with its hunks
+  # undone. The panel is loading until those reads answer, then draws the
+  # cards once; a read that fails or cannot be made gives that file's lines
+  # the card whose requirement is unknown, titled by its path.
+  const fallback = @[
+    "requirements | specs/Relay-Backpressure.md | modified [quiet]",
+    "requirements | specs/Relay-Metrics.md | modified [quiet]",
+    "governance | AGENTS.md | modified [quiet]"]
+  const named = @[
+    "requirements | RELAY-AREQ2 Bounded queues | modified [quiet]",
+    "requirements | RELAY-AREQ4 Shed the oldest frame | added [quiet]",
+    "governance | AGENTS.md | modified [quiet]"]
+  const reads = @[
+    "specs/Relay-Backpressure.md@" & RelayHeadSnapshot.id,
+    "specs/Relay-Metrics.md@" & RelayHeadSnapshot.id]
+
+  test "the tiers show loading until the reads answer, then the cards once":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      # What a view draws: the loading notice until the panel is ready,
+      # then the cards.
+      var drawn: seq[seq[string]]
+      createEffect proc() =
+        if vm.state.val == asReady: drawn.add vm.cardLine
+      vm.load()
+      check vm.state.val == asLoading
+      check vm.notice == ChangesLoadingNotice
+      check vm.specCards.len == 0
+      check source.wholeFileReads == reads
+      source.heldFileContents.release(0)
+      check vm.state.val == asLoading
+      check vm.specCards.len == 0
+      source.heldFileContents.release(1)
+      check vm.state.val == asReady
+      check vm.activeTab.val == rtSpecChanges
+      check vm.cardLine[0 .. 2] == named
+      # Every drawing of the cards was the named one: none was drawn with
+      # the fallback first.
+      check drawn.len > 0
+      for lines in drawn: check lines.len == 8 and lines[0 .. 2] == named
+      vm.dispose()
+      disposeRoot()
+
+  test "a source that cannot read files whole gives the fallback at once":
+    createRoot proc(disposeRoot: proc()) =
+      let inner = ScriptedActionSource(changesFixture("populated"))
+      let vm = newChangesVM(newStandInDataSource(standInSourceParams(
+        label = "no file contents", over = inner, noFileContents = true)), relayScope())
+      vm.load()
+      check vm.state.val == asReady
+      check vm.error.val == ""
+      check vm.tabLine[0] == "*Spec Changes 8"
+      check vm.cardLine[0 .. 2] == fallback
+      vm.dispose()
+      disposeRoot()
+
+  test "a read that fails gives the fallback at once":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.failLoad(slFileContent, "the file is gone")
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.state.val == asReady
+      check vm.error.val == ""
+      check vm.cardLine[0 .. 2] == fallback
+      vm.dispose()
+      disposeRoot()
+
+  test "a read that never answers keeps the tiers loading":
+    createRoot proc(disposeRoot: proc()) =
+      # No limit: the wait is unbounded, as the panel's wait for its diff
+      # read is (the "loading" fixture's `PendingDataSource`).
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.heldFileContents.len == 2
+      source.heldFileContents.release(0)
+      check vm.state.val == asLoading
+      check vm.notice == ChangesLoadingNotice
+      check vm.specCards.len == 0
+      check vm.tabLine[0] == "*Spec Changes 0"
+      check source.heldFileContents.pending == 1
+      vm.dispose()
+      disposeRoot()
+
+  test "a hunk whose context does not match the file read gives that file the fallback":
+    createRoot proc(disposeRoot: proc()) =
+      # The file read has one line more at its top than the file the hunk
+      # was made against, so its context lines are not at their numbers.
+      let source = ScriptedActionSource(changesFixture("no-plan"))
+      for entry in source.fileContents.mitems:
+        if entry[2] == "specs/Relay-Backpressure.md":
+          entry[3] = "An inserted first line.\n" & entry[3]
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check vm.state.val == asReady
+      check vm.cardLine == @[
+        "requirements | specs/Relay-Backpressure.md | modified [quiet]",
+        "governance | AGENTS.md | modified [quiet]",
+        "specs | specs/Relay-Backpressure.md | approval not recorded [quiet]",
+        "specs | specs/Relay-Metrics.md | approval not recorded [quiet]"]
+      vm.dispose()
+      disposeRoot()
+
+  test "a file read whole for a replaced diff, after a base change or a reload, moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.heldFileContents.len == 2
+      # Away and back: the merge base's diff answers again, and its spec
+      # files are read again for that answer.
+      vm.selectBase("session")
+      check source.heldFileContents.len == 2   # no spec file in that diff
+      check vm.state.val == asReady
+      vm.selectBase(MergeBase)
+      check source.heldFileContents.len == 4
+      let revision = vm.revision.val
+      source.heldFileContents.releaseFrom(0, 1)
+      check vm.revision.val == revision
+      check vm.state.val == asLoading
+      # A reload replaces the second answer's reads too.
+      vm.load()
+      check source.heldFileContents.len == 6
+      let reloaded = vm.revision.val
+      source.heldFileContents.releaseFrom(2, 3)
+      check vm.revision.val == reloaded
+      check vm.state.val == asLoading
+      source.heldFileContents.releaseFrom(4)
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 2] == named
+      vm.dispose()
+      disposeRoot()
+
+  test "a file read whole answered after the panel was disposed moves nothing":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.heldFileContents.len == 2
+      let revision = vm.revision.val
+      vm.dispose()
+      source.heldFileContents.releaseFrom()
+      check vm.revision.val == revision
+      disposeRoot()
+
+  test "each changed spec file is read after the change, at the diff's snapshot by its id or content id; a deleted one is not read":
+    createRoot proc(disposeRoot: proc()) =
+      const moved = """diff --git a/specs/Old-Name.md b/specs/New-Name.md
+similarity index 90%
+rename from specs/Old-Name.md
+rename to specs/New-Name.md
+index 1111111..2222222 100644
+--- a/specs/Old-Name.md
++++ b/specs/New-Name.md
+@@ -1,1 +1,1 @@
+-The old text.
++The new text.
+diff --git a/specs/Added.md b/specs/Added.md
+new file mode 100644
+index 0000000..3333333
+--- /dev/null
++++ b/specs/Added.md
+@@ -0,0 +1,1 @@
++A new spec.
+diff --git a/specs/Deleted.md b/specs/Deleted.md
+deleted file mode 100644
+index 4444444..0000000
+--- a/specs/Deleted.md
++++ /dev/null
+@@ -1,1 +0,0 @@
+-A spec no longer kept.
+diff --git a/src/relay/queue.py b/src/relay/queue.py
+index 5555555..6666666 100644
+--- a/src/relay/queue.py
++++ b/src/relay/queue.py
+@@ -1,1 +1,1 @@
+-LIMIT = 512
++LIMIT = 256
+"""
+      let scripted = newScriptedActionSource("invented change: files moved")
+      scripted.addDiff(RelaySessionId, SinceMain, parseUnifiedDiff(moved),
+                       snapshot = RelayHeadSnapshot)
+      let source = newStandInDataSource(standInSourceParams(
+        label = scripted.label, over = scripted, holding = {slFileContent}))
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.wholeFileReads == @[
+        "specs/New-Name.md@" & RelayHeadSnapshot.id,
+        "specs/Added.md@" & RelayHeadSnapshot.id]
+      # A diff that names its snapshot by content id only is read at it.
+      let byContent = newScriptedActionSource("invented change: content id")
+      byContent.addDiff(RelaySessionId, SinceMain, parseUnifiedDiff(moved),
+                        snapshot = SnapshotRef(contentId: RelayHeadSnapshot.contentId))
+      let byContentSource = newStandInDataSource(standInSourceParams(
+        label = byContent.label, over = byContent, holding = {slFileContent}))
+      let other = newChangesVM(byContentSource, relayScope())
+      other.load()
+      check byContentSource.wholeFileReads == @[
+        "specs/New-Name.md@" & RelayHeadSnapshot.contentId,
+        "specs/Added.md@" & RelayHeadSnapshot.contentId]
+      vm.dispose()
+      other.dispose()
+      disposeRoot()
+
+  test "a diff that names no snapshot asks no read, and its spec files fall back":
+    createRoot proc(disposeRoot: proc()) =
+      # The diff does not say which files its hunks count in, so the head
+      # is not read in their place: no read is asked at all.
+      let scripted = newScriptedActionSource("invented change: no snapshot")
+      scripted.addDiff(RelaySessionId, SinceMain, relayChange())
+      let source = newStandInDataSource(standInSourceParams(
+        label = scripted.label, over = scripted, holding = {slFileContent}))
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.heldFileContents.len == 0
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 2] == fallback
+      vm.dispose()
+      disposeRoot()
+
+  test "a base changed while the reads are out never draws the fallback":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      var drawn: seq[seq[string]]
+      createEffect proc() =
+        if vm.state.val == asReady: drawn.add vm.cardLine
+      vm.load()
+      check source.heldFileContents.len == 2
+      vm.selectBase("session")
+      check vm.state.val == asReady
+      vm.selectBase(MergeBase)
+      check vm.state.val == asLoading
+      source.heldFileContents.releaseFrom(2)
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 2] == named
+      for lines in drawn:
+        check "requirements | specs/Relay-Backpressure.md | modified [quiet]" notin lines
+      vm.dispose()
+      disposeRoot()
+
+  test "a restart while the reads are out waits for its own":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldFileContents.release(0)      # one read answered, one out
+      vm.restart()
+      check source.heldFileContents.len == 4
+      check vm.state.val == asLoading
+      let revision = vm.revision.val
+      source.heldFileContents.release(1)      # the replaced answer's
+      check vm.revision.val == revision
+      check vm.state.val == asLoading
+      source.heldFileContents.releaseFrom(2)
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 2] == named
+      vm.dispose()
+      disposeRoot()
+
+  test "a read answered twice counts once":
+    createRoot proc(disposeRoot: proc()) =
+      let source = heldChanges()
+      source.holding.incl slFileContent
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldFileContents.release(0)
+      source.heldFileContents.release(0)      # the same read, answered again
+      check vm.state.val == asLoading
+      source.heldFileContents.release(1)
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 2] == named
+      vm.dispose()
+      disposeRoot()
+
+  test "a deleted spec file is not read; its removed lines name its card":
+    createRoot proc(disposeRoot: proc()) =
+      const gone = """diff --git a/specs/Gone.md b/specs/Gone.md
+deleted file mode 100644
+index 4444444..0000000
+--- a/specs/Gone.md
++++ /dev/null
+@@ -1,3 +0,0 @@
+-# Gone
+-### G-REQ1 Kept no more
+-The text.
+"""
+      let source = standInOver(parseUnifiedDiff(gone))
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      check source.heldFileContents.len == 0
+      check vm.state.val == asReady
+      check vm.cardLine[0] == "requirements | G-REQ1 Kept no more | removed [quiet]"
+      vm.dispose()
+      disposeRoot()
+
+  test "a spec file changed both committed and uncommitted is not rebuilt before the change":
+    createRoot proc(disposeRoot: proc()) =
+      # Its hunks count in two files (the base and the commit, the commit
+      # and the working tree), so no file before the change is rebuilt from
+      # them: the committed lines fall back, the working tree's are read.
+      const committed = """diff --git a/specs/Joined.md b/specs/Joined.md
+index 1111111..2222222 100644
+--- a/specs/Joined.md
++++ b/specs/Joined.md
+@@ -3,1 +3,1 @@
+-First old.
++First new.
+"""
+      const uncommitted = """diff --git a/specs/Joined.md b/specs/Joined.md
+index 2222222..3333333 100644
+--- a/specs/Joined.md
++++ b/specs/Joined.md
+@@ -5,1 +5,1 @@
+-Second old.
++Second new.
+"""
+      let source = standInOver(mergeBaseRelative(parseUnifiedDiff(committed),
+        parseUnifiedDiff(uncommitted, coUncommitted)),
+        @[("specs/Joined.md",
+           "# J\n### J-REQ1 First\nFirst new.\n### J-REQ2 Second\nSecond new.\n")])
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldFileContents.releaseFrom()
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 1] == @[
+        "requirements | specs/Joined.md | modified [quiet]",
+        "requirements | J-REQ2 Second | modified [quiet]"]
+      vm.dispose()
+      disposeRoot()
+
+  test "a spec file with two hunks, the second a pure insertion, is rebuilt and named":
+    createRoot proc(disposeRoot: proc()) =
+      const two = """diff --git a/specs/Two.md b/specs/Two.md
+index 1111111..2222222 100644
+--- a/specs/Two.md
++++ b/specs/Two.md
+@@ -3,1 +3,1 @@
+-One old.
++One new.
+@@ -5,0 +6,1 @@
++Two added.
+"""
+      let source = standInOver(parseUnifiedDiff(two), @[("specs/Two.md",
+        "# T\n### T-REQ1 One\nOne new.\n### T-REQ2 Two\nTwo.\nTwo added.\n")])
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldFileContents.releaseFrom()
+      check vm.state.val == asReady
+      check vm.cardLine[0 .. 1] == @[
+        "requirements | T-REQ1 One | modified [quiet]",
+        "requirements | T-REQ2 Two | modified [quiet]"]
+      vm.dispose()
+      disposeRoot()
+
+  test "a hunk whose header does not start where its lines do gives that file the fallback":
+    createRoot proc(disposeRoot: proc()) =
+      # A removal with no context: its old side starts at line 3, its new
+      # side says after line 3 of the file read, which is one line further
+      # on. Placed by its old numbers alone, it would sit under T-REQ1.
+      const drift = """diff --git a/specs/Drift.md b/specs/Drift.md
+index 1111111..2222222 100644
+--- a/specs/Drift.md
++++ b/specs/Drift.md
+@@ -3,1 +3,0 @@
+-Text one.
+"""
+      let source = standInOver(parseUnifiedDiff(drift), @[("specs/Drift.md",
+        "# Spec\n### T-REQ1 One\n### T-REQ2 Two\nText two.\n")])
+      let vm = newChangesVM(source, relayScope())
+      vm.load()
+      source.heldFileContents.releaseFrom()
+      check vm.state.val == asReady
+      check vm.cardLine[0] == "requirements | specs/Drift.md | modified [quiet]"
       vm.dispose()
       disposeRoot()
 
