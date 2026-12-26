@@ -1375,6 +1375,58 @@ suite "the Tests tab's runs per platform":
       vm.dispose()
       disposeRoot()
 
+  test "W1, W2 on P3's Tests stories: all passing, all pending and no spec changes have test runs":
+    # The all-passing, all-pending and no-spec-changes stories of the
+    # Changes panel draw W1's marks and W2's link in their Tests tab, so
+    # each needs a source whose test-run reads answer: only
+    # `tests-runs-failing` shows W10 on purpose.
+    createRoot proc(disposeRoot: proc()) =
+      for name in ["tests-all-passing", "tests-all-pending", "tests-no-spec-changes"]:
+        check name in ChangesTestsFixtureNames
+      let slowTest = relayTestId("test_slow_station_is_told_to_slow_down")
+
+      # All passing: the plan says passing, and a run passed every test on
+      # the three platforms it ran on.
+      let passing = tabOver("tests-all-passing")
+      check passing.testsNotice == ""
+      for g in passing.tests:
+        for e in g.entries: check e.status == vsPassing
+      check passing.cellLine(depthEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                              "macOS arm64 passed", "Windows x86-64 passed"]
+      check passing.cellLine(boundEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                              "macOS arm64 passed", "Windows x86-64 passed"]
+      check passing.testCells(runbookEntry).len == 0
+      check passing.openInTests(depthEntry)
+      check passing.testsRequest.val == depthTest
+      passing.dispose()
+
+      # All pending: the plan says pending and nothing has run yet, so every
+      # cell is `not run` (W1's `·`), and the link is there.
+      let pending = tabOver("tests-all-pending")
+      check pending.testsNotice == ""
+      for g in pending.tests:
+        for e in g.entries: check e.status == vsPending
+      check pending.cellLine(boundEntry) == @["Linux x86-64 not run", "Linux arm64 not run",
+                                              "macOS arm64 not run", "Windows x86-64 not run"]
+      check pending.openInTests(boundEntry)
+      check pending.testsRequest.val == boundTest
+      pending.dispose()
+
+      # No spec changes: the code-only change's two entries, with the
+      # finished run's cells.
+      let codeOnly = tabOver("tests-no-spec-changes")
+      check codeOnly.notice == ""
+      check codeOnly.testsNotice == ""
+      check codeOnly.entries == @[depthEntry, slowEntry]
+      check codeOnly.cellLine(depthEntry) == @["Linux x86-64 failed", "Linux arm64 not run",
+                                               "macOS arm64 passed", "Windows x86-64 failed"]
+      check codeOnly.cellLine(slowEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
+                                              "macOS arm64 passed", "Windows x86-64 passed"]
+      check codeOnly.openInTests(slowEntry)
+      check codeOnly.testsRequest.val == slowTest
+      codeOnly.dispose()
+      disposeRoot()
+
   test "the open entries survive a restart; a source without test runs leaves P3's tab as it was":
     createRoot proc(disposeRoot: proc()) =
       let vm = tabOver("tests-platforms")

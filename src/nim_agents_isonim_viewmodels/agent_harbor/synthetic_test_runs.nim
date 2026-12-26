@@ -18,8 +18,9 @@
 ## - `testRunScenario()` is the playback scenario `test-run`;
 ## - `changesTestsFixture(name)` (`ChangesTestsFixtureNames`) is the source of
 ##   each story of the Changes panel's Tests tab with its per-platform rows:
-##   the populated change of `synthetic_changes.nim` (its plan, its approval
-##   request, its diffs) served together with these test runs.
+##   a change of `synthetic_changes.nim` (its plan, its approval request, its
+##   diffs; the populated one, or the all-passing, all-pending or code-only
+##   one) served together with these test runs.
 
 import std/[json, strutils]
 import nim_agents/agent_harbor/[test_runs, trace_links]
@@ -257,6 +258,24 @@ proc finishedRun*(id = "run-1"): TestRunState =
   result.foldEvents(mac)
   result.foldEvents(windows)
 
+proc passedRun*(id = "run-1"): TestRunState =
+  ## Every test passed on the three platforms of `finishedRun`: Linux
+  ## x86-64 (`reprobuild`), macOS arm64 (`ah-executors`) and Windows x86-64
+  ## (`reprobuild`, whose catalog lacks the window test).
+  let tests = relayTests()
+  result = newTestRunState(id, @[LinuxX86, MacArm, WindowsX86], @["reprobuild", "ah-executors", "reprobuild"],
+                  tests[0 .. ^2], startedMs = 120_000)
+  var events = @[runStartedEvent(id, LinuxX86, "reprobuild", "pytest")]
+  events.add passAll(id, LinuxX86, tests, 15)
+  events.add runFinishedEvent(id, LinuxX86)
+  events.add runStartedEvent(id, MacArm, "ah-executors", "pytest")
+  events.add passAll(id, MacArm, tests, 20)
+  events.add runFinishedEvent(id, MacArm)
+  events.add runStartedEvent(id, WindowsX86, "reprobuild", "pytest")
+  events.add passAll(id, WindowsX86, tests[0 .. ^2], 30)
+  events.add runFinishedEvent(id, WindowsX86)
+  result.foldEvents(events)
+
 proc runningRun*(id = "run-2"): TestRunState =
   ## Mid-way: Linux x86-64 running with four results, macOS arm64 queued,
   ## Windows x86-64 just started.
@@ -402,19 +421,22 @@ proc testRunsFixture*(name: string): AgentHarborDataSource =
 
 const
   ChangesTestsFixtureNames* = ["tests-platforms", "tests-row-open", "tests-running",
-    "tests-recorded", "tests-refused", "tests-runs-failing"]
+    "tests-recorded", "tests-refused", "tests-runs-failing", "tests-all-passing",
+    "tests-all-pending", "tests-no-spec-changes"]
     ## Every story of the Changes panel's Tests tab with its per-platform
-    ## rows (the W stories).
+    ## rows: the W stories, and the change stories whose Tests tab carries
+    ## the marks and the link to Test Results (`all-passing`, `all-pending`,
+    ## `no-spec-changes` of `ChangesFixtureNames`, served with test runs).
   ChangesTestsRunsError* = "the test runs could not be read: " &
     "GET /api/v1/sessions/" & RelaySessionId & "/test-runs answered 503"
     ## Why the Tests tab of `tests-runs-failing` has no test-run data.
 
 proc changesTestsFixture*(name: string): ScriptedTestRunSource =
   ## The source of the Tests tab story `name` (`ChangesTestsFixtureNames`):
-  ## the populated change (`populatedChangesSource`: the plan with its
-  ## approval request, the diff since main and the session's own) served
-  ## with the relay change's platforms, catalogs and runs. Raises
-  ## `ValueError` for an unknown name.
+  ## a change (the populated one, `populatedChangesSource`: the plan with its
+  ## approval request, the diff since main and the session's own, unless
+  ## said below) served with the relay change's platforms, catalogs and
+  ## runs. Raises `ValueError` for an unknown name.
   ##
   ## - `tests-platforms`, `tests-row-open`, `tests-refused`: the finished
   ##   run; `tests-refused` refuses every start (`UnpushedReason`);
@@ -422,8 +444,18 @@ proc changesTestsFixture*(name: string): ScriptedTestRunSource =
   ## - `tests-recorded`: the finished run, then a recorded run whose trace
   ##   was kept and whose second test's recording was not;
   ## - `tests-runs-failing`: every test-run read fails
-  ##   (`ChangesTestsRunsError`); the change itself reads.
-  let change = populatedChangesSource()
+  ##   (`ChangesTestsRunsError`); the change itself reads. It is the one
+  ##   fixture whose Tests tab says the test runs are unavailable;
+  ## - `tests-all-passing`, `tests-all-pending`, `tests-no-spec-changes`:
+  ##   the change of the Changes fixture of the same name without its
+  ##   `tests-` prefix (`changesFixture`) in place of the populated one;
+  ##   all passing with a run that passed every test (`passedRun`), all
+  ##   pending with no run yet, no spec changes with the finished run.
+  let changeName = case name
+    of "tests-all-passing", "tests-all-pending", "tests-no-spec-changes":
+      name.substr("tests-".len)
+    else: "populated"
+  let change = ScriptedActionSource(changesFixture(changeName))
   result = relaySource("invented change and test runs: " & name)
   result.reviews = change.reviews
   result.diffs = change.diffs
@@ -435,6 +467,9 @@ proc changesTestsFixture*(name: string): ScriptedTestRunSource =
     result.runs = @[finishedRun()]
     result.script.setRule(oaStartTestRun, failedWith(UnpushedReason))
   of "tests-runs-failing": result.testRunsError = ChangesTestsRunsError
+  of "tests-all-passing": result.runs = @[passedRun()]
+  of "tests-all-pending": discard
+  of "tests-no-spec-changes": result.runs = @[finishedRun()]
   else: raise newException(ValueError, "no Tests tab story named " & name)
 
 # ---------------------------------------------------------------------------
