@@ -15,6 +15,12 @@
 ##   front of that scripted source, for what it cannot stage:
 ##   - with no way to send an action (`noActions`): a source that must
 ##     never show one as sent;
+##   - failing the session's test-runs read while the platforms and the
+##     catalogs answer (`standInTab`): the scripted source's
+##     `testRunsError` fails every test-run read at once and its
+##     `catalogErrors` fail only catalogs, so it cannot fail the runs alone;
+##   - holding the catalogs' reads until the test answers them: the scripted
+##     source answers at once, so it cannot show the catalogs still loading;
 ##   - holding its file reads, and its record and diff reads, while each is
 ##     in `holding` (`heldChanges`), and failing them while each is in
 ##     `failing`, each held read answered when the test says with the
@@ -38,7 +44,7 @@
 ## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
 import std/[os, strutils, unittest]
-import isonim/core/[batch, owner, signals]
+import isonim/core/[batch, computation, owner, signals]
 import isonim/services/readiness
 import nim_everywhere/fake_time
 import nim_agents/agent_harbor/[review_record, test_runs]
@@ -1040,6 +1046,17 @@ proc tabOver(fixture: string): ChangesVM =
   result.load()
   result.selectTab(rtTests)
 
+proc standInTab(fixture: string; load: StandInLoad; reason: string): ChangesVM =
+  ## The Tests tab of a W story's source behind the stand-in source, with
+  ## the test-run read `load` failing with `reason` (every other read is the
+  ## scripted source's), loaded, the Tests tab shown.
+  let scripted = changesTestsFixture(fixture)
+  let source = newStandInDataSource(standInSourceParams(label = scripted.label, over = scripted))
+  source.failLoad(load, reason)
+  result = newChangesVM(source, testRunsScope())
+  result.load()
+  result.selectTab(rtTests)
+
 proc scripted(vm: ChangesVM): ScriptedTestRunSource =
   ScriptedTestRunSource(vm.feed.source)
 
@@ -1367,13 +1384,139 @@ suite "the Tests tab's runs per platform":
   test "W2: Open in Test Results asks the host to select the test":
     createRoot proc(disposeRoot: proc()) =
       let vm = tabOver("tests-platforms")
+      check vm.testsRequest.val.kind == tqNone
+      check vm.testsLink(depthEntry) == selectTestRequest(depthTest)
       check vm.openInTests(depthEntry)
       check vm.testsRequests.val == 1
-      check vm.testsRequest.val == depthTest
-      check not vm.openInTests(runbookEntry)
+      check vm.testsRequest.val == selectTestRequest(depthTest)
+      # A known test is selected, never shown unselected.
+      check not vm.showTestsPanel(depthEntry)
       check vm.testsRequests.val == 1
       vm.dispose()
       disposeRoot()
+
+  test "W2, W3: an entry the catalog does not know shows the Tests panel with nothing selected":
+    createRoot proc(disposeRoot: proc()) =
+      let vm = tabOver("tests-platforms")
+      check vm.testsLink(runbookEntry) == showTestsPanelRequest()
+      # The empty id is still refused: it never stands for "show the panel".
+      check not vm.openInTests(runbookEntry)
+      check vm.testsRequests.val == 0
+      check vm.testsRequest.val.kind == tqNone
+      check vm.showTestsPanel(runbookEntry)
+      check vm.testsRequests.val == 1
+      check vm.testsRequest.val == showTestsPanelRequest()
+      # Asked again, the counter moves again.
+      check vm.showTestsPanel(runbookEntry)
+      check vm.testsRequests.val == 2
+      # An entry the tab does not list asks for nothing.
+      check vm.testsLink("RB-M9:no_such_test").kind == tqNone
+      check not vm.showTestsPanel("RB-M9:no_such_test")
+      check not vm.openInTests("RB-M9:no_such_test")
+      check vm.testsRequests.val == 2
+      # A view titles the link by its kind: `ShowTestsPanelTitle` for this
+      # entry, its own words for a link that selects its test. The words
+      # promise no selection.
+      check vm.testsLink(runbookEntry).kind == tqShowPanel
+      check vm.testsLink(depthEntry).kind == tqSelectTest
+      check ShowTestsPanelTitle.len > 0
+      check "select" notin ShowTestsPanelTitle.toLowerAscii
+      vm.dispose()
+      disposeRoot()
+
+  test "W2, W10: after a failed catalog read the link shows the Tests panel; after a failed runs read it selects the test":
+    createRoot proc(disposeRoot: proc()) =
+      # Every platform's catalog read fails: no entry's catalog test is
+      # known, so the link shows the panel with nothing selected.
+      let failing = changesTestsFixture("tests-platforms")
+      for o in failing.offers:
+        failing.catalogErrors.add (platformKey(o.platform),
+                                   "the test catalog could not be read: answered 503")
+      let noCatalog = newChangesVM(failing, testRunsScope())
+      noCatalog.load()
+      noCatalog.selectTab(rtTests)
+      check noCatalog.entryTest(depthEntry).testId == ""
+      check noCatalog.testCells(depthEntry).len == 0
+      check noCatalog.testsLink(depthEntry) == showTestsPanelRequest()
+      check not noCatalog.openInTests(depthEntry)
+      check noCatalog.testsRequests.val == 0
+      check noCatalog.showTestsPanel(depthEntry)
+      check noCatalog.testsRequests.val == 1
+      check noCatalog.testsRequest.val == showTestsPanelRequest()
+      noCatalog.dispose()
+
+      # The platforms read fails too (`tests-runs-failing`): the same.
+      let noPlatforms = tabOver("tests-runs-failing")
+      check noPlatforms.testsNotice.startsWith(TestRunsUnavailablePrefix)
+      check noPlatforms.testsLink(depthEntry) == showTestsPanelRequest()
+      check noPlatforms.showTestsPanel(depthEntry)
+      check noPlatforms.testsRequest.val == showTestsPanelRequest()
+      noPlatforms.dispose()
+
+      # Only the runs read fails: W10 says so and draws no marks, but the
+      # catalog still names the test, and the link selects it.
+      let noRuns = standInTab("tests-platforms", slSessionTestRuns,
+                              "the test runs could not be read: answered 503")
+      check noRuns.testsNotice.startsWith(TestRunsUnavailablePrefix)
+      check noRuns.testCells(depthEntry).len == 0
+      check noRuns.entryTest(depthEntry).testId == depthTest
+      check noRuns.testsLink(depthEntry) == selectTestRequest(depthTest)
+      check not noRuns.showTestsPanel(depthEntry)
+      check noRuns.testsRequests.val == 0
+      check noRuns.openInTests(depthEntry)
+      check noRuns.testsRequests.val == 1
+      check noRuns.testsRequest.val == selectTestRequest(depthTest)
+      noRuns.dispose()
+      disposeRoot()
+
+  test "W2: while the catalogs load the link shows the Tests panel; once they answer it selects the test":
+    createRoot proc(disposeRoot: proc()) =
+      let scripted = changesTestsFixture("tests-platforms")
+      let source = newStandInDataSource(standInSourceParams(label = scripted.label, over = scripted))
+      source.holding.incl slTestCatalog
+      let vm = newChangesVM(source, testRunsScope())
+      vm.load()
+      vm.selectTab(rtTests)
+      check source.heldTestCatalogs.len == 4
+      # Loading: no catalog test is known yet, so the link does not wait;
+      # it shows the panel with nothing selected.
+      check vm.entryTest(depthEntry).testId == ""
+      check vm.testsLink(depthEntry) == showTestsPanelRequest()
+      check not vm.openInTests(depthEntry)
+      check vm.showTestsPanel(depthEntry)
+      check vm.testsRequests.val == 1
+      check vm.testsRequest.val == showTestsPanelRequest()
+      # The catalogs answer: the same link selects the catalog test.
+      source.heldTestCatalogs.releaseFrom()
+      check vm.testsLink(depthEntry) == selectTestRequest(depthTest)
+      check not vm.showTestsPanel(depthEntry)
+      check vm.openInTests(depthEntry)
+      check vm.testsRequests.val == 2
+      check vm.testsRequest.val == selectTestRequest(depthTest)
+      vm.dispose()
+      disposeRoot()
+
+  test "W2: a value derived from the link alone moves when the record that lists the entry loads":
+    createRoot proc(disposeRoot: proc()) =
+      let scripted = changesTestsFixture("tests-platforms")
+      let source = newStandInDataSource(standInSourceParams(label = scripted.label, over = scripted))
+      source.holding.incl slReviewRecord
+      let vm = newChangesVM(source, testRunsScope())
+      vm.load()
+      let link = createMemo(proc(): TestsRequestKind = vm.testsLink(depthEntry).kind)
+      check link.val == tqNone
+      source.heldReviewRecords.releaseFrom()
+      check link.val == tqSelectTest
+      vm.dispose()
+      disposeRoot()
+
+  test "a request to select a test needs its id":
+    expect ValueError:
+      discard selectTestRequest("")
+    check selectTestRequest(depthTest).kind == tqSelectTest
+    check selectTestRequest(depthTest).testId == depthTest
+    check showTestsPanelRequest().kind == tqShowPanel
+    check showTestsPanelRequest().testId == ""
 
   test "W1, W2 on P3's Tests stories: all passing, all pending and no spec changes have test runs":
     # The all-passing, all-pending and no-spec-changes stories of the
@@ -1397,7 +1540,7 @@ suite "the Tests tab's runs per platform":
                                               "macOS arm64 passed", "Windows x86-64 passed"]
       check passing.testCells(runbookEntry).len == 0
       check passing.openInTests(depthEntry)
-      check passing.testsRequest.val == depthTest
+      check passing.testsRequest.val == selectTestRequest(depthTest)
       passing.dispose()
 
       # All pending: the plan says pending and nothing has run yet, so every
@@ -1408,8 +1551,11 @@ suite "the Tests tab's runs per platform":
         for e in g.entries: check e.status == vsPending
       check pending.cellLine(boundEntry) == @["Linux x86-64 not run", "Linux arm64 not run",
                                               "macOS arm64 not run", "Windows x86-64 not run"]
+      for key in [depthEntry, slowEntry, boundEntry]:
+        check pending.testCells(key).len == 4
+        for c in pending.testCells(key): check c.cell.status == tsNotRun
       check pending.openInTests(boundEntry)
-      check pending.testsRequest.val == boundTest
+      check pending.testsRequest.val == selectTestRequest(boundTest)
       pending.dispose()
 
       # No spec changes: the code-only change's two entries, with the
@@ -1423,7 +1569,7 @@ suite "the Tests tab's runs per platform":
       check codeOnly.cellLine(slowEntry) == @["Linux x86-64 passed", "Linux arm64 not run",
                                               "macOS arm64 passed", "Windows x86-64 passed"]
       check codeOnly.openInTests(slowEntry)
-      check codeOnly.testsRequest.val == slowTest
+      check codeOnly.testsRequest.val == selectTestRequest(slowTest)
       codeOnly.dispose()
       disposeRoot()
 

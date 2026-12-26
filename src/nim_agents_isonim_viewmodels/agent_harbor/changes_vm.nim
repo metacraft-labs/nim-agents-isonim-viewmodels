@@ -65,13 +65,22 @@
 ## with the panel. A feed that cannot be read leaves the tab as it was and
 ## says so once (`testsNotice`, `retryTestRuns`). Cancel, the platforms
 ## switched on, the record mode and reuse stay in the Tests panel, which
-## `openInTests` asks the host to show. The tab imports neither the Tests
+## the entry's link asks the host to show (`testsRequest`): with the entry's
+## catalog test selected (`openInTests`), or, where no catalog that answered
+## names the test, with nothing selected (`showTestsPanel`): an entry the
+## catalog does not know, a platforms read or every catalog read that
+## failed, and the catalogs still loading. The link does not wait for the
+## catalogs: while they load it shows the panel with nothing selected, and
+## once the catalog answers the same link selects the test. `testsLink` says
+## which, and a view titles the show-panel link `ShowTestsPanelTitle`. The
+## two are distinct kinds of `TestsRequest`: an empty test id never stands
+## for "show the panel". The tab imports neither the Tests
 ## panel's viewmodel nor the trace opener's: a trace to open is published
 ## (`requestedTrace`) for the host to hand to its trace opener.
 
 import std/[sets, strutils]
 import isonim/core/[signals, owner, computation]
-from isonim/core/batch import untrack
+from isonim/core/batch import batch, untrack
 import isonim/viewmodel
 import nim_agents/agent_harbor/operator_actions
 import nim_agents/agent_harbor/test_runs
@@ -94,8 +103,27 @@ const
     ## A queued or running cell's tooltip: the tab has no Cancel (W5).
   TestsLoadingWord* = "Loading test runs\xE2\x80\xA6"
     ## Why a cell cannot be pressed while the test-run data loads.
+  ShowTestsPanelTitle* = "Show the Tests panel"
+    ## The tooltip of an entry's link to Test Results when `testsLink` is
+    ## `tqShowPanel`: it shows the panel and selects nothing. A
+    ## `tqSelectTest` link keeps the host's own words.
 
 type
+  TestsRequestKind* = enum
+    ## What a request to the host's Tests panel asks for.
+    tqNone = "none"                ## nothing asked yet
+    tqSelectTest = "select-test"   ## show the panel with `testId` selected
+    tqShowPanel = "show-panel"     ## show the panel with nothing selected
+
+  TestsRequest* = object
+    ## A request that the host show its Tests panel, read through `kind`
+    ## and `testId`. Only `selectTestRequest` and `showTestsPanelRequest`
+    ## build one (the fields are private), so a `tqSelectTest` request
+    ## always carries a non-empty id and a `tqShowPanel` one none; the
+    ## default value is `tqNone`, nothing asked.
+    kind: TestsRequestKind
+    testId: string
+
   FileDiffState* = enum
     fdNotLoaded = "not-loaded"
     fdLoading = "loading"
@@ -259,8 +287,10 @@ type
       ## The last trace the host was asked to open, for its trace opener.
     traceRequests*: Signal[int]
       ## Moves each time a trace is asked to open.
-    testsRequest*: Signal[string]
-      ## The last test the Tests panel was asked to select (T15).
+    testsRequest*: Signal[TestsRequest]
+      ## The last request that the host show its Tests panel: a test to
+      ## select or the panel with nothing selected; `tqNone` until the
+      ## first.
     testsRequests*: Signal[int]
       ## Moves each time it is asked.
 
@@ -294,7 +324,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               shiftHeld: createSignal(false),
               placement: createSignal(PlacementContext()),
               requestedTrace: createSignal(TraceRequest()), traceRequests: createSignal(0),
-              testsRequest: createSignal(""), testsRequests: createSignal(0),
+              testsRequest: createSignal(TestsRequest(kind: tqNone)), testsRequests: createSignal(0),
               loaded: createSignal(false),
               diffAnswer: createSignal(SourceAnswer[seq[ChangedFile]](nil)),
               openCards: initHashSet[string](), diffCards: initHashSet[string](),
@@ -1183,13 +1213,72 @@ proc waitingToOpen*(vm: ChangesVM): int =
   ## How many opens wait for their recording.
   vm.pendingOpens.len
 
+proc selectTestRequest*(testId: string): TestsRequest =
+  ## A request to show the Tests panel with the catalog test `testId`
+  ## selected. Raises `ValueError` for an empty id: "nothing selected" is
+  ## `showTestsPanelRequest`, never an empty id.
+  if testId.len == 0:
+    raise newException(ValueError, "a request to select a test needs its id")
+  TestsRequest(kind: tqSelectTest, testId: testId)
+
+proc showTestsPanelRequest*(): TestsRequest =
+  ## A request to show the Tests panel with nothing selected.
+  TestsRequest(kind: tqShowPanel)
+
+proc kind*(request: TestsRequest): TestsRequestKind =
+  ## What the request asks for.
+  request.kind
+
+proc testId*(request: TestsRequest): string =
+  ## The catalog test a `tqSelectTest` request selects. The other kinds
+  ## carry none (read `kind` first; their id is empty and means nothing).
+  request.testId
+
+proc publishTestsRequest(vm: ChangesVM; request: TestsRequest) =
+  ## One batch: an effect over the request and one over its counter each
+  ## run once, and never see the new request with the old count.
+  let v = vm
+  batch proc() =
+    v.testsRequest.val = request
+    v.testsRequests.val = v.testsRequests.val + 1
+
+proc testsLink*(vm: ChangesVM; key: string): TestsRequest =
+  ## Tracked: what the entry's link to Test Results asks for, and so which
+  ## press it is and how a view titles it:
+  ## - `tqSelectTest` with the catalog test when a catalog that answered
+  ##   names it (`openInTests`; the host's own words in its tooltip). That
+  ##   holds after a failed runs read, and after a failed catalog read on a
+  ##   platform while another platform's catalog names the test;
+  ## - `tqShowPanel` when none does (`showTestsPanel`; titled
+  ##   `ShowTestsPanelTitle`): an entry the catalog does not know, a failed
+  ##   platforms read, every catalog read failed, or the catalogs still
+  ##   loading. The link does not wait: once the catalog answers, the same
+  ##   link is `tqSelectTest`;
+  ## - `tqNone` for a key the tab does not list (yet: the read is tracked,
+  ##   so it moves when the record that lists the key loads); no link.
+  discard vm.revision.val
+  if not vm.entryOf(key).found: return TestsRequest(kind: tqNone)
+  let joined = vm.entryTest(key)
+  if joined.testId.len > 0: selectTestRequest(joined.testId)
+  else: showTestsPanelRequest()
+
 proc openInTests*(vm: ChangesVM; key: string): bool =
   ## Open in Test Results (W2): asks the host to show the Tests panel with
-  ## the entry's test selected; false for an entry the catalog does not know.
+  ## the entry's test selected; false for an entry whose catalog test is
+  ## unknown (that link is `showTestsPanel`).
   let joined = vm.entryTest(key)
   if joined.testId.len == 0: return false
-  vm.testsRequest.val = joined.testId
-  vm.testsRequests.val = vm.testsRequests.val + 1
+  vm.publishTestsRequest(selectTestRequest(joined.testId))
+  true
+
+proc showTestsPanel*(vm: ChangesVM; key: string): bool =
+  ## The link of an entry no answered catalog names (`testsLink` is
+  ## `tqShowPanel`, the catalogs still loading included): asks the
+  ## host to show the Tests panel with nothing selected. False for a key the
+  ## tab does not list, and for an entry whose test is known, which the link
+  ## selects (`openInTests`).
+  if vm.testsLink(key).kind != tqShowPanel: return false
+  vm.publishTestsRequest(showTestsPanelRequest())
   true
 
 proc focusedSubRow(vm: ChangesVM): tuple[entry, platform: string] =
