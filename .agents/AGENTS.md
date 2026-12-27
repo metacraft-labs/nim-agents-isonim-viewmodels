@@ -19,7 +19,7 @@ Commands:
 - `just format`: format Nim and Nix sources.
 
 Siblings are expected next to this checkout (`../nim-agents`, `../isonim`, …);
-`.github/sibling-repos` pins the commits CI uses.
+CI clones the ones `.github/sibling-repos` names, at the commits `repro.lock` pins.
 
 Structure:
 - `src/nim_agents_isonim_viewmodels/activity_vm.nim`: reactive view over `ActivityTimeline`.
