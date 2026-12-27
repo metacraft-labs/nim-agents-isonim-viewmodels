@@ -25,42 +25,16 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      # The siblings .github/sibling-repos names are cloned beside this checkout
+      # (`../<name>`), at the revisions the committed repro.lock pins.
+      # actions/checkout cannot do it: it refuses a `path:` outside the
+      # workspace. Every repository read here is public, so no token is passed.
+      - name: Setup dev env (nix flavor)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
-          repository: metacraft-labs/nim-everywhere
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-everywhere
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-acp
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-acp
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-agent-harbor
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-agent-harbor
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-agents
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-agents
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/isonim
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../isonim
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          env-flavor: nix
           substituters: ${{ vars.SUBSTITUTERS }}
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
       # `shell: bash` is load-bearing, not style. The default `run` shell is
       # `bash -e` WITHOUT pipefail, so `cmd | tee` takes tee's exit status and a
       # failing command was reported as a passing job. `shell: bash` selects
@@ -70,7 +44,7 @@ jobs:
       - run: |
           AH_SERVER_BIN="${AH_SERVER_BIN:-$(command -v ah || true)}"
           export AH_SERVER_BIN
-          nix develop --command just test 2>&1 | tee test.log
+          dev-exec just test 2>&1 | tee test.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
@@ -85,44 +59,15 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/checkout@v4
+      # Clones the siblings as in the test job.
+      - name: Setup dev env (nix flavor)
+        uses: metacraft-labs/metacraft-github-actions/setup-dev-env@34504b1dd1d8f5d67dee2c3c24026960e754d591
         with:
-          repository: metacraft-labs/nim-everywhere
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-everywhere
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-acp
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-acp
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-agent-harbor
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-agent-harbor
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/nim-agents
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../nim-agents
-      - uses: actions/checkout@v4
-        with:
-          repository: metacraft-labs/isonim
-          # Until ActivityTimeline reaches dev, the siblings are taken at agents.
-          ref: agents
-          path: ../isonim
-      - name: Setup Nix
-        uses: metacraft-labs/devops-modules/.github/setup-nix@dev
-        with:
-          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
+          env-flavor: nix
           substituters: ${{ vars.SUBSTITUTERS }}
-          nix-github-token: ${{ secrets.GITHUB_TOKEN }}
+          trusted-public-keys: ${{ vars.TRUSTED_PUBLIC_KEYS }}
       # See the note on the first tee'd step: without pipefail, `| tee` masks failure.
-      - run: nix develop --command just lint 2>&1 | tee lint.log
+      - run: dev-exec just lint 2>&1 | tee lint.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()
