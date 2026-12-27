@@ -14,9 +14,9 @@
 ## Checks sit outside the reactive roots: a `check` inside a closure records
 ## its failure in a global and the case still reports OK.
 ##
-## When no `ah` binary or no `node` is available every case is skipped with
-## the reason printed. Native (the test); the follower under test is
-## JavaScript.
+## With `AH_SERVER_BIN` (the server to test) unset every case fails and says
+## so; with no `node` every case is skipped, with the reason printed.
+## Native (the test); the follower under test is JavaScript.
 
 import std/[json, monotimes, net, os, osproc, sequtils, streams, strutils, times,
             unittest]
@@ -36,9 +36,8 @@ probeJs = if binary.len > 0 and nodeExe.len > 0: compileProbe() else: ""
 
 template needsServer(body: untyped) =
   if binary.len == 0:
-    echo "SKIPPED: no Agent Harbor server binary: `ah` is not on PATH and " &
-      "AH_SERVER_BIN is unset"
-    skip()
+    echo NoServerBinary
+    fail()
   elif nodeExe.len == 0:
     echo "SKIPPED: no `node` on PATH to run the follower"
     skip()

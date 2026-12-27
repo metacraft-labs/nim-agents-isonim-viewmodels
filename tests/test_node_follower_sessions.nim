@@ -23,9 +23,9 @@
 ## times each (not in the same order: the server replays an ended session by
 ## timestamp).
 ##
-## When no `ah` binary or no `node` is available every case fails with the
-## reason printed: a skipped suite would read as a pass. Native (the test);
-## the follower under test is JavaScript.
+## With `AH_SERVER_BIN` (the server to test) unset, or no `node`, every case
+## fails with the reason printed: a skipped suite would read as a pass.
+## Native (the test); the follower under test is JavaScript.
 
 import std/[algorithm, json, monotimes, os, sequtils, strutils, times, unittest]
 import nim_agent_harbor
@@ -41,8 +41,7 @@ probeJs = if binary.len > 0 and nodeExe.len > 0: compileProbe() else: ""
 
 template needsServer(body: untyped) =
   if binary.len == 0:
-    echo "no Agent Harbor server binary: `ah` is not on PATH and " &
-      "AH_SERVER_BIN is unset"
+    echo NoServerBinary
     fail()
   elif nodeExe.len == 0:
     echo "no `node` on PATH to run the follower"

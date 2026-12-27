@@ -10,8 +10,8 @@
 ## closure records its failure in a global and the case still reports OK, so
 ## each case collects what it saw and asserts afterwards.
 ##
-## When no `ah` binary is available every case that needs a server is
-## skipped with the reason printed. Native only.
+## `AH_SERVER_BIN` names the server to test; unset, every case that needs it
+## fails and says so. Native only.
 
 import std/[monotimes, net, os, sequtils, strutils, times, unittest]
 import isonim/core/[owner, signals]
@@ -69,9 +69,8 @@ proc counting[T](calls: ref int): FeedCallback[T] =
 
 template needsServer(body: untyped) =
   if binary.len == 0:
-    echo "SKIPPED: no Agent Harbor server binary: `ah` is not on PATH and " &
-      "AH_SERVER_BIN is unset"
-    skip()
+    echo NoServerBinary
+    fail()
   else:
     body
 

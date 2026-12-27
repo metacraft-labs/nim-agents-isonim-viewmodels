@@ -31,8 +31,8 @@
 ## does, and no probe session can be resumed (its task fails before its
 ## agent starts).
 ##
-## When no `ah` binary is available every case fails with the reason printed:
-## a skipped suite would read as a pass. Native only.
+## `AH_SERVER_BIN` names the server to test; unset, every case that needs it
+## fails and says so: a skipped suite would read as a pass. Native only.
 
 import std/[algorithm, json, monotimes, os, sequtils, strutils, times, unittest]
 import isonim/core/[owner, signals]
@@ -108,8 +108,7 @@ let binary = serverBinary()
 
 template needsServer(body: untyped) =
   if binary.len == 0:
-    echo "no Agent Harbor server binary: `ah` is not on PATH and " &
-      "AH_SERVER_BIN is unset"
+    echo NoServerBinary
     fail()
   else:
     body

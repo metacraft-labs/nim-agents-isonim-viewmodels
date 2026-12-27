@@ -23,8 +23,8 @@
 ## needs a live session held on a question, which a private test server
 ## cannot run yet (reported to Agent Harbor's owners 2026-12-01).
 ##
-## When no `ah` binary is available every case fails with the reason printed:
-## a skipped suite would read as a pass. Native only.
+## `AH_SERVER_BIN` names the server to test; unset, every case that needs it
+## fails and says so: a skipped suite would read as a pass. Native only.
 
 import std/[monotimes, os, strutils, times, unittest]
 import nim_everywhere
@@ -79,8 +79,7 @@ let binary = serverBinary()
 
 template needsServer(body: untyped) =
   if binary.len == 0:
-    echo "no Agent Harbor server binary: `ah` is not on PATH and " &
-      "AH_SERVER_BIN is unset"
+    echo NoServerBinary
     fail()
   else:
     body

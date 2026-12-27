@@ -65,7 +65,12 @@ jobs:
       # `bash -e` WITHOUT pipefail, so `cmd | tee` takes tee's exit status and a
       # failing command was reported as a passing job. `shell: bash` selects
       # `bash --noprofile --norc -eo pipefail`.
-      - run: nix develop --command just test 2>&1 | tee test.log
+      # The tests against a real server start the one AH_SERVER_BIN names:
+      # here, the runner's own.
+      - run: |
+          AH_SERVER_BIN="${AH_SERVER_BIN:-$(command -v ah || true)}"
+          export AH_SERVER_BIN
+          nix develop --command just test 2>&1 | tee test.log
         shell: bash
       - uses: actions/upload-artifact@v4
         if: always()

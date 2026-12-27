@@ -42,7 +42,7 @@
 ##    held question in the hosts. `CT_PENDING_LIVE_ANSWER=1` runs it.
 ##
 ## What it needs, and how it fails without it (a skipped suite would read as
-## a pass): the server (`ah` on PATH, or `AH_SERVER_BIN`), `mock-agent`
+## a pass): the server (`AH_SERVER_BIN`), `mock-agent`
 ## (`MOCK_AGENT_BIN`, on PATH, or the workspace's agent-harbor build:
 ## `ah/agent-harbor/target/{debug,release}/mock-agent` above this checkout,
 ## from `cargo build -p mock-agent --bin mock-agent` there) and the scenario
@@ -160,7 +160,7 @@ let scenario = scenarioPath()
 template needsHarness(body: untyped) =
   var missing: seq[string]
   if binary.len == 0:
-    missing.add "the server: `ah` is not on PATH and AH_SERVER_BIN is unset"
+    missing.add NoServerBinary
   if mockAgent.len == 0:
     let named = getEnv("MOCK_AGENT_BIN")
     if named.len > 0:

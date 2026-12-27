@@ -15,8 +15,8 @@
 ##   published contract's (`InboxCursorPosition`, `InboxCursorAhead`).
 ##   These cases move to a real server when one serves the routes.
 ## - The last case runs against a real `ah server` (nim-agent-harbor's
-##   `testing/real_server`): it is skipped, with the reason printed, when no
-##   `ah` binary is available. What it checks depends on what that build
+##   `testing/real_server`): `AH_SERVER_BIN` names it, and the case fails
+##   when that is unset. What it checks depends on what that build
 ##   serves, which the case asks the server first (`serverServes`), because
 ##   the version an `ah` binary reports does not say: builds that all report
 ##   `0.6.16-dev` differ on whether they serve `GET /api/v1/inbox`, and builds
@@ -195,9 +195,8 @@ proc versionOf(binary: string): string =
 suite "LiveDataSource: the inbox on a real server":
   test "the read answers with no cursor; the stream is followed if served, else said gone once":
     if binary.len == 0:
-      echo "SKIPPED: no Agent Harbor server binary: `ah` is not on PATH and " &
-        "AH_SERVER_BIN is unset"
-      skip()
+      echo NoServerBinary
+      fail()
     else:
       let server = startServer(binary, "test-key")
       defer: server.stop()
@@ -208,8 +207,8 @@ suite "LiveDataSource: the inbox on a real server":
       if serves.inbox != 200:
         # Not this case's to excuse: the inbox is what it holds the source to.
         checkpoint "needs an Agent Harbor server that serves GET /api/v1/inbox; " &
-          build & " answers " & $serves.inbox & ". Put such an `ah` on PATH or " &
-          "name it in AH_SERVER_BIN (ah 0.6.17 release builds serve it; many " &
+          build & " answers " & $serves.inbox & ". Name such an `ah` " &
+          "in AH_SERVER_BIN (ah 0.6.17 release builds serve it; many " &
           "0.6.16 builds do not)."
         fail()
       else:
