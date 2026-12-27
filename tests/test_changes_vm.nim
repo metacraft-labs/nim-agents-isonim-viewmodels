@@ -2486,7 +2486,7 @@ suite "a live source's answers: plan not served, the ranges, a failed diff, the 
   test "Code's two ranges: the diff's files, then the committed paths it does not touch":
     let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
                                               changes: some(relayBranch()))))
-    check vm.rangeLabels == @["Session changes", "Committed on relay-backpressure"]
+    check vm.rangeLabels == @["This session's changes", "Committed on relay-backpressure"]
     check vm.branchNotice == ""
     vm.selectTab(rtCode)
     vm.setQuery("relay/")

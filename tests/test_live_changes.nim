@@ -397,7 +397,7 @@ suite "LiveDataSource: a session's changes (fake server)":
     check vm.branchHeader == "relay \xC2\xB7 relay-backpressure (relay-fix) \xC2\xB7 working"
     check vm.tabsShown == @[rtSpecChanges, rtTests, rtImplementation, rtCode]
     vm.selectTab(rtCode)
-    check vm.rangeLabels == @["Session changes", "Committed on relay-backpressure"]
+    check vm.rangeLabels == @["This session's changes", "Committed on relay-backpressure"]
     check vm.paths == @["src/relay/queue.py", "src/relay/limits.py"]
     check vm.files[1].mark == "Not in this session's changes"
     let diffPath = "/api/v1/sessions/" & KnownSession & "/diff"

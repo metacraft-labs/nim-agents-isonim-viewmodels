@@ -138,7 +138,7 @@ const
     ## changes after the last read.
   CouldNotReadBranchChangesText* = "Could not read the branch's changes"
   NoBranchChangesText* = "No branch changes are recorded for this session"
-  SessionChangesLabel* = "Session changes"
+  SessionChangesLabel* = "This session's changes"
     ## The label of the session diff's range in Code.
   NotInSessionChangesText* = "Not in this session's changes"
     ## The mark of a path committed on the branch that the session's diff
@@ -155,9 +155,6 @@ const
     ## What Code shows when the diff's route is not provided.
   ThisFilePart* = "this file"
     ## What a file's diff shows when its route is not provided.
-  StillCapturingText* = "Agent Harbor is still capturing this session's changes"
-    ## What a reader is told while a source reads the session's changes
-    ## again, the server still capturing them.
   ShowTestsPanelTitle* = "Show the Tests panel"
     ## The tooltip of an entry's link to Test Results when `testsLink` is
     ## `tqShowPanel`: it shows the panel and selects nothing. A
