@@ -54,6 +54,15 @@
 ##   failure carrying the server's reason, `missing` for a 404, never a
 ##   success; an action the source does not send answers a failure naming
 ##   it. The receipt keeps the action with its secrets forgotten.
+## - A session's changes (the Changes panel): `loadReviewRecord` reads the
+##   session's branch (`GET /api/v1/sessions/{id}/changes`), with the plan
+##   not served; `loadChangeDiff` its changes from its start to its head
+##   (`/diff`); `loadFileDiff` one file's hunks (`/diff/{path}`), at the head
+##   snapshot the diff named; `loadFileContent` one file whole
+##   (`/files/content/{path}`). Each is read on a worker of its own through
+##   the answer rules of `live_changes.nim`: a capture still running is read
+##   again, a 404 is decided with the session check, and each failed read is
+##   written to the log (`logFailedReads`).
 ## - Every other load and subscription answers through the base methods,
 ##   that the source does not provide it, so nothing renders as empty.
 ##
@@ -96,7 +105,7 @@ import nim_agent_harbor
 import nim_agents/agent_harbor/approval_requests
 import nim_agents/agent_harbor/[fleet_records, fleet_fold, inbox_cursor,
   operator_actions, operator_action_requests]
-import ./[data_source, host_messages, session_follows]
+import ./[data_source, host_messages, live_changes, session_follows]
 
 export SessionStreamResetReason, isFinal, DefaultFinalSettleMs
 
@@ -128,6 +137,10 @@ type
     mkActionAnswer ## an action was answered (`loadId` is the action's): `ok`,
                    ## then `text` is the receipt's message or the refusal;
                    ## `missing` for a 404
+    mkChangesPart  ## a part of a session's changes was read (`loadId`):
+                   ## `part` says how it came out, `text` is the served body,
+                   ## `data` why it was not served, `follow` how many
+                   ## requests it took
 
   Message = object
     kind: MessageKind
@@ -138,6 +151,7 @@ type
     ok, missing: bool
     text: string
     loadId: int
+    part: PartOutcome
 
   PostJob = object
     ## One cursor post for the poster worker.
@@ -190,6 +204,7 @@ type
     lwInboxRead  ## read the inbox with a cursor
     lwPoster     ## send the cursor posts until the source closes
     lwAction     ## send one operator action
+    lwChanges    ## read one part of a session's changes
 
   LoadArgs = object
     conn: Connection
@@ -202,6 +217,10 @@ type
       ## `lwAction`: the action's request, built on the host's thread.
     what: string
       ## `lwAction`: the action, named in an error.
+    route: ChangesRoute
+      ## `lwChanges`: the part's route.
+    check: HttpRequest
+      ## `lwChanges`: the session check, built on the host's thread.
 
   StreamState = object
     connected: bool
@@ -244,6 +263,17 @@ type
     decidedActions: seq[DecidedAction]
       ## Approval requests the decider has answered, answered on the next
       ## `pump()`.
+    pendingChanges: Table[int, proc(read: PartRead) {.closure.}]
+      ## The reads of a session's changes out on workers, by load.
+    refusedChanges: seq[proc() {.closure.}]
+      ## Reads of a session's changes the source does not send (a session
+      ## id or a path that names nothing), answered from `pump()`.
+    diffSnapshots: Table[string, string]
+      ## Each session's head snapshot, as its latest diff named it: its
+      ## files are read at it. Absent for an in-place session.
+    failedReadLog: proc(line: string) {.closure.}
+      ## Where each failed read of a session's changes is written
+      ## (`logFailedReads`); standard error when nil.
     streamArgs: StreamArgs
       ## The settings the source's streams start with.
     inboxStarted, posterStarted: bool
@@ -674,6 +704,24 @@ proc sendAction(args: LoadArgs) =
   if not args.shared.stopping:
     args.shared.post message
 
+proc readChanges(args: LoadArgs) =
+  ## Reads one part of a session's changes through the answer rules
+  ## (`live_changes.readPart`): a capture still running is read again while
+  ## the source is open, and a 404 is decided with the session check.
+  let client = clientOf(args.conn)
+  let shared = args.shared
+  let io = ChangesIo(
+    send: proc(request: HttpRequest): Reply =
+      try: Reply(answered: true, response: client.transport.request(request))
+      except CatchableError as error: Reply(answered: false, failure: error.msg),
+    wait: proc(ms: int): bool =
+      shared.waitOrStop(ms)
+      not shared.stopping)
+  let read = readPart(io, args.route, args.request, args.check)
+  if not shared.stopping:
+    shared.post Message(kind: mkChangesPart, loadId: args.loadId, part: read.outcome,
+                        text: read.body, data: read.reason, follow: read.reads)
+
 proc listFleet(args: LoadArgs)
 
 proc loadOnce(args: LoadArgs) {.thread.} =
@@ -684,6 +732,7 @@ proc loadOnce(args: LoadArgs) {.thread.} =
     of lwInboxRead: readInbox(args)
     of lwPoster: sendPosts(args)
     of lwAction: sendAction(args)
+    of lwChanges: readChanges(args)
 
 proc listFleet(args: LoadArgs) =
   ## A listing: read the newest page and post it as JSON text, with the
@@ -764,6 +813,7 @@ proc newLiveDataSource*(baseUrl: string; auth = HarborAuth(kind: akNone);
     pendingReads: initTable[int, InboxReadCallback](),
     pendingPosts: initTable[int, CursorAnswerCallback](),
     pendingActions: initTable[int, PendingAction](),
+    pendingChanges: initTable[int, proc(read: PartRead) {.closure.}](),
     streamArgs: StreamArgs(conn: conn, shared: shared,
       readTimeoutMs: readTimeoutMs, minBackoffMs: max(1, minBackoffMs),
       maxBackoffMs: max(minBackoffMs, maxBackoffMs), followEnded: followEnded,
@@ -918,6 +968,27 @@ proc answerAction(source: LiveDataSource; message: Message) =
     answer.missing = message.missing
     pending.done(answer)
 
+proc logFailedRead(source: LiveDataSource; line: string) =
+  if source.failedReadLog.isNil: stderr.writeLine line
+  else: source.failedReadLog(line)
+
+proc answerChangesPart(source: LiveDataSource; message: Message) =
+  var done: proc(read: PartRead) {.closure.}
+  if not source.pendingChanges.pop(message.loadId, done): return
+  let read = PartRead(outcome: message.part, body: message.text,
+                      reason: message.data, reads: message.follow)
+  if read.outcome != poServed: source.logFailedRead(read.reason)
+  done(read)
+
+proc answerRefusedChanges(source: LiveDataSource) =
+  ## The reads the source does not send, refused on this pump rather than
+  ## inside the load.
+  let refused = source.refusedChanges
+  source.refusedChanges = @[]
+  for answer in refused:
+    if source.closed: return
+    answer()
+
 proc answerRefusedActions(source: LiveDataSource) =
   ## The actions the source does not send, refused on this pump rather than
   ## inside `submitAction`.
@@ -1010,6 +1081,8 @@ proc pump*(source: LiveDataSource): int =
       source.answerCursorPost(message)
     of mkActionAnswer:
       source.answerAction(message)
+    of mkChangesPart:
+      source.answerChangesPart(message)
     of mkFleet:
       var done: FleetCallback
       if source.pendingLoads.pop(message.loadId, done):
@@ -1022,6 +1095,7 @@ proc pump*(source: LiveDataSource): int =
           except CatchableError as error:
             done(failure[FleetSnapshot]("unreadable session list: " & error.msg))
   if not source.closed: source.answerRefusedActions()
+  if not source.closed: source.answerRefusedChanges()
   if not source.closed: source.answerDecidedActions()
   if not source.closed: source.answerSessionLoads()
   if not source.closed: source.deliverInboxTime()
@@ -1041,6 +1115,8 @@ proc close*(source: LiveDataSource) =
   source.pendingActions.clear()
   source.refusedActions = @[]
   source.decidedActions = @[]
+  source.pendingChanges.clear()
+  source.refusedChanges = @[]
   # Ending, not just dropping, the subscriptions: a subscriber's handle then
   # reads inactive, so it can tell a closed source from a quiet one.
   source.frameSubscribers.endAll()
@@ -1284,3 +1360,93 @@ method submitAction*(source: LiveDataSource; action: OperatorAction;
   source.pendingActions[id] = PendingAction(done: done, action: kept)
   source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
     loadId: id, work: lwAction, request: request, what: $action.kind))
+
+# ---------------------------------------------------------------------------
+# A session's changes
+# ---------------------------------------------------------------------------
+
+proc logFailedReads*(source: LiveDataSource; log: proc(line: string) {.closure.}) =
+  ## Writes each failed read of a session's changes (its route, status,
+  ## title and detail) to `log` instead of standard error.
+  source.failedReadLog = log
+
+proc readChangesPart(source: LiveDataSource; route: ChangesRoute;
+                     sessionId: string; build: proc(client: HarborClient): HttpRequest;
+                     done: proc(read: PartRead) {.closure.}) =
+  ## Starts a worker reading one part; `done` is called from `pump()`. A
+  ## session id or a path that names nothing is refused from `pump()`,
+  ## never inside the load.
+  let client = clientOf(source.conn)
+  var request, check: HttpRequest
+  try:
+    request = build(client)
+    check = client.sessionReportRequest(sessionId)
+  except HarborError as error:
+    let reason = $route & ": " & error.msg
+    let target = source
+    source.refusedChanges.add proc() =
+      target.logFailedRead(reason)
+      done(PartRead(outcome: poFailed, reason: reason))
+    return
+  inc source.nextLoad
+  let id = source.nextLoad
+  source.pendingChanges[id] = done
+  source.startWorker(LoadArgs(conn: source.conn, shared: source.shared,
+    loadId: id, work: lwChanges, route: route, request: request, check: check))
+
+method loadReviewRecord*(source: LiveDataSource; scope: ReviewScope;
+                         done: ReviewCallback) =
+  ## The session's branch (`GET /api/v1/sessions/{id}/changes`), with the
+  ## plan not served: always an answer, the branch's record unavailable
+  ## when it could not be read (`live_changes.reviewOf`).
+  if source.closed:
+    done(failure[TaskReview]("the live source is closed"))
+    return
+  let id = scope.sessionId
+  source.readChangesPart(crChanges, id,
+    proc(client: HarborClient): HttpRequest = client.sessionChangesRequest(id),
+    proc(read: PartRead) = done(reviewOf(read)))
+
+method loadChangeDiff*(source: LiveDataSource; sessionId: string;
+                       base: string; done: SessionDiffCallback) =
+  ## The session's changes from its start to its head
+  ## (`GET /api/v1/sessions/{id}/diff`; the one base, `LiveBase`). Its head
+  ## snapshot, when it names one, pins the session's file reads.
+  if source.closed:
+    done(failure[SessionDiff]("the live source is closed"))
+    return
+  let target = source
+  source.readChangesPart(crDiff, sessionId,
+    proc(client: HarborClient): HttpRequest = client.sessionDiffRequest(sessionId),
+    proc(read: PartRead) =
+      let answer = sessionDiffOf(read)
+      if answer.ok:
+        target.diffSnapshots[sessionId] = answer.value.snapshot.id
+      done(answer))
+
+method loadFileDiff*(source: LiveDataSource; sessionId, base, path: string;
+                     done: FileDiffCallback) =
+  ## One file's hunks (`GET /api/v1/sessions/{id}/diff/{path}`), at the head
+  ## snapshot the session's diff named, or without one for an in-place
+  ## session.
+  if source.closed:
+    done(failure[ChangedFile]("the live source is closed"))
+    return
+  let snapshot = source.diffSnapshots.getOrDefault(sessionId)
+  source.readChangesPart(crFileDiff, sessionId,
+    proc(client: HarborClient): HttpRequest =
+      client.sessionFileDiffRequest(sessionId, path, snapshot),
+    proc(read: PartRead) = done(fileDiffOf(read, path)))
+
+method loadFileContent*(source: LiveDataSource; sessionId, path,
+                        snapshotId: string; done: FileContentCallback) =
+  ## One file whole (`GET /api/v1/sessions/{id}/files/content/{path}`), at
+  ## `snapshotId`.
+  if source.closed:
+    done(failure[string]("the live source is closed"))
+    return
+  source.readChangesPart(crFileContent, sessionId,
+    proc(client: HarborClient): HttpRequest =
+      client.sessionFileContentRequest(sessionId, path, snapshotId),
+    proc(read: PartRead) = done(fileContentOf(read)))
+

@@ -19,6 +19,7 @@ build-native:
     nim c {{paths}} tests/test_live_inbox.nim
     nim c {{paths}} tests/test_live_actions.nim
     nim c {{paths}} tests/test_live_approval_decider.nim
+    nim c {{paths}} tests/test_live_changes.nim
     nim c {{paths}} tests/test_agent_harbor_sessions_vm.nim
     nim c {{paths}} tests/test_session_tabs_opened.nim
     nim c {{paths}} tests/test_progress_pie.nim
@@ -85,6 +86,7 @@ test-native:
     nim c -r {{paths}} tests/test_live_inbox.nim
     nim c -r {{paths}} tests/test_live_actions.nim
     nim c -r {{paths}} tests/test_live_approval_decider.nim
+    nim c -r {{paths}} tests/test_live_changes.nim
     nim c -r {{paths}} tests/test_agent_harbor_sessions_vm.nim
     nim c -r {{paths}} tests/test_session_tabs_opened.nim
     nim c -r {{paths}} tests/test_progress_pie.nim
@@ -152,6 +154,7 @@ lint-nim:
     nim check {{paths}} tests/test_live_inbox.nim
     nim check {{paths}} tests/test_live_actions.nim
     nim check {{paths}} tests/test_live_approval_decider.nim
+    nim check {{paths}} tests/test_live_changes.nim
     nim check {{paths}} tests/test_agent_harbor_sessions_vm.nim
     nim check {{paths}} tests/test_session_tabs_opened.nim
     nim check {{paths}} tests/test_progress_pie.nim

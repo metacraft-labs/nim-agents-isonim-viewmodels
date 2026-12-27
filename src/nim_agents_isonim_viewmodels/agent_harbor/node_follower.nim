@@ -535,8 +535,13 @@ proc readCount(follower: NodeHarborFollower; feed: SessionFeed;
 
 proc readStatus(follower: NodeHarborFollower; feed: SessionFeed;
                 done: proc(status: string)) =
-  ## The session's status ("" when it cannot be read).
-  let request = follower.client.sessionReportRequest(feed.id)
+  ## The session's status ("" when it cannot be read, or when the id names
+  ## no session).
+  var request: HttpRequest
+  try: request = follower.client.sessionReportRequest(feed.id)
+  except HarborError:
+    done("")
+    return
   let (names, values) = request.headerArrays
   nodeFetchText("GET", cstring request.url, names, values, "",
     proc(status: int; body, error: cstring) =
