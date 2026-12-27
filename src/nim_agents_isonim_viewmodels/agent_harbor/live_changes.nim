@@ -310,31 +310,46 @@ proc unserved[T](read: PartRead): DataResult[T] =
   of poStillCapturing: DataResult[T](error: read.reason, stillCapturing: true)
   else: failure[T](read.reason)
 
-proc filesOf(stats: openArray[JsonNode]): seq[ChangedFile] =
+proc statusInText(files: openArray[ChangedFile]; path: string): ChangeStatus =
+  ## What a diff's text says became of `path`: its one entry's status, and a
+  ## modification for none or for several (a type change's deletion and
+  ## addition).
+  var found: seq[ChangeStatus]
+  for f in files:
+    if f.path == path: found.add f.status
+  if found.len == 1: found[0] else: csModified
+
+proc filesOf(stats: openArray[JsonNode]; text: string): seq[ChangedFile] =
   ## The server's per-file list (`files[]`): each file once, its status as
   ## the server names it (a type change is one modified file, where the
-  ## diff text holds a deletion and an addition), its previous path and
-  ## its counts.
+  ## diff text holds a deletion and an addition) or, where it names none, as
+  ## `text`, the answer's diff, has it, its previous path and its counts.
+  var parsed: seq[ChangedFile]
+  var isParsed = false
   for stat in stats:
     if stat.kind != JObject or stat{"path"}.getStr("").len == 0: continue
-    result.add ChangedFile(path: stat{"path"}.getStr(""),
-      oldPath: stat{"oldPath"}.getStr(""), status: statusOf(stat{"status"}.getStr("")),
+    let path = stat{"path"}.getStr("")
+    var status = statusOf(stat{"status"}.getStr(""))
+    if stat{"status"}.getStr("").len == 0:
+      if not isParsed: parsed = parseUnifiedDiff(text).files
+      isParsed = true
+      status = parsed.statusInText(path)
+    result.add ChangedFile(path: path,
+      oldPath: stat{"oldPath"}.getStr(""), status: status,
       binary: stat{"binary"}.getBool(false), added: stat{"linesAdded"}.getInt(0),
       removed: stat{"linesRemoved"}.getInt(0))
 
 proc sessionDiffOf*(read: PartRead): DataResult[SessionDiff] =
   ## `/diff` read: the changed files without their hunks (each file's are
   ## read when it is opened), against `LiveBase`. The files are the
-  ## server's per-file list when it sends one, else those of the diff text.
+  ## server's per-file list when it names any, else those of the diff text.
   ## A snapshot-backed diff names its head snapshot, so the file reads are
   ## pinned to it; an in-place session's (`kind` `git`) names none.
   if read.outcome != poServed: return unserved[SessionDiff](read)
   let body = jsonObjectOf(read.body).get(newJObject())
   var diff = ChangeDiff()
-  let stats = body{"files"}.getElems()
-  if stats.len > 0:
-    diff.files = filesOf(stats)
-  else:
+  diff.files = filesOf(body{"files"}.getElems(), body{"diff"}.getStr(""))
+  if diff.files.len == 0:
     diff = parseUnifiedDiff(body{"diff"}.getStr(""))
   for f in diff.files.mitems:
     f.hasHunks = false
@@ -347,13 +362,15 @@ proc sessionDiffOf*(read: PartRead): DataResult[SessionDiff] =
 
 proc fileDiffOf*(read: PartRead; path: string): DataResult[ChangedFile] =
   ## `/diff/{path}` read: the file with its hunks, its status, previous
-  ## path and counts as the server names them. A type change's diff text
-  ## holds a deletion and an addition of the path; its hunks are both's.
+  ## path and counts as the server names them, each the diff text's where it
+  ## names none. A type change's diff text holds a deletion and an addition
+  ## of the path: its hunks are both's, its status a modification.
   if read.outcome != poServed: return unserved[ChangedFile](read)
   let body = jsonObjectOf(read.body).get(newJObject())
   let parsed = parseUnifiedDiff(body{"diff"}.getStr(""))
   let named = body{"path"}.getStr(path)
   var f = ChangedFile(path: named)
+  var statuses: seq[ChangeStatus]
   for entry in parsed.files:
     if entry.path == named or parsed.files.len == 1:
       if f.hunks.len == 0 and f.oldPath.len == 0: f.oldPath = entry.oldPath
@@ -361,7 +378,10 @@ proc fileDiffOf*(read: PartRead; path: string): DataResult[ChangedFile] =
       f.added += entry.added
       f.removed += entry.removed
       f.binary = f.binary or entry.binary
-  f.status = statusOf(body{"status"}.getStr(""))
+      statuses.add entry.status
+  f.status = if body{"status"}.getStr("").len > 0: statusOf(body{"status"}.getStr(""))
+             elif statuses.len == 1: statuses[0]
+             else: csModified
   f.oldPath = body{"oldPath"}.getStr(f.oldPath)
   f.binary = body{"binary"}.getBool(f.binary)
   f.added = body{"linesAdded"}.getInt(f.added)

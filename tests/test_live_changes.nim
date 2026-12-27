@@ -272,6 +272,23 @@ suite "what the panel gets":
     check file.value.oldPath == "src/relay/buffer.py"
     check file.value.added == 1
     check file.value.removed == 1
+    # So is its status; a deletion and an addition of one path are a
+    # modification.
+    check file.value.status == csRenamed
+    const added = "diff --git a/n b/n\nnew file mode 100644\n--- /dev/null\n+++ b/n\n@@ -0,0 +1 @@\n+x\n"
+    const deleted = "diff --git a/n b/n\ndeleted file mode 100644\n--- a/n\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\n"
+    for (text, status) in [(added, csAdded), (deleted, csDeleted), (deleted & added, csModified)]:
+      check fileDiffOf(PartRead(outcome: poServed, body: $(%*{"path": "n", "diff": text})),
+                       "n").value.status == status
+    # A file list that names no file leaves the diff text's files.
+    let unnamed = sessionDiffOf(PartRead(outcome: poServed,
+      body: $(%*{"diff": RelayDiff, "files": [{"status": "added"}, 3]})))
+    check unnamed.value.diff.files.len == 2
+    # And a listed file with no status has the diff text's.
+    let listed = sessionDiffOf(PartRead(outcome: poServed,
+      body: $(%*{"diff": added & RelayDiff, "files": [{"path": "n"},
+                 {"path": "src/relay/backlog.py"}, {"path": "src/relay/queue.py"}]})))
+    check listed.value.diff.files.mapIt(it.status) == @[csAdded, csRenamed, csModified]
 
   test "the server's file list names each file once, a type change as modified":
     const typeChange = """diff --git a/bin/run b/bin/run
