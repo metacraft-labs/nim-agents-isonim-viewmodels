@@ -2,7 +2,9 @@
 ## and the tab it opens on (the milestone's "tab order"), the reader's state
 ## across restarts, the Spec Changes tiers and approval states, the Tests,
 ## Implementation Details and Code tabs, a task with no plan, the load
-## states, and the writes that go through the scripted action seam.
+## states, a live source's answers (a plan it cannot serve, the session's
+## branch beside its diff, a failed or unknown diff), and the writes that
+## go through the scripted action seam.
 ##
 ## Test doubles, and why each is justified:
 ##
@@ -34,6 +36,11 @@
 ##     was disposed, or one answer twice (no other seam source holds a
 ##     change's reads: `PendingDataSource` never answers them).
 ## - `PendingDataSource` and `FailingDataSource` are the seam's state sources.
+## - `AnsweringSource`, a scripted source whose diff or file hunks answer as
+##   the test says: a live server's answers that the scripted source never
+##   gives (a failed read, a route this server does not provide, a capture
+##   that did not finish, a session the server does not know); here, what
+##   the panel shows for each.
 ## - `ScriptedTestRunSource` (through `changesTestsFixture`) is the
 ##   prototypes' production source for the Tests tab's runs per platform: the
 ##   proposed test-run reads are not served yet and a press may not reach a
@@ -46,7 +53,7 @@
 ## through the parsers or the reducer. The
 ## readiness marks run on `FakeAsyncContext`; nothing reads wall time.
 
-import std/[os, strutils, unittest]
+import std/[options, os, strutils, unittest]
 import isonim/core/[batch, computation, owner, signals]
 import isonim/services/readiness
 import nim_everywhere/fake_time
@@ -2316,3 +2323,243 @@ suite "the Tests tab's runs per platform":
       check plain.testCells(depthEntry).len == 0
       plain.dispose()
       disposeRoot()
+
+type AnsweringSource = ref object of ScriptedActionSource
+  ## A scripted source whose diff, or a file's hunks, answer as the test
+  ## says: the scripted source answers only served or `missing`, never a
+  ## failed read, a route not provided, a capture that did not finish or a
+  ## session the server does not know, which a live source answers.
+  answersDiff, answersFile: bool
+  diffAnswer: DataResult[SessionDiff]
+  fileAnswer: DataResult[ChangedFile]
+
+method loadChangeDiff(source: AnsweringSource; sessionId, base: string;
+                      done: SessionDiffCallback) =
+  if source.answersDiff: done(source.diffAnswer)
+  else: procCall ScriptedActionSource(source).loadChangeDiff(sessionId, base, done)
+
+method loadFileDiff(source: AnsweringSource; sessionId, base, path: string;
+                    done: FileDiffCallback) =
+  if source.answersFile: done(source.fileAnswer)
+  else: procCall ScriptedActionSource(source).loadFileDiff(sessionId, base, path, done)
+
+proc answering(review: TaskReview; held = true; diff = relayChange()): AnsweringSource =
+  ## `diff` (the relay change) against the merge base, with `review` for
+  ## its task; without `held`, no record at all (`missing`).
+  result = AnsweringSource(label: "live answers", effects: true,
+                           script: newActionScript())
+  if held: result.reviews.add (RelayTaskId, review)
+  result.addDiff(RelaySessionId, SinceMain, diff)
+
+proc changesWith(source: AnsweringSource): ChangesVM =
+  result = newChangesVM(source, relayScope())
+  result.load()
+
+proc tabsShown(vm: ChangesVM): seq[ReviewTab] =
+  for t in vm.tabs: result.add t.tab
+
+proc branchFile(path, status, category: string): BranchFileChange =
+  BranchFileChange(path: path, status: status, category: category)
+
+proc relayBranch(stage = bsWorking; alias = ""): BranchChanges =
+  ## The relay session's branch: two of the diff's files committed
+  ## (`specs/Relay-Backpressure.md`, `src/relay/queue.py`), and one
+  ## committed path the diff does not touch (`src/relay/limits.py`). The
+  ## diff's other files are not committed on it yet.
+  BranchChanges(repo: "relay", branch: "relay-backpressure", sessionAlias: alias,
+    stage: stage,
+    record: BranchRecord(
+      specFiles: @[branchFile("specs/Relay-Backpressure.md", "modified", "spec")],
+      implementationFiles: @[branchFile("src/relay/queue.py", "modified", "implementation"),
+                             branchFile("src/relay/limits.py", "added", "implementation")]),
+    byCommit: @[BranchChangeGroup(key: "1a2b3c4", label: "bound the queue", kind: "commit")])
+
+suite "a live source's answers: plan not served, the ranges, a failed diff, the branch":
+  test "a plan the source cannot serve: four tabs, two of them not available":
+    let vm = changesWith(answering(TaskReview(hasPlan: false, unavailable: @[
+      UnavailablePart(name: PlanChecksPart, reason: urNotServed),
+      UnavailablePart(name: ImplementationDetailsPart, reason: urNotServed)])))
+    check vm.state.val == asReady
+    check vm.tabsShown == @[rtSpecChanges, rtTests, rtImplementation, rtCode]
+    for t in vm.tabs:
+      check t.counted == (t.tab in [rtSpecChanges, rtCode])
+      if t.tab in [rtTests, rtImplementation]:
+        check t.count == 0
+        check not t.empty
+    vm.selectTab(rtTests)
+    check vm.notice == "Not available: this Agent Harbor version does not provide the plan's checks"
+    vm.selectTab(rtImplementation)
+    check vm.notice ==
+      "Not available: this Agent Harbor version does not provide implementation details"
+    vm.dispose()
+
+  test "any part unavailable is a plan not served; none, or no record, is no plan":
+    let onePart = changesWith(answering(TaskReview(hasPlan: false, unavailable: @[
+      UnavailablePart(name: "the plan", reason: urNotServed)])))
+    check onePart.tabsShown == @[rtSpecChanges, rtTests, rtImplementation, rtCode]
+    for t in onePart.tabs: check t.counted == (t.tab in [rtSpecChanges, rtCode])
+    onePart.selectTab(rtTests)
+    check onePart.notice == "Not available: this Agent Harbor version does not provide the plan's checks"
+    let noPlan = changesWith(answering(TaskReview(hasPlan: false)))
+    check noPlan.tabsShown == @[rtSpecChanges, rtCode]
+    let notHeld = changesWith(answering(TaskReview(), held = false))
+    check notHeld.state.val == asReady
+    check notHeld.tabsShown == @[rtSpecChanges, rtCode]
+    onePart.dispose()
+    noPlan.dispose()
+    notHeld.dispose()
+
+  test "a session the server does not know is the panel's error":
+    let s = answering(TaskReview(record: relayRecord(), hasPlan: true))
+    s.answersDiff = true
+    s.diffAnswer = sessionUnknownResult[SessionDiff]("404 Session Not Found")
+    let vm = changesWith(s)
+    check vm.state.val == asError
+    check vm.error.val == "Session not found"
+    s.answersDiff = false
+    vm.restart()
+    check vm.state.val == asReady
+    check vm.error.val == ""
+    vm.dispose()
+
+  test "a failed diff, a route not provided, a capture not finished, a diff not held":
+    let s = answering(TaskReview(record: relayRecord(), hasPlan: true))
+    s.answersDiff = true
+    let cases = [
+      (failure[SessionDiff]("500 Internal Server Error"), "Could not read the session's changes"),
+      (notProvidedResult[SessionDiff]("404 API route not found"),
+       "Not available: this Agent Harbor version does not provide the session's changes"),
+      (DataResult[SessionDiff](error: "503 inspection_in_progress", stillCapturing: true),
+       "Agent Harbor did not finish capturing this session's changes"),
+      (missingResult[SessionDiff]("no session"), "No diff data")]
+    for (answer, text) in cases:
+      s.diffAnswer = answer
+      let vm = changesWith(s)
+      check vm.state.val == asReady
+      check vm.tabLine[1] == "Tests 5"
+      vm.selectTab(rtCode)
+      check vm.notice == text
+      vm.dispose()
+
+  test "a file's hunks: not provided, could not be read, or not held":
+    # `src/relay/queue.py` is opened by the reader; the spec files'
+    # hunks are read with the diff, and say the same.
+    let s = answering(TaskReview(record: relayRecord(), hasPlan: true))
+    s.answersFile = true
+    let cases = [
+      (notProvidedResult[ChangedFile]("404 API route not found"),
+       "Not available: this Agent Harbor version does not provide this file"),
+      (failure[ChangedFile]("500 Internal Server Error"), "Could not read src/relay/queue.py"),
+      (missingResult[ChangedFile]("no such file"), "no such file")]
+    for (answer, text) in cases:
+      s.fileAnswer = answer
+      let vm = changesWith(s)
+      vm.selectTab(rtCode)
+      vm.selectFile("src/relay/queue.py")
+      check vm.fileDiff("src/relay/queue.py").state == fdFailed
+      check vm.fileDiff("src/relay/queue.py").error == text
+      let spec = vm.fileDiff("specs/Relay-Metrics.md")
+      check spec.state == fdFailed
+      check spec.error == text.replace("src/relay/queue.py", "specs/Relay-Metrics.md")
+      vm.dispose()
+
+  test "a branch record that could not be read keeps the diff, files and cards":
+    let served = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true)))
+    let reasons = [(urCouldNotRead, ChangesRecordPart, "Could not read the branch's changes"),
+                   (urNotRecorded, ChangesRecordPart, "No branch changes are recorded for this session"),
+                   (urNotProvided, BranchChangesPart,
+                    "Not available: this Agent Harbor version does not provide the branch's changes")]
+    for (reason, part, text) in reasons:
+      let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+        unavailable: @[UnavailablePart(name: part, reason: reason)])))
+      check vm.state.val == asReady
+      check vm.branchNotice == text
+      check vm.branchHeader == ""
+      check vm.rangeLabels.len == 0
+      check vm.tabLine == served.tabLine
+      check vm.cardLine == served.cardLine
+      check vm.files.len == served.files.len
+      for row in vm.files: check row.mark == ""
+      vm.dispose()
+    served.dispose()
+
+  test "Code's two ranges: the diff's files, then the committed paths it does not touch":
+    let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+                                              changes: some(relayBranch()))))
+    check vm.rangeLabels == @["Session changes", "Committed on relay-backpressure"]
+    check vm.branchNotice == ""
+    vm.selectTab(rtCode)
+    vm.setQuery("relay/")
+    check vm.paths == @["src/relay/queue.py", "src/relay/backlog.py",
+      "src/relay/old_buffer.py",
+      "src/relay/transports/websocket/framing/compression/deflate/window/encoder.py",
+      "src/relay/limits.py"]
+    var marks: seq[string]
+    for row in vm.files: marks.add row.mark
+    let notYet = "Not committed on relay-backpressure yet"
+    check marks == @["", notYet, notYet, notYet, "Not in this session's changes"]
+    var committedOnly: seq[bool]
+    for row in vm.files: committedOnly.add row.committedOnly
+    check committedOnly == @[false, false, false, false, true]
+    check vm.files[^1].file.status == csAdded
+    vm.setQuery("specs/")
+    check vm.paths == @["specs/Relay-Backpressure.md", "specs/Relay-Metrics.md"]
+    check vm.files[0].mark == ""
+    check vm.files[1].mark == notYet
+    # The keyboard steps onto the branch's row, which opens to say why it
+    # has no hunks.
+    vm.setQuery("relay/")
+    vm.selectFile("src/relay/transports/websocket/framing/compression/deflate/window/encoder.py")
+    check vm.stepFile(1)
+    check vm.selectedFile.val == "src/relay/limits.py"
+    check vm.selectedPosition == "5 of 5"
+    check not vm.stepFile(1)
+    check vm.fileDiff("src/relay/limits.py").state == fdFailed
+    check vm.fileDiff("src/relay/limits.py").error == "Not in this session's changes"
+    vm.dispose()
+
+  test "a diff with no files keeps the branch's rows, and the filter can hide them":
+    let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+      changes: some(relayBranch())), diff = ChangeDiff()))
+    vm.selectTab(rtCode)
+    check vm.notice == ""
+    check vm.paths == @["specs/Relay-Backpressure.md", "src/relay/queue.py",
+                        "src/relay/limits.py"]
+    for row in vm.files: check row.mark == "Not in this session's changes"
+    check vm.filesNotice == ""
+    vm.setQuery("no such file")
+    check vm.paths.len == 0
+    check vm.filesNotice == "No files match the current filters"
+    vm.dispose()
+
+  test "a branch record with nothing to show says why":
+    var noBranch = relayBranch()
+    noBranch.branch = ""
+    var nothing = relayBranch()
+    nothing.record = BranchRecord()
+    nothing.byCommit = @[]
+    var addsUpToNothing = relayBranch()
+    addsUpToNothing.record = BranchRecord()
+    let texts = [(noBranch, "No branch changes are recorded for this session"),
+                 (nothing, "Nothing on relay-backpressure is waiting to land, or Agent " &
+                           "Harbor found no branch to compare it with"),
+                 (addsUpToNothing, "The commits on relay-backpressure add up to no file changes")]
+    for (changes, text) in texts:
+      let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+                                                changes: some(changes))))
+      check vm.branchNotice == text
+      vm.dispose()
+
+  test "the branch header: repository, branch and stage, with the alias":
+    let stages = [(bsWorking, "working"), (bsWaitingForReview, "waiting for review"),
+                  (bsLanding, "landing")]
+    for (stage, word) in stages:
+      let vm = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+                                                changes: some(relayBranch(stage)))))
+      check vm.branchHeader == "relay \xC2\xB7 relay-backpressure \xC2\xB7 " & word
+      vm.dispose()
+    let aliased = changesWith(answering(TaskReview(record: relayRecord(), hasPlan: true,
+      changes: some(relayBranch(bsWaitingForReview, alias = "relay-fix")))))
+    check aliased.branchHeader ==
+      "relay \xC2\xB7 relay-backpressure (relay-fix) \xC2\xB7 waiting for review"
+    aliased.dispose()

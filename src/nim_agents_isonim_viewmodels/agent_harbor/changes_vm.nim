@@ -35,10 +35,25 @@
 ## seam (`source_loads.nim`), so an answer for a replaced load, or one that
 ## comes after the panel was disposed, moves nothing, and `state` and
 ## `error` are derived from them. A failed record read is the panel's
-## error; a failed diff read leaves the record readable and the Code tab
-## saying `No diff data`. A task with no plan (`TaskReview.hasPlan` false,
+## error; a failed diff read leaves the record readable, and the Code tab
+## says why it has no diff. A task with no plan (`TaskReview.hasPlan` false,
 ## or a record the source does not hold) shows only Spec Changes, read from
-## the diff, and Code. A file's hunks load when the reader opens it
+## the diff, and Code. A plan the source cannot serve (`hasPlan` false with
+## parts `unavailable`) shows all four tabs; Tests and Implementation Details
+## show no count and say the part is not available. A diff whose read failed
+## says so in Code (`Could not read the session's changes`), one whose route
+## the server does not have says it is not available, and a session the
+## server does not know is the panel's error (`Session not found`), one the
+## server was still capturing after its last read says `Agent Harbor did not
+## finish capturing this session's changes`, and a diff the source does not
+## hold still says `No diff data`. A file whose hunks cannot be shown says
+## why where they would be: not available, `Could not read <file>`, or the
+## source's own reason for a file it does not hold. When the source read
+## the session's branch (`TaskReview.changes`), the panel shows its header
+## (`branchHeader`) and Code shows two ranges: the session diff's files,
+## then the paths committed on the branch that the diff does not touch, each
+## row marked where it stands (`FileRow.mark`); a branch with nothing to
+## show says why (`branchNotice`). A file's hunks load when the reader opens it
 ## (`loadFile`), each file with its own state (`FileDiffState`): those
 ## loads are a cache by path that the reader fills in any order and that
 ## outlives the selection, which no one async value's question models, so
@@ -88,7 +103,7 @@
 ## panel's viewmodel nor the trace opener's: a trace to open is published
 ## (`requestedTrace`) for the host to hand to its trace opener.
 
-import std/[sets, strutils]
+import std/[options, sets, strutils]
 import isonim/core/[signals, owner, computation]
 from isonim/core/batch import batch, untrack
 import isonim/viewmodel
@@ -113,6 +128,36 @@ const
     ## A queued or running cell's tooltip: the tab has no Cancel (W5).
   TestsLoadingWord* = "Loading test runs\xE2\x80\xA6"
     ## Why a cell cannot be pressed while the test-run data loads.
+  SessionNotFoundText* = "Session not found"
+    ## The panel's error when the server does not know the session.
+  CouldNotReadSessionChangesText* = "Could not read the session's changes"
+    ## Code's notice when the diff's read failed.
+  DidNotFinishCapturingText* =
+    "Agent Harbor did not finish capturing this session's changes"
+    ## Code's notice when the server was still capturing the session's
+    ## changes after the last read.
+  CouldNotReadBranchChangesText* = "Could not read the branch's changes"
+  NoBranchChangesText* = "No branch changes are recorded for this session"
+  SessionChangesLabel* = "Session changes"
+    ## The label of the session diff's range in Code.
+  NotInSessionChangesText* = "Not in this session's changes"
+    ## The mark of a path committed on the branch that the session's diff
+    ## does not touch.
+  ChangesRecordPart* = "the changes record"
+    ## The part a failed or unrecorded `changes` read leaves unavailable.
+  BranchChangesPart* = "the branch's changes"
+    ## The part whose route a server does not provide.
+  PlanChecksPart* = "the plan's checks"
+    ## What the Tests tab would show from a plan.
+  ImplementationDetailsPart* = "implementation details"
+    ## What the Implementation Details tab would show from a plan.
+  SessionChangesPart* = "the session's changes"
+    ## What Code shows when the diff's route is not provided.
+  ThisFilePart* = "this file"
+    ## What a file's diff shows when its route is not provided.
+  StillCapturingText* = "Agent Harbor is still capturing this session's changes"
+    ## What a reader is told while a source reads the session's changes
+    ## again, the server still capturing them.
   ShowTestsPanelTitle* = "Show the Tests panel"
     ## The tooltip of an entry's link to Test Results when `testsLink` is
     ## `tqShowPanel`: it shows the panel and selects nothing. A
@@ -146,6 +191,9 @@ type
     label*: string
     compactLabel*: string
     count*: int
+    counted*: bool
+      ## false for Tests and Implementation Details when the plan is not
+      ## served: the tab shows no count (`count` 0, `empty` false).
     empty*: bool
     active*: bool
 
@@ -181,6 +229,13 @@ type
     counts*: string       ## `+a −r`
     selected*: bool
     focused*: bool        ## the keyboard is on it (`focus`)
+    mark*: string
+      ## Where the file stands between the session's changes and the
+      ## branch, when Code shows both: `Not committed on <branch> yet` for a
+      ## path the branch has not committed, `Not in this session's changes`
+      ## for a committed path the session's diff does not touch; "" when
+      ## both hold it, and when Code shows only the diff.
+    committedOnly*: bool  ## a committed path the session's diff does not touch
 
   FileDiffView* = object
     state*: FileDiffState
@@ -241,7 +296,8 @@ type
       ## which leaves the diff's file loads in flight.
     diffLoad: AsyncValue[DataResult[SessionDiff]]
       ## The diff's file list; a failed read is an answer here (the panel
-      ## shows the record and `No diff data`), not the panel's failure.
+      ## shows the record, and Code says why it has no diff), not the
+      ## panel's failure, unless the server does not know the session.
     diffAnswer: Signal[SourceAnswer[seq[ChangedFile]]]
       ## The diff's answer shown, with the spec and governance files whose
       ## hunks are read for it (nil while a load is out or after a failed
@@ -255,6 +311,12 @@ type
     diff: SessionDiff
     diffOk: bool
     diffError: string
+    diffMissing: bool
+    diffNotProvided: bool
+    diffCapturing: bool
+    diffUnknown: Signal[bool]
+      ## The diff's read answered that the server does not know the session:
+      ## the panel's error (`state`, `error`).
     fileStates: seq[(string, FileDiffView)]
     specReads: seq[(string, Option[string])]
       ## The changed spec files read whole after the change, for the diff's
@@ -284,8 +346,11 @@ type
     state*: Memo[AsyncState]
       ## `asLoading` until the record, the diff and the spec and governance
       ## files' hunks have answered; `asError` when the record cannot be
-      ## read (derived from the loads).
+      ## read or the server does not know the session (derived from the
+      ## loads).
     error*: Memo[string]
+      ## The panel's error with `asError`: `Session not found` for a session
+      ## the server does not know, else why the record could not be read.
     activeTab*: Signal[ReviewTab]
     milestone*: Signal[string]
       ## The milestone in scope; "" for all milestones.
@@ -345,6 +410,7 @@ proc foldSpecRead(vm: ChangesVM; q: SpecReadQuestion; chunk: FanOutChunk[string]
 proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff])
 proc foldFile(vm: ChangesVM; files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile])
 proc settleLoad(vm: ChangesVM)
+proc fileErrorText(path: string; answer: DataResult[ChangedFile]): string
 proc checkPendingOpens(vm: ChangesVM)
 
 proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
@@ -382,7 +448,7 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
               filter: createSignal(sfAll), query: createSignal(""),
               base: createSignal(MergeBase), selectedFile: createSignal(""),
               requestCard: createSignal(""), requestText: createSignal(""),
-              revertCard: createSignal(""),
+              revertCard: createSignal(""), diffUnknown: createSignal(false),
               editorRequest: createSignal(""), editorRequests: createSignal(0),
               focus: createSignal(""))
     let loaded = vm.loaded
@@ -408,7 +474,13 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
       proc(): SourceAnswer[seq[ChangedFile]] = diffAnswer.val,
       proc(files: seq[ChangedFile]): seq[ChangedFile] = files,
       proc(_: seq[ChangedFile]; f: ChangedFile; done: FileDiffCallback) =
-        vm.source.loadFileDiff(vm.scope.sessionId, vm.base.val, f.path, done),
+        # The fan-out keeps a failure's text alone, so the panel's text is
+        # put in before it.
+        let path = f.path
+        vm.source.loadFileDiff(vm.scope.sessionId, vm.base.val, path,
+          proc(answer: DataResult[ChangedFile]) =
+            if answer.ok: done(answer)
+            else: done(failure[ChangedFile](fileErrorText(path, answer)))),
       proc(files: seq[ChangedFile]; chunk: FanOutChunk[ChangedFile]) =
         vm.foldFile(files, chunk),
       proc(_: seq[ChangedFile]) = vm.settleLoad(),
@@ -430,16 +502,20 @@ proc newChangesVM*(source: AgentHarborDataSource; scope: ReviewScope;
     let recordLoad = vm.recordLoad
     let diffLoad = vm.diffLoad
     let specFileLoad = vm.specFileLoad
+    let diffUnknown = vm.diffUnknown
     vm.state = createMemo(proc(): AsyncState =
       let record = asyncStateOf(recordLoad.status)
       let diff = asyncStateOf(diffLoad.status)
-      if record == asError: asError
+      # A session the server does not know is the panel's error, as a
+      # record that cannot be read is.
+      if record == asError or diffUnknown.val: asError
       elif record == asIdle: asIdle
       elif record != asReady or diff != asReady: asLoading
       elif diffAnswer.val.isNil: asReady   # the diff could not be read
       elif specFileLoad.done and not vm.specReadsPending: asReady
       else: asLoading)
-    vm.error = createMemo(proc(): string = recordLoad.error)
+    vm.error = createMemo(proc(): string =
+      if diffUnknown.val: SessionNotFoundText else: recordLoad.error)
     # The opens waiting for their recording are checked by an effect over
     # the feed's data, made with the panel and disposed with it; the check
     # runs untracked, so the request it writes does not run it again.
@@ -465,6 +541,78 @@ proc bumpReader(vm: ChangesVM) =
 # ---------------------------------------------------------------------------
 # What is in scope
 # ---------------------------------------------------------------------------
+
+proc notAvailableText*(part: string): string =
+  ## What a part the server cannot serve says where it would be.
+  "Not available: this Agent Harbor version does not provide " & part
+
+proc couldNotReadText*(path: string): string = "Could not read " & path
+
+proc fileErrorText(path: string; answer: DataResult[ChangedFile]): string =
+  ## Where a file's hunks would be, why they are not: the route absent from
+  ## this server, a file the source does not hold (its own reason), or a
+  ## read that failed (`Could not read <file>`; the reason is the source's
+  ## to log).
+  if answer.notProvided: notAvailableText(ThisFilePart)
+  elif answer.missing: answer.error
+  else: couldNotReadText(path)
+
+proc nothingWaitingText*(branch: string): string =
+  "Nothing on " & branch & " is waiting to land, or Agent Harbor found no " &
+    "branch to compare it with"
+
+proc commitsAddUpToNothingText*(branch: string): string =
+  "The commits on " & branch & " add up to no file changes"
+
+proc committedOnText*(branch: string): string = "Committed on " & branch
+proc notCommittedYetText*(branch: string): string =
+  "Not committed on " & branch & " yet"
+
+proc unavailableText*(part: UnavailablePart): string =
+  ## What an unavailable part says where it would be.
+  case part.reason
+  of urNotServed, urNotProvided: notAvailableText(part.name)
+  of urCouldNotRead:
+    if part.name == ChangesRecordPart: CouldNotReadBranchChangesText
+    else: "Could not read " & part.name
+  of urNotRecorded: NoBranchChangesText
+
+proc isBranchPart(name: string): bool =
+  ## A part of the branch's record, not of the plan.
+  name in [ChangesRecordPart, BranchChangesPart]
+
+proc planNotServed(vm: ChangesVM): bool =
+  ## The source cannot serve the task's plan (`hasPlan` false, parts
+  ## `unavailable`): all four tabs show, and Tests and Implementation
+  ## Details say they are not available.
+  vm.recordLoaded and not vm.review.hasPlan and vm.review.unavailable.len > 0
+
+proc branchShown(vm: ChangesVM): bool =
+  ## Code shows the branch's committed range beside the session's changes.
+  vm.diffOk and vm.review.changes.isSome and vm.review.changes.get.branch.len > 0
+
+proc committedOnlyFiles(vm: ChangesVM): seq[ChangedFile] =
+  ## The paths committed on the branch that the session's diff does not
+  ## touch, in the record's order, when Code shows the branch's range.
+  if not vm.branchShown: return
+  let committed = vm.review.changes.get.record
+  for files in [committed.specFiles, committed.testFiles,
+                committed.implementationFiles, committed.otherFiles]:
+    for f in files:
+      if vm.diff.diff.fileIndex(f.path) >= 0: continue
+      var seen = false
+      for c in result:
+        if c.path == f.path: seen = true
+      if seen: continue
+      result.add ChangedFile(path: f.path, status: (case f.status
+        of "added": csAdded
+        of "deleted": csDeleted
+        else: csModified))
+
+proc codeFiles(vm: ChangesVM): seq[ChangedFile] =
+  ## Code's files before the filter: the session diff's, then the branch's
+  ## committed paths the diff does not touch.
+  vm.diff.diff.files & vm.committedOnlyFiles
 
 proc hasPlan*(vm: ChangesVM): bool =
   ## Tracked: the task has a plan (all four tabs) rather than only a diff.
@@ -597,7 +745,11 @@ proc tierCards(vm: ChangesVM): seq[SpecCard] =
             staged = vm.review.record.stagedCards, files = vm.wholeFiles(diff))
 
 proc tabList(vm: ChangesVM): seq[ReviewTab] =
-  tabsOf(vm.recordLoaded and vm.review.hasPlan)
+  tabsOf(vm.recordLoaded and (vm.review.hasPlan or vm.planNotServed))
+
+proc counted(vm: ChangesVM; tab: ReviewTab): bool =
+  ## A plan's tab shows no count when the plan is not served.
+  tab notin {rtTests, rtImplementation} or not vm.planNotServed
 
 proc countOf(vm: ChangesVM; tab: ReviewTab): int =
   case tab
@@ -634,7 +786,7 @@ proc setFileState(vm: ChangesVM; path: string; view: FileDiffView) =
 
 proc fileView(f: ChangedFile; answer: DataResult[ChangedFile]): FileDiffView =
   if answer.ok: FileDiffView(state: fdLoaded, file: answer.value)
-  else: FileDiffView(state: fdFailed, file: f, error: answer.error)
+  else: FileDiffView(state: fdFailed, file: f, error: fileErrorText(f.path, answer))
 
 proc fetchFile(vm: ChangesVM; path: string) =
   ## Loads one file the reader opened, for the diff's answer shown. While
@@ -699,6 +851,10 @@ proc foldDiff(vm: ChangesVM; answer: DataResult[SessionDiff]) =
   ## this answer. The files read whole for an earlier answer are dropped:
   ## they may not be this diff's.
   vm.specReads = @[]
+  vm.diffMissing = answer.missing
+  vm.diffNotProvided = answer.notProvided
+  vm.diffCapturing = answer.stillCapturing
+  vm.diffUnknown.val = answer.sessionUnknown
   if answer.ok:
     vm.diff = answer.value
     vm.diffOk = true
@@ -763,6 +919,7 @@ proc load*(vm: ChangesVM) =
   batch proc() =
     vm.diffAnswer.val = nil
     vm.specReadAnswer.val = nil
+    vm.diffUnknown.val = false
     if untrack(proc(): bool = vm.loaded.val):
       vm.recordLoad.refresh(pending = true)
       vm.diffLoad.refresh(pending = true)
@@ -782,6 +939,9 @@ proc restart*(vm: ChangesVM) =
     vm.diff = SessionDiff()
     vm.diffOk = false
     vm.diffError = ""
+    vm.diffMissing = false
+    vm.diffNotProvided = false
+    vm.diffCapturing = false
     vm.fileStates = @[]
     # The spec files read whole stay until `load` withdraws the diff's
     # answer and the next answer drops them (`foldDiff`): dropping them
@@ -811,12 +971,23 @@ proc notice*(vm: ChangesVM): string =
     of rtSpecChanges:
       if vm.countOf(rtSpecChanges) == 0: NoSpecChangesText else: ""
     of rtTests:
-      if vm.countOf(rtTests) == 0: NoTestsText else: ""
+      if not vm.counted(rtTests): notAvailableText(PlanChecksPart)
+      elif vm.countOf(rtTests) == 0: NoTestsText
+      else: ""
     of rtImplementation:
-      if vm.countOf(rtImplementation) == 0: NoImplementationDetailsText else: ""
+      if not vm.counted(rtImplementation): notAvailableText(ImplementationDetailsPart)
+      elif vm.countOf(rtImplementation) == 0: NoImplementationDetailsText
+      else: ""
     of rtCode:
-      if not vm.diffOk: NoDiffDataText
-      elif vm.diff.diff.files.len == 0: NoChangesText
+      if not vm.diffOk:
+        # A diff the source does not hold is a session with no diff; a
+        # route found absent, a capture that did not finish and a failed
+        # read each say so.
+        if vm.diffNotProvided: notAvailableText(SessionChangesPart)
+        elif vm.diffCapturing: DidNotFinishCapturingText
+        elif vm.diffMissing: NoDiffDataText
+        else: CouldNotReadSessionChangesText
+      elif vm.codeFiles.len == 0: NoChangesText
       else: ""
   else: ""
 
@@ -825,9 +996,11 @@ proc tabs*(vm: ChangesVM): seq[ChangesTabView] =
   discard vm.revision.val
   let active = vm.activeTab.val
   for t in vm.tabList:
-    let n = vm.countOf(t)
+    let shown = vm.counted(t)
+    let n = if shown: vm.countOf(t) else: 0
     result.add ChangesTabView(tab: t, label: tabLabel(t), compactLabel: tabLabel(t, true),
-                              count: n, empty: n == 0, active: t == active)
+                              count: n, counted: shown, empty: shown and n == 0,
+                              active: t == active)
 
 proc keyOf(card: SpecCard): string =
   case card.tier
@@ -926,24 +1099,79 @@ proc baseLabel*(vm: ChangesVM): string =
 
 proc shownFiles(vm: ChangesVM): seq[ChangedFile] =
   let keys = keySourcePaths(vm.milestonesInScope)
-  filterFiles(orderKeyFilesFirst(vm.diff.diff.files, keys), vm.filter.val, vm.query.val)
+  filterFiles(orderKeyFilesFirst(vm.diff.diff.files, keys) & vm.committedOnlyFiles,
+              vm.filter.val, vm.query.val)
 
 proc files*(vm: ChangesVM): seq[FileRow] =
   ## Tracked: the Code tab's rows: key source files first, then the diff's
-  ## order, through the filter and the search.
+  ## order, then, when the branch's committed range is shown, the
+  ## committed paths the diff does not touch; through the filter and the
+  ## search. Each row is marked where it stands between the two ranges.
   discard vm.revision.val
   let keys = keySourcePaths(vm.milestonesInScope)
   let selected = vm.selectedFile.val
   let focus = vm.focus.val
+  let ranges = vm.branchShown
+  var committed: seq[string]
+  var branch = ""
+  if ranges:
+    committed = vm.review.changes.get.record.committedPaths
+    branch = vm.review.changes.get.branch
   for f in vm.shownFiles:
+    let inDiff = vm.diff.diff.fileIndex(f.path) >= 0
+    let mark =
+      if not ranges: ""
+      elif not inDiff: NotInSessionChangesText
+      elif f.path in committed or (f.oldPath.len > 0 and f.oldPath in committed): ""
+      else: notCommittedYetText(branch)
     result.add FileRow(file: f, key: f.isKeyFile(keys), counts: countsText(f.added, f.removed),
-                       selected: f.path == selected, focused: f.path == focus)
+                       selected: f.path == selected, focused: f.path == focus,
+                       mark: mark, committedOnly: ranges and not inDiff)
+
+proc rangeLabels*(vm: ChangesVM): seq[string] =
+  ## Tracked: the labels of the two ranges Code shows, the session's
+  ## changes and what is committed on the branch; none when it shows only
+  ## the diff.
+  discard vm.revision.val
+  if vm.branchShown:
+    @[SessionChangesLabel, committedOnText(vm.review.changes.get.branch)]
+  else: @[]
+
+proc branchHeader*(vm: ChangesVM): string =
+  ## Tracked: `<repo> · <branch> · <stage>`, the session's alias after the
+  ## branch when it has one; "" when the source read no branch.
+  discard vm.revision.val
+  if vm.review.changes.isNone: return ""
+  let c = vm.review.changes.get
+  if c.branch.len == 0: return ""
+  const dot = " \xC2\xB7 "
+  c.repo & dot & c.branch & (if c.sessionAlias.len > 0: " (" & c.sessionAlias & ")" else: "") &
+    dot & c.stageLabel
+
+proc branchNotice*(vm: ChangesVM): string =
+  ## Tracked: what the branch's record says when it holds nothing to show,
+  ## or why it is not shown: `No branch changes are recorded for this
+  ## session`, `Nothing on <branch> is waiting to land, …`, `The commits on
+  ## <branch> add up to no file changes`, `Could not read the branch's
+  ## changes` or that the server does not provide it; "" otherwise.
+  discard vm.revision.val
+  if vm.review.changes.isSome:
+    let c = vm.review.changes.get
+    if c.branch.len == 0: NoBranchChangesText
+    elif c.record.isEmpty and c.byCommit.len == 0: nothingWaitingText(c.branch)
+    elif c.record.isEmpty: commitsAddUpToNothingText(c.branch)
+    else: ""
+  else:
+    for part in vm.review.unavailable:
+      if part.name.isBranchPart:
+        return unavailableText(part)
+    ""
 
 proc filesNotice*(vm: ChangesVM): string =
   ## Tracked: `No files match the current filters` when the filter hides
-  ## every file of a change that has some.
+  ## every file Code has, the branch's committed paths included.
   discard vm.revision.val
-  if vm.diffOk and vm.diff.diff.files.len > 0 and vm.shownFiles.len == 0:
+  if vm.diffOk and vm.codeFiles.len > 0 and vm.shownFiles.len == 0:
     NoMatchingFilesText
   else: ""
 
@@ -964,6 +1192,12 @@ proc fileDiff*(vm: ChangesVM; path: string): FileDiffView =
   for (p, view) in vm.fileStates:
     if p == path: return view
   let at = vm.diff.diff.fileIndex(path)
+  if at < 0:
+    for f in vm.committedOnlyFiles:
+      if f.path == path:
+        # Committed on the branch, untouched by the session: no hunks of
+        # the session's to show.
+        return FileDiffView(state: fdFailed, file: f, error: NotInSessionChangesText)
   if at >= 0:
     let f = vm.diff.diff.files[at]
     let answer = vm.diffAnswer.val

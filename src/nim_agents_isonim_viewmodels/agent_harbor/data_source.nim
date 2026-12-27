@@ -107,7 +107,7 @@
 ## actions (`submitAction`). The base answers each read that the source does
 ## not provide it.
 
-import std/json
+import std/[json, options]
 import nim_agents/agent_harbor/[initiatives, fleet_fold, review_record,
                                 change_diff, inbox, inbox_cursor,
                                 operator_actions]
@@ -129,6 +129,17 @@ type
       ## With `ok` false: what was asked for does not exist at the source
       ## (an unknown session, a 404), rather than the read failing. A view
       ## says the thing cannot be loaded, not that the server failed.
+    notProvided*: bool
+      ## With `ok` false: the server has no route for what was asked, so
+      ## this version of it does not provide it. A view says the part is not
+      ## available, never that it is empty.
+    sessionUnknown*: bool
+      ## With `ok` false: the server does not know the session the read
+      ## names (a change's diff); the panel's error is that the session was
+      ## not found.
+    stillCapturing*: bool
+      ## With `ok` false: the server was still capturing the session's
+      ## changes when the source stopped asking again.
 
   PlanFile* = object
     ## A milestone plan of a running campaign: the file's own text, unparsed.
@@ -189,14 +200,33 @@ type
     spec*: string
     feedbackId*: string
 
+  UnavailableReason* = enum
+    urNotServed       ## no route of the server carries the part
+    urNotProvided     ## the part's route is absent from this server
+    urCouldNotRead    ## the part's read failed
+    urNotRecorded     ## the server holds no such record for the session
+
+  UnavailablePart* = object
+    ## A part of the review that the source cannot show, and why. `name` is
+    ## the part as a reader says it (`the plan`, `implementation details`,
+    ## `the branch's changes`).
+    name*: string
+    reason*: UnavailableReason
+
   TaskReview* = object
     ## The answer to `loadReviewRecord`: the record of the task's plan and
     ## the approval requests open for its spec changes. `hasPlan` false is a
     ## task with no plan: the panel shows only Code, and Spec Changes read
-    ## from the diff.
+    ## from the diff. `hasPlan` false with parts `unavailable` is a plan the
+    ## source cannot serve: all four tabs show, Tests and Implementation
+    ## Details say they are not available, and so does the branch's record
+    ## when it is one of them. `changes` is the session's branch,
+    ## its committed change, when the source read it.
     record*: ReviewRecord
     hasPlan*: bool
     approvalRequests*: seq[SpecApprovalRequest]
+    changes*: Option[BranchChanges]
+    unavailable*: seq[UnavailablePart]
 
   DiffBase* = object
     ## What a change is shown against: `id` is what `loadChangeDiff` takes
@@ -377,6 +407,16 @@ proc failure*[T](error: string): DataResult[T] =
 proc missingResult*[T](reason: string): DataResult[T] =
   ## The answer for something the source does not hold (`missing`).
   DataResult[T](ok: false, error: reason, missing: true)
+
+proc notProvidedResult*[T](reason: string): DataResult[T] =
+  ## The answer for a read whose route this server does not have
+  ## (`notProvided`).
+  DataResult[T](ok: false, error: reason, notProvided: true)
+
+proc sessionUnknownResult*[T](reason: string): DataResult[T] =
+  ## The answer for a read of a session the server does not know
+  ## (`sessionUnknown`).
+  DataResult[T](ok: false, error: reason, sessionUnknown: true)
 
 proc unsupported(source: AgentHarborDataSource; what: string): string =
   "the data source '" & source.label & "' does not provide " & what
