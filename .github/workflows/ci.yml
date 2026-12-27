@@ -18,6 +18,7 @@ concurrency:
 
 jobs:
   test:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -52,6 +53,7 @@ jobs:
           name: test-log-${{ join(matrix.runner, '-') }}
           path: test.log
   lint:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
@@ -75,6 +77,7 @@ jobs:
           name: lint-log-${{ join(matrix.runner, '-') }}
           path: lint.log
   nix-build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
