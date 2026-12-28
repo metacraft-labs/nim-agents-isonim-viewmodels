@@ -25,16 +25,17 @@ let
     ## "" when no Node is on PATH (the tests that need it skip, saying so).
   workDir* = getTempDir() / ("vm-node-follower-" & $getCurrentProcessId())
 
-proc compileProbe*(): string =
-  ## The probe compiled for Node, or "" with the compiler's output printed.
+proc compileProbe*(probeRel = ProbeRel): string =
+  ## The probe `probeRel` compiled for Node, or "" with the compiler's output
+  ## printed.
   createDir(workDir)
-  result = workDir / "node_follower_probe.js"
+  result = workDir / probeRel.splitFile.name & ".js"
   var args = @["js", "-d:nodejs", "--hints:off", "--warnings:off",
                "--path:src"]
   for sibling in SiblingSources: args.add("--path:../" & sibling & "/src")
   args.add("--nimcache:" & (workDir / "nimcache"))
   args.add("-o:" & result)
-  args.add(ProbeRel)
+  args.add(probeRel)
   let p = startProcess(nimExe, workingDir = root, args = args,
                        options = {poStdErrToStdOut})
   let output = p.outputStream.readAll()

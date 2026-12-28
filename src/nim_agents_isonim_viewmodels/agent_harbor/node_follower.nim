@@ -138,18 +138,23 @@ type
 # ---------------------------------------------------------------------------
 
 proc nodeFetchText(httpMethod, url: cstring; names, values: seq[cstring];
-    body: cstring; done: proc(status: int; body, error: cstring)) {.importjs: """
-  ((httpMethod, url, names, values, body, done) => {
+    body: cstring; noRedirect: bool;
+    done: proc(status: int; body, error: cstring)) {.importjs: """
+  ((httpMethod, url, names, values, body, noRedirect, done) => {
     const headers = {};
     names.forEach((n, i) => { headers[n] = values[i]; });
     const init = {method: httpMethod, headers};
+    // A credential-bearing request follows no redirect: 'manual' hands the
+    // 3xx back unfollowed, and `sendAction` refuses it.
+    if (noRedirect) init.redirect = 'manual';
     if (httpMethod !== 'GET' && body.length > 0) init.body = body;
     fetch(url, init)
       .then(r => r.text().then(text => done(r.status, text, '')))
       .catch(e => done(0, '', String((e && e.message) || e)));
-  })(#, #, #, #, #, #)""".}
+  })(#, #, #, #, #, #, #)""".}
   ## Send the request and call `done` once: the status and body, or status 0
-  ## and why the request failed.
+  ## and why the request failed. With `noRedirect` a redirect is not followed
+  ## and its 3xx status is what `done` gets.
 
 proc nodeFollowStream(url: cstring; names, values: seq[cstring]; stallMs: int;
     onRefused: proc(status: int; body: cstring);
@@ -363,7 +368,7 @@ proc load*(follower: NodeHarborFollower; loadId: int; pageSize = 200) =
     SessionListQuery(page: 1, perPage: clamp(pageSize, 1, 200)))
   let (names, values) = request.headerArrays
   let target = follower
-  nodeFetchText("GET", cstring request.url, names, values, "",
+  nodeFetchText("GET", cstring request.url, names, values, "", false,
     proc(status: int; body, error: cstring) =
       var message = HostMessage(kind: hmFleet, loadId: loadId)
       if status == 0:
@@ -402,7 +407,7 @@ proc readInbox*(follower: NodeHarborFollower; loadId: int; cursorName: string) =
     return
   let (names, values) = request.headerArrays
   let target = follower
-  nodeFetchText("GET", cstring request.url, names, values, "",
+  nodeFetchText("GET", cstring request.url, names, values, "", false,
     proc(status: int; body, error: cstring) =
       var message = HostMessage(kind: hmInboxRead, loadId: loadId)
       if status == 0:
@@ -431,6 +436,7 @@ proc sendNextPost(follower: NodeHarborFollower) =
   let (names, values) = request.headerArrays
   let target = follower
   nodeFetchText("POST", cstring request.url, names, values, cstring request.body,
+      carriesCredential(request.body),
     proc(status: int; body, error: cstring) =
       target.posting = false
       var message = HostMessage(kind: hmCursorAnswer, loadId: job.id)
@@ -482,13 +488,32 @@ proc sendAction*(follower: NodeHarborFollower; request: HostActionRequest) =
     headers.add header("Content-Type", "application/json; charset=utf-8")
   let carried = newRequest(hmGet, follower.client.baseUrl & request.path,
     request.body, headers)
+  # The request is sent here with `nodeFetchText`, not through the client's
+  # transport, so the credential check `newHarborClient` puts on every
+  # transport is made here too, on the very URL and body that are sent: an
+  # operator's credential goes only over https, to a loopback address or over
+  # a unix socket (nim-agent-harbor `credential_destination`).
+  try:
+    checkCredentialDestination(carried.url, carried.body)
+  except HarborError as refused:
+    follower.send HostMessage(kind: hmActionAnswer, loadId: request.id,
+      text: "the " & request.what & " was not sent: " & refused.msg)
+    return
   let (names, values) = carried.headerArrays
   let target = follower
+  let credential = carriesCredential(carried.body)
   nodeFetchText(cstring request.httpMethod, cstring carried.url, names, values,
-    cstring request.body,
+    cstring carried.body, credential,
     proc(status: int; body, error: cstring) =
       var message = HostMessage(kind: hmActionAnswer, loadId: request.id)
-      if status == 0:
+      if credential and status >= 300 and status < 400:
+        # Not followed, wherever it points (nim-agent-harbor
+        # `refuseCredentialRedirect`).
+        try:
+          refuseCredentialRedirect(status)
+        except HarborError as refused:
+          message.text = "the " & request.what & " was not sent on: " & refused.msg
+      elif status == 0:
         message.text = "the " & request.what & " was not answered: " & $error
       else:
         try:
@@ -521,7 +546,7 @@ proc readCount(follower: NodeHarborFollower; feed: SessionFeed;
   ## The session's history count (`text`), or why it cannot be read.
   let request = follower.client.eventHistoryRequest(feed.id, limit = 1)
   let (names, values) = request.headerArrays
-  nodeFetchText("GET", cstring request.url, names, values, "",
+  nodeFetchText("GET", cstring request.url, names, values, "", false,
     proc(status: int; body, error: cstring) =
       if feed.stopped or follower.closed: return
       if status == 0:
@@ -543,7 +568,7 @@ proc readStatus(follower: NodeHarborFollower; feed: SessionFeed;
     done("")
     return
   let (names, values) = request.headerArrays
-  nodeFetchText("GET", cstring request.url, names, values, "",
+  nodeFetchText("GET", cstring request.url, names, values, "", false,
     proc(status: int; body, error: cstring) =
       if feed.stopped or follower.closed: return
       var said = ""
@@ -577,7 +602,7 @@ proc readHistory(follower: NodeHarborFollower; feed: SessionFeed; total: int;
     let request = target.client.eventHistoryRequest(feed.id, limit = 200,
       before = (if before > 0: before + 1 else: 0'i64))
     let (names, values) = request.headerArrays
-    nodeFetchText("GET", cstring request.url, names, values, "",
+    nodeFetchText("GET", cstring request.url, names, values, "", false,
       proc(status: int; body, error: cstring) =
         if feed.stopped or target.closed: return
         var answer: JsonNode

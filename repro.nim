@@ -48,6 +48,7 @@ const viewmodelTests = @[
   "tests/test_live_held_question.nim",
   "tests/test_host_fed_source.nim",
   "tests/test_node_follower.nim",
+  "tests/test_node_follower_credential.nim",
   "tests/test_node_follower_inbox.nim",
   "tests/test_node_follower_sessions.nim",
   "tests/test_node_follower_settle.nim",
